@@ -90,6 +90,7 @@ import { readJsonRequestBody, resolveInboundBodyLimitBytes } from "./request-dec
 import { addFinalRequestLog, httpStatusForRequestLogTerminal, recordFirstOutput, type RequestLogContext } from "./request-log";
 import { createFinalRequestLog } from "./inference/final-log";
 import {
+  agentIdFromHeaders,
   conversationIdFromClaudeMetadata,
   getOrAllocateRequestSessionLane,
   linkRequestSessionLane,
@@ -826,6 +827,8 @@ async function handleClaudeMessagesWithBudget(
       );
       if (claudeConversationId) logCtx.conversationId = claudeConversationId;
     }
+    const agentId = agentIdFromHeaders(req.headers);
+    if (agentId) logCtx.agentId = agentId;
     // A fast row blocks passthrough, unlike the chat case: native passthrough forwards the
     // caller's body with the caller's credential and never runs the Anthropic adapter, so the
     // proxy-owned `speed` + beta (anthropic-speed wire) and its usage.speed observation would be
