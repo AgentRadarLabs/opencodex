@@ -495,3 +495,12 @@ describe("Moonshot K3.1 Pro saved roster refresh", () => {
     }
   });
 });
+
+describe("Mistral static registry seed", () => {
+  test("seeds the four listed ids, keeps codestral-latest default and leaves liveModels unset (live discovery on)", () => {
+    const mistral = PROVIDER_REGISTRY.find(entry => entry.id === "mistral")!;
+    expect(mistral.models).toEqual(["codestral-latest", "mistral-large-latest", "mistral-medium-latest", "mistral-small-latest"]);
+    expect(mistral.defaultModel).toBe("codestral-latest");
+    expect(mistral.liveModels).toBeUndefined();
+  });
+});
