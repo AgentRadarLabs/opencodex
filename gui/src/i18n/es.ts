@@ -1434,6 +1434,7 @@ export const es = {
   "logs.detail.attempt.recovery.key401": "Re-autenticación de clave API",
   "logs.detail.attempt.recovery.oauthAccount403": "Validación de cuenta requerida (403)",
   "logs.detail.attempt.recovery.oauthAccount429": "Cuenta limitada (429)",
+  "logs.detail.attempt.recovery.codexAccountRetry": "Cuenta de Codex rotada tras agotar su ventana",
   "logs.detail.attempt.recovery.oauthAccount402": "Cuota de cuenta agotada (402)",
   "logs.detail.attempt.recovery.opaqueBlobRejection": "Estado cifrado estático caído",
   "logs.detail.attempt.recovery.reasoningEffortDowngrade": "El esfuerzo de razonamiento degradado",
