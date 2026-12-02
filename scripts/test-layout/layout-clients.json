@@ -1,4 +1,5 @@
 {
+  "link-served-runtime-trust.test.ts": "clients",
   "claude-endpoint-lifetime.test.ts": "claude-integration",
   "omo-responses-loop.test.ts": "clients",
   "codex-launcher-endpoint.test.ts": "codex-integration",
@@ -178,6 +179,9 @@
   "client-link-runtime.test.ts": "clients",
   "client-link-stop.test.ts": "clients",
   "client-link-stop-recovery.test.ts": "clients",
+  "windows-stop-owner-identity.test.ts": "windows",
+  "client-recycle-exclusion.test.ts": "clients",
+  "client-restart-rollback-lock.test.ts": "clients",
   "client-link-stop-sibling.test.ts": "clients",
   "link-routes.test.ts": "clients",
   "client-link-state.test.ts": "clients",

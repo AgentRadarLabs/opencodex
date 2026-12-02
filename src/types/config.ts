@@ -24,6 +24,8 @@ export interface OcxApiSurfacesConfig {
    * `claudeCode.enabled !== false`"; a present non-boolean value disables the surface.
    */
   messages?: { enabled?: boolean };
+  /** Gemini-compatible routes. The surface is open by default. */
+  gemini?: { enabled?: boolean };
 }
 
 /** Protocol delivery policy (devlog/_plan/260924_protocol_first_class). */
@@ -64,6 +66,13 @@ export interface OcxClaudeCodeConfig extends OcxClaudeCodeToolLoadingConfig {
   /** Route the standalone Claude Code CLI through the first-party intercept (settings.json env).
    * Independent of Desktop's first-party mode. Absent/false = off. */
   cliFirstParty?: boolean;
+  /**
+   * Extra Claude Code config directories (`CLAUDE_CONFIG_DIR` homes) the operator registered so
+   * the Connections view reports each one. Read-only: OpenCodex never writes them and never
+   * discovers homes on disk; the first-party toggle keeps acting on the default home only.
+   * Absolute paths or `~/`-relative paths; anything else is ignored.
+   */
+  extraConfigDirs?: string[];
   /**
    * Opt-in relocation of supported trailing Claude harness notices from system instructions
    * to a user input message on translated routes. Changes the Desktop cache-key prefix.
@@ -1379,6 +1388,11 @@ export interface OcxConfig extends OcxLinkHomeConfig, CodexAccountLoginConfig {
    * and every other destination are unchanged. Compression runs synchronously on the event loop.
    */
   upstreamRequestCompression?: "off" | "gzip" | "zstd";
+  /**
+   * Answer an ambiguous reset this proxy refuses to replay with a retryable 502 instead of 429.
+   * Codex retries 5xx but never 429; enabling this accepts a possible duplicate inference.
+   */
+  replayRefusalRetryable?: boolean;
   /** Optional lossy shortening of historical native Codex images/tool text. */
   upstreamHistorySlim?: "off" | "codex";
   /**
@@ -1513,6 +1527,10 @@ export interface OcxComboTarget {
 
 export interface OcxComboConfig {
   targets: OcxComboTarget[];
+  /** Ordered failover advances only on confirmed target quota or billing exhaustion. */
+  quotaOnlyFallback?: boolean;
+  /** Require every failover destination to resolve to the original model ID. */
+  preserveFallbackModel?: boolean;
   /** Operator consent for metered targets on a loopback-only proxy. Default false; public listeners still require key consent. */
   allowMeteredTargets?: boolean;
   /** Ordered failover (default), round-robin, weighted random, least-used, or quota reset-window selection. */
@@ -1635,7 +1653,7 @@ export interface OcxImagesConfig {
   timeoutMs?: number;
   /** Master switch for the image bridge. Default false — set true to enable paid xAI Grok Imagine generation. */
   bridgeEnabled?: boolean;
-  /** xAI image model id. Default "grok-imagine-image-quality" (see DEFAULT_MODEL in images/plan.ts). */
+  /** xAI image model id. Default "grok-imagine-image-2.0". */
   bridgeModel?: string;
   /** Max image-generation loop iterations before forced-final. Default 3; clamped to [0, 10]. */
   maxRounds?: number;
@@ -1645,7 +1663,8 @@ export interface OcxImagesConfig {
   videoBridgeEnabled?: boolean;
   /** Optional API-key provider that serves `video_gen` (its own baseUrl and key). Unset keeps xAI; an unusable value fails closed. */
   videoProvider?: string;
-  /** Model for xAI video generation. Default "grok-imagine-video". */
+  /** Model for xAI video generation. Default "grok-imagine-video-1.5-lite" (see src/images/video-capabilities.ts). */
+  /** Defaults to grok-imagine-video-1.5-lite. */
   videoBridgeModel?: string;
   /** Max video-gen rounds before forced-final. Default 2 (video is slower than image). */
   videoMaxRounds?: number;
@@ -1704,11 +1723,11 @@ export interface OcxAdvisorConfig {
    * or a tool result after the latest user message).
    */
   policy?: "manual" | "preflight" | "adaptive";
-  /** question-only sends only the worker's explicit question and disables automatic consultations. */
-  contextMode?: "context" | "question-only";
+  /** question-only sends only the worker's explicit question and disables automatic consultations; full sends expanded, bounded task history (up to 128,000 characters per message and 512,000 characters total across the transcript). */
+  contextMode?: "context" | "full" | "question-only";
   /** Adaptive task consultation attempts (manual + automatic). Integer 1–3, default 3. */
   maxConsultationsPerTask?: number;
-  /** Advisor fetch timeout (ms). Default 120000. */
+  /** Advisor fetch timeout (ms). Default 600000 (10 minutes). Max 1800000 (30 minutes). */
   timeoutMs?: number;
   /**
    * Operator consent to send task conversation and tool results to the configured Advisor
@@ -1716,6 +1735,10 @@ export interface OcxAdvisorConfig {
    * send task context. `enabled: true` does not grant this, and upgrades do not write it.
    */
   contextSharingConsent?: "v1";
+  /** Auto-mount `opencodex-advisor` MCP + hooks/skills for compatible active client routes. Default: false. */
+  autoMountMcp?: boolean;
+  /** Explicit client selection works independently of auto-mount; absent follows active routes only when auto-mount is enabled. */
+  mcpClients?: string[];
 }
 
 export interface OcxWebSearchSidecarConfig {

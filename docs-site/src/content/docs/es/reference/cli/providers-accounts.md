@@ -559,7 +559,7 @@ o `error`, con el estado HTTP y un código de motivo reconocido. Los estados `pa
 (cuenta en pausa) y `token_expired` (token caducado) se determinan localmente, sin enviar
 una solicitud. La comprobación conserva los tokens y el estado de la cuenta. Los botones
 **Probar** y **Probar todas** de la tabla de cuotas de Antigravity llaman al mismo endpoint,
-`POST /api/oauth/accounts/probe`. La tabla muestra el plan, las cuotas restantes por grupo,
+`POST /api/oauth/accounts/probe`. La tabla muestra el plan, la cuota consumida por grupo,
 los plazos de restablecimiento y las acciones de cada cuenta. Si falla una actualización,
 la tabla conserva la cuota anterior e indica el error y las horas de lectura. Se ejecutan hasta cuatro
 comprobaciones a la vez. Espera a que termine la comprobación actual antes de iniciar otra.
@@ -893,6 +893,6 @@ Cuando el saldo es desconocido, `quotaUnknownReason` explica `no_balance_source`
 
 `ocx account resume <provider> <account-id-or-alias> --if-healthy` permite un supervisor sin atención, pero solo reanuda después de leer con éxito el uso de esa cuenta: WHAM para Pool Codex o el token almacenado para Anthropic. Pausas automáticas `oauth_organization_disabled` y `account_permission_denied` nunca se levantan así. Un token Anthropic caducado no se renueva en esta prueba: `credential_expired` exige login nuevo. Otros OAuth y la principal Codex devuelven `health_check_unsupported`; pools de claves rechazan la opción. Un rechazo termina con 3 y motivo, o `{ "ok": false, "resumed": false, "reason": ... }` con JSON. Un login o reautenticación explícitos limpian pausas automáticas de la credencial anterior; una manual espera `ocx account resume`.
 
-Un enfriamiento Anthropic 429 con ventanas de cuota identificadas se puede levantar al observar margen en todas: el barrido de instancias OAuth activas consulta aproximadamente cada minuto, o diez mientras sigan agotadas. Un 429 solo con Retry-After conserva su plazo. Clear-cooldown sigue siendo el override manual.
+Un enfriamiento Anthropic 429 con ventanas de cuota identificadas se puede levantar al observar margen en todas: el barrido de instancias OAuth activas consulta aproximadamente cada minuto, o diez mientras sigan agotadas. Un 429 que no identifica ninguna ventana se asocia a la ventana que su primera relectura encuentra agotada; si esa lectura encuentra todas las ventanas abiertas, el uso no explica el rechazo y el enfriamiento conserva su plazo. Clear-cooldown sigue siendo el override manual.
 
 `ocx models` sin subcomando lista modelos locales guardados, semillas y caché de descubrimiento de ese proceso, no el catálogo del proxy. `reasoningEfforts` solo aparece con JSON: null es escala desconocida o no consultada, también si exigiría abrir el llavero; `[]` es escala explícitamente vacía o razonamiento desactivado, como `noReasoningModels`. Usa `ocx models live` para el catálogo activo. `new-policy [on\|off\|admit]` permite `admit`, que añade llegadas a `selectedModels` personalizado; sin proveedor selecciona política global y una lectura de proveedor puede decir inherit.

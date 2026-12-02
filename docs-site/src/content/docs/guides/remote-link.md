@@ -15,6 +15,8 @@ A machine link connects an OpenCodex **Home** computer to a **Child** computer o
 
 Password SSH is not supported. Links can be started from Home or Child. Windows execution uses PowerShell over the same pinned OpenSSH connection.
 
+On Linux, a recorded OpenCodex install is used only when its executable and optional package entrypoint belong to the SSH account and their permissions and parent directories prevent replacement by another account. If that cannot be checked, Remote Link skips the recorded install. On macOS, recorded installs are always skipped because the remote shell cannot reliably verify their extra access permissions (ACLs). Remote Link continues its existing Desktop, system and PATH discovery on both platforms. A macOS install available only through the runtime record therefore needs to be installed in a discoverable location or added to the SSH account’s PATH. Keep the installation in an account-owned directory instead of a shared writable folder; a successful version response alone does not establish ownership.
+
 ## Add a Child from `#remote`
 
 1. Open the dashboard at `#remote` and switch Remote Link on.
@@ -49,7 +51,7 @@ On the computer that should use the Home's providers:
 
 Connecting restarts OpenCodex on this computer. Codex turns that are already running finish first, and new requests can fail for up to a minute while it restarts. The dashboard then reloads by itself and shows the Child link. Codex keeps using `http://127.0.0.1:<port>/v1` on this computer, with no token and no environment variable to set: the local OpenCodex relays each request to the Home, which serves it with its own providers and accounts.
 
-The Child waits for its configured port while the old process releases it. If a CLI-managed restart still fails, run `ocx start` on the Child and check `~/.opencodex/restart-handoff.log`. In the desktop app, the app starts and supervises the replacement automatically.
+The Child waits for its configured port while the old process releases it. If a CLI-managed restart fails and the previous listener cannot be restored, OpenCodex reports a restart recovery failure. To recover, run `ocx start` on the Child and check `~/.opencodex/restart-handoff.log`. In the desktop app, the app starts and supervises the replacement automatically. A dashboard disconnect retries temporary lock conflicts for up to 30 seconds. If the lock stays busy, the standalone replacement does not start. Check `ocx status` and restart OpenCodex.
 
 An explicit `ocx stop` on a Remote Link Child stops its proxy and, when shared restoration succeeds, restores native Codex routing, its catalog and backed-up resume-history metadata and removes the managed Grok configuration. Before stopping the process or service, it removes file integrations created by the Link (such as Pi or OpenCode), preserving pre-existing standalone integrations and user edits. If cleanup is refused, the listener stays bound with synchronization paused; repair the reported configuration or ownership evidence and retry `ocx stop`. To leave Home after a refused stop, `ocx disconnect --recover-config --yes` completes configuration recovery and restarts the retained Child as standalone OpenCodex. A stop or recovery still in progress continues to refuse restart. If the running Child cannot prove support for safe stop, update and restart it through its supervisor before retrying. The saved Home connection is kept; use `ocx disconnect` to remove that connection.
 
@@ -349,7 +351,7 @@ On a Home, every Remote Link row carries what the Home last learned about that C
 - `Catalog current` or `Catalog out of date`. `Codex restart needed (<n>)` and `Codex not running` appear only once the Child reports its Codex state, which a later release adds; no released Child sends it yet, so those two badges do not appear today.
 - the last operation, as `Last <operation>: <state>` with its reason in monospace, and the running one while a job holds the link.
 
-When the Home cannot update that Child itself, the row says what to do instead: use Check for Updates in OpenCodex Desktop there, update by hand, through `mise`, or let GOAT do it. An unknown reason prints as a token rather than a guessed sentence.
+When the Home cannot update that Child itself, the row says what to do instead: use Check for Updates in OpenCodex Desktop there, update by hand, through `mise`, or let GOAT do it. A Windows Child installed with a package manager cannot be updated from the Home: its row offers no **Update** and says to update OpenCodex directly on the Windows computer, and the Child's own dashboard gives the same guidance when you check for updates there. If the Home has not recorded the platform of a Child it last checked before this behavior shipped, its row offers no **Update** either and asks you to check that Child again; **Check** or `ocx link check` refreshes the row. An unknown reason prints as a token rather than a guessed sentence.
 
 The four actions start the same job as the CLI, so they need the same versions on the Child:
 

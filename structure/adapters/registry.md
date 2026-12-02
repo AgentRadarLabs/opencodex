@@ -59,12 +59,12 @@ The shared `src/adapters/coding-agent/turn.ts` calls the synchronous `IncomingMe
   and print a single numeric version at or above the minimum. The verdict binds to the executable’s
   real path, device, inode, size, modification time and change time. The adapter checks this identity
   after workspace setup, re-probes a replacement and launches the verified real path. A cancelled request reaps its uncached probe without recording a verdict. The CLI owns its Google sign-in,
-  so the `antigravity-acp` row is keyless (`authKind: "key"`, `keyOptional`). The init wizard skips the key question
+  and `src/adapters/agy-acp/profiles.ts` resolves the explicitly selected local CLI home once per turn. The default inherits the host login; named accounts on POSIX use agy-owned private file storage and fail closed if unavailable. OpenCodex checks file metadata only. Thus the `antigravity-acp` row is keyless (`authKind: "key"`, `keyOptional`). Live discovery opens an empty ACP session for the selected CLI profile, reads the model selector, and collects the thought levels only from states acknowledging each requested Gemini or Claude model. The process exits before any prompt. Missing thought selectors produce empty effort lists. A confirmed model with no thought option runs with CLI-managed thinking even if the client sends a global effort. Advertised selectors still require acknowledgement. Cache entries and cooldowns are scoped to the selected profile directory identity, including when a label is deleted and registered again. Manual refresh also converges the Codex catalog. The init wizard skips the key question
   and omits the key field for ACP. The login command prints the host sign-in command, and API-key validation
   refuses ACP before any request. Key-optional LiteLLM still accepts a key or an environment reference. Structural config validation
   (`src/config/schema/agy-acp-references.ts`) shares the static model roster in `src/providers/registry/agy-acp-models.ts`
   with the registry and refuses keys, pools, account settings,
-  non-Gemini models and any use as a combo target, a combo's `decisionModel`, a subagent fallback, a managed subagent default, automatic compaction, a `memoryModels` phase or the
+  non-Gemini/Claude models and any use as a combo target, a combo's `decisionModel`, a subagent fallback, a managed subagent default, automatic compaction, a `memoryModels` phase or the
   `shadowCallIntercept` target. Validation masks credential-shaped diagnostic path segments. A disk
   read drops an ACP memory phase and ACP subagent fallback entries, disables an ACP shadow-call target or
   managed subagent default sync, and removes the automatic trigger from an ACP compaction override. Per-model fallback chains emptied by the repair are removed individually. File diagnostics
@@ -93,11 +93,19 @@ The shared `src/adapters/coding-agent/turn.ts` calls the synchronous `IncomingMe
   Compact turns are refused before reasoning retention can write an archive. In a combo, the
   preflight refusal excludes the candidate without treating it as an attempted send.
   Each `session/prompt` reserves and reports one physical inference send from
-  the shared request budget, including a retried turn. Model selection is phase-aware and fails closed when the Gemini model is not
+  the shared request budget, including a retried turn. Model selection is phase-aware and fails closed when the selected Gemini or Claude model is not
   confirmed against the current complete selector, including after a reply that reuses an opaque model ID.
-  Explicit non-Gemini evidence in the model ID or label invalidates the selection. The adapter checks the model and thinking level again after processing all complete frames in the current stdout batch and before spending the dispatch permit.
+  Explicit disallowed or contradictory model-family evidence in the model ID or label invalidates the selection. The adapter checks the model and thinking level again after processing all complete frames in the current stdout batch and before spending the dispatch permit.
   Selection rejects duplicate setting IDs, oversized snapshots and nested groups. The adapter ignores updates
   until it has a session ID and accepts updates only for that session. Permission requests are answered `cancelled`.
+  Caller-advertised tools use the capture-only CodeBuddy MCP helper. Each leg returns at most one
+  matching call to the host after child cleanup; the host executes it under its own tool permissions.
+  Both argument aliases are limited to depth 64, 10,000 JSON values, and 2 MiB of serialized UTF-8.
+  A frame handling error fails the current turn through the usual child cleanup.
+  Updates are tracked by call ID so a same-batch failure or non-permission cancellation drops a pending call.
+  Inline user and tool-result images require ACP image capability and enforce per-image and aggregate
+  encoded byte limits before sending `session/prompt`. Text replay under pressure keeps
+  the latest request, preceding proposal and paired tool result within the prompt limit.
   Selection errors use fixed text. Answer and reasoning
   deltas each pass through a bounded streaming redactor for minted OpenCodex credentials, Bearer values,
   OAuth token fields, and token-shaped JWT and API-key strings. Long values stay masked across frames.
@@ -112,7 +120,7 @@ The shared `src/adapters/coding-agent/turn.ts` calls the synchronous `IncomingMe
   child can start. Retained workspaces can accumulate when cleanup repeatedly cannot be confirmed.
   A confirmed spawn failure without an assigned PID leaves no process to reap. Deferred startup errors
   are handled even if the child has no pipes. The adapter parses a final stdout reply without a trailing newline and fails an unanswered turn at EOF.
-  The version probe and each turn start with a fresh private workspace containing only an empty temp directory.
+  The probe and turn workspaces start empty. A turn with caller tools stages a private catalog in its temp directory.
   On POSIX, workspace removal follows confirmed leader exit and a group check returning ESRCH after SIGKILL or
   ESRCH. Descendants that deliberately leave the process group are outside that check. Removing the workspace
   exposes no pre-existing user files. Windows requires successful
@@ -370,6 +378,44 @@ and exempting them would restore the silent drop the scanner exists to prevent. 
 the decoder share one predicate so a request cannot be exempted here and reduced to a marker
 there.
 
+Video is the one kind whose carrier depends on the model. `src/adapters/video-input-carrier.ts`
+checks the normalized request's `video` parts (`src/responses/video-input.ts`) after the typed
+scan, which refuses an `input_video` block outside user or developer content because no
+converter there builds a part.
+
+Every inline video goes through one decoder, `parseMediaDataUrl` in `src/lib/media-data-url.ts`,
+called as `parseInlineVideo` with the `MAX_INLINE_VIDEO_BYTES` (50 MiB decoded) cap. It accepts
+exactly `data:<type>/<subtype>[;<attribute>=<value>]...;base64,<payload>` with canonical standard
+base64 (length a multiple of four, at most two trailing `=`, zero unused bits), which is the set
+of payloads that decode and re-encode to themselves; the size verdict comes from the payload
+length before any scan, and nothing is decoded on the request path. Input admission charges its
+`decodedBytes` (for a URL it refuses, a conservative upper bound: native Responses passthrough
+skips the guard and forwards the original body), the guard refuses on its refusal, both Chat conversions (`chatBodyVideoRefusal`)
+refuse before they build or serialize anything, and the Gemini `inline_data` and translated-Chat
+`video_url` builders send its `mime` and canonical `base64`. Rounds 4–6 of the review on #9131
+each found a different consumer reading a data URL its own way; `tests/lib/media-data-url.test.ts`
+holds the decoder to a strict decode-and-re-encode oracle and `tests/adapters/video-input-guard.test.ts`
+checks every consumer against the decoder over seeded mutations.
+
+The `google` wire carries decoded-valid inline video and the YouTube and Files API URIs that
+`src/adapters/google-video-uri.ts` allowlists; any other remote URL is refused. The translated Chat
+builder (`provider.adapter === "openai-chat"`, not merely the inherited wire) emits the Chat
+`video_url` part only in user messages and only for a model whose `modelCapabilities`,
+`modelInputModalities` or provider `inputModalities` declares `video`; absent evidence is a
+refusal. Every other wire refuses. The exempt Responses wire and native Chat forward the original
+body. Each refusal is fixed vocabulary and names no URL or byte. A builder-path video refusal throws
+`UnsupportedInputModalityError`, which `adapterBuildRefusal` in
+`src/server/responses/passthrough-build-error.ts` answers as 400 `unsupported_input_modality` (the
+code `runTurn` emits, and a combo hop code); audio, file and declaration refusals keep the generic
+builder 400. Both Chat conversions also refuse a `video_url` outside user content (the typed scan
+reads the Chat spelling too); the Chat handler applies `chatBodyVideoRefusal` before the
+Cursor/Kiro usage estimate serializes the messages, and its routing catch returns that refusal
+before the protocol check. Those Chat refusals are `ChatUnsupportedInputModalityError` and reach
+the client as 400 `unsupported_input_modality` too. The builder refusal is not marked
+non-replayable: nothing was sent, and the marker would stop the combo loop before it reads the hop
+code (`tests/responses/responses-combo-video-hop.test.ts`). The Gemini and Chat builders no longer
+write a video text marker.
+
 `src/adapters/input-media-guard.ts` guards adapters created by the registry after effective
 wire selection. It enables the audio exemption only for `openai-chat`. A translated
 `buildRequest` refuses unsupported inputs through the existing 400 error path; `runTurn` emits
@@ -391,7 +437,8 @@ upstream token formula; base64 inflation is not charged, and the scanner and gua
 the payload.
 
 `tests/adapters/openai/openai-chat-audio.test.ts` covers user and tool-result audio mapping;
-`tests/adapters/adapter-input-media-guard.test.ts` covers hook ordering, refusal positions and
+`tests/adapters/video-input-guard.test.ts` covers each video carrier and refusal through registered
+adapters. `tests/adapters/adapter-input-media-guard.test.ts` covers hook ordering, refusal positions and
 raw passthrough; `tests/responses/chat-media-translation.test.ts` reaches the real HTTP
 translation boundary and verifies that supported audio is forwarded while unsupported media
 sends no upstream request; `tests/server/input-admission.test.ts` covers decoded-byte charging.

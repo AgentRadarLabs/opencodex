@@ -30,9 +30,9 @@ import { logsTabKeyDown, readTabFromHash, selectLogsTab } from "./logs-tab-keydo
 import { isModelRerouted, modelTitle, type ModelTitleTierOutcome } from "./logs-model-title";
 import { speedLabel } from "./logs-speed-label";
 import { decodeRateLabelKeys } from "./logs-decode-rate";
-import { failureAttributionLabels, failureDetailLabel, failureSummary, upstreamConditionLabel } from "./logs-failure-summary";
+import { failureAttributionLabels, failureDetailLabel, failureSummary, isInterruptedWebSocketDelivery, upstreamConditionLabel } from "./logs-failure-summary";
 import "./logs-decode-rate.css";
-import { effectivePriorityLowerBound, estimateReasonsForBilling, formatCredits, formatEstimatedUsd, formatEstimatedUsdValue, formatUsdPrecise, summarizeEstimatedCosts, type CostBilling, type CostEstimateReason as BillingEstimateReason } from "./logs-cost-format";
+import { effectivePriorityLowerBound, estimateReasonsForBilling, formatCredits, formatEstimatedUsd, formatEstimatedUsdValue, formatUsdPrecise, summarizeEstimatedCosts, type CostBilling, type PartialCostResult, type CostEstimateReason as BillingEstimateReason } from "./logs-cost-format";
 import { cacheSplit, isCursorUsageProvider, tokensTitle } from "./logs-token-title";
 import {
   sanitizeLogEntryRouteDecision,
@@ -46,6 +46,7 @@ import type {
   RequestSpendTotals,
   ResendPermission,
 } from "../../../src/usage/telemetry-contract";
+import { ACCOUNT_LOG_LABEL_RE } from "../../../src/usage/telemetry-contract";
 import {
   classifyRequestOutcome,
   type RequestOutcomeClass,
@@ -76,7 +77,7 @@ type MetricUnavailableReason =
   | "usage_missing" | "usage_unsupported" | "output_missing" | "invalid_duration"
   | "price_unmatched" | "invalid_cache_breakdown"
   | "invalid_usage" | "combo_attempt_unavailable"
-  | "ttft_missing" | "decode_window_too_short"
+  | "ttft_missing" | "decode_window_missing" | "decode_window_too_short"
   | "credit_cost_unrepresentable";
 
 /** The proxy's reason vocabulary; the shared formatter owns the billing-basis filter. */
@@ -113,6 +114,7 @@ type CostResult =
     };
     estimateReasons: CostEstimateReason[];
   }
+  | PartialCostResult
   | { kind: "unavailable"; reason: MetricUnavailableReason };
 
 interface LogDisplayMetrics {
@@ -140,10 +142,17 @@ interface LogFailureAttribution {
 }
 
 interface LogAttempt extends LogFailureAttribution {
+  codexWsStage?: {
+    sent: boolean;
+    closeCode: number | null;
+    relayedEvents: number;
+    terminalEvent: string | null;
+  };
   ordinal: number;
   provider: string;
   model: string;
   adapter: string;
+  accountLogLabel?: string;
   status: number;
   durationMs: number;
   sendCount: number;
@@ -206,6 +215,8 @@ export interface LogEntry extends LogFailureAttribution {
    * numeric HTTP status alone and reported an incomplete 200 as a plain success.
    */
   terminalStatus?: string;
+  terminalSource?: string;
+  transportPhase?: string;
   closeReason?: "terminal" | "client_cancel" | "non_stream" | "body_stall" | "body_overflow";
   /** Upstream spend for the whole logical request, aggregated across attempts and combo children. */
   spend?: RequestSpendTotals;
@@ -331,6 +342,7 @@ const METRIC_REASON_KEYS = {
   invalid_usage: "logs.detail.reason.invalid_usage",
   combo_attempt_unavailable: "logs.detail.reason.combo_attempt_unavailable",
   ttft_missing: "logs.detail.reason.ttft_missing",
+  decode_window_missing: "logs.detail.reason.decode_window_missing",
   decode_window_too_short: "logs.detail.reason.decode_window_too_short",
   credit_cost_unrepresentable: "logs.detail.reason.credit_cost_unrepresentable",
 } as const satisfies Record<MetricUnavailableReason, string>;
@@ -341,6 +353,7 @@ const ESTIMATE_REASON_KEYS = {
   expected_price_overlay: "logs.detail.estimate.expected_price_overlay",
   provider_cost_overlay: "logs.detail.estimate.provider_cost_overlay",
   priority_lower_bound: "logs.detail.estimate.priority_lower_bound",
+  service_tier_transmitted: "logs.detail.estimate.service_tier_transmitted",
 } as const satisfies Record<CostEstimateReason, string>;
 
 /**
@@ -960,6 +973,9 @@ export default function Logs({ apiBase }: { apiBase: string }) {
                        {speedLabel(log) && <span className="badge badge-amber">{speedLabel(log)}</span>}
                        <ProtocolBadge trace={log.protocolTrace} t={t} />
                      </span>
+                     {isInterruptedWebSocketDelivery(log) && (
+                       <span className="text-[12px] text-danger">{t("logs.status.streamInterrupted")}</span>
+                     )}
                      <span className="log-reqid block max-w-full truncate font-mono text-[11.5px] text-fg-subtle" title={log.requestId}>{log.requestId ?? "-"}</span>
                    </span>
                  </td>
@@ -1014,7 +1030,12 @@ export default function Logs({ apiBase }: { apiBase: string }) {
                   </td>
                   )}
                   {columns.cost && (
-                  <td className={cn("text-right tabular-nums", log.displayMetrics?.cost?.kind === "value" ? "font-mono" : "font-sans text-fg-subtle")}>
+                  <td
+                    className={cn("text-right tabular-nums", log.displayMetrics?.cost?.kind === "value" ? "font-mono" : "font-sans text-fg-subtle")}
+                    title={log.displayMetrics?.cost?.kind === "partial"
+                      ? t("logs.cost.partialMissing", { count: log.displayMetrics.cost.unpricedAttempts })
+                      : undefined}
+                  >
                     {formatEstimatedUsd(log.displayMetrics?.cost, t, localeTag)}
                   </td>
                   )}
@@ -1132,7 +1153,9 @@ function LogDetailDialog({
           </h3>
           <button type="button" className="btn btn-ghost btn-sm" onClick={onClose} aria-label={t("common.cancel")}><IconX /></button>
         </div>
-        {summary.description && <p className="modal-desc">{summary.description}</p>}
+        {isInterruptedWebSocketDelivery(detail)
+          ? <p className="modal-desc">{t("logs.detail.streamInterrupted1006")}</p>
+          : summary.description && <p className="modal-desc">{summary.description}</p>}
 
         <section className="log-detail-section" aria-labelledby="log-detail-basic">
           <h4 id="log-detail-basic" className="log-detail-section-title">{t("logs.detail.section.basic")}</h4>
@@ -1331,6 +1354,13 @@ function LogDetailDialog({
                 </ul>
               )}
             </>
+          ) : cost?.kind === "partial" ? (
+            <div className="log-detail-grid">
+              <span className="muted">{t("logs.detail.costSubtotal")}</span>
+              <span className="mono">{formatEstimatedUsdValue(cost.subtotalUsd, t, localeTag)}</span>
+              <span className="muted">{t("logs.detail.unavailableReason")}</span>
+              <span>{t("logs.cost.partialMissing", { count: cost.unpricedAttempts })}</span>
+            </div>
           ) : (
             <div className="log-detail-grid">
               <span className="muted">{t(unavailableCredit ? "logs.detail.section.costBilled" : "logs.detail.costTotal")}</span>
@@ -1371,18 +1401,21 @@ function LogDetailDialog({
                   // WHY in a vocabulary an operator can act on. `errorCode` stays behind it
                   // rather than being dropped: it is the exact wire code, which is what a bug
                   // report needs.
-                  const reason = attemptFailure.cause
-                    ?? attempt.errorCode
-                    ?? (attempt.recoveryKinds.length
-                      ? attempt.recoveryKinds.map(kind => t(recoveryKindKey(kind))).join(", ")
-                      : undefined)
-                    ?? (attemptCost?.kind === "unavailable" ? t(metricReasonKey(attemptCost.reason)) : t("logs.detail.attempt.completed"));
+                  const recovery = attempt.recoveryKinds.map(kind => t(recoveryKindKey(kind))).join(", ");
+                  const reason = attemptFailure.cause ?? attempt.errorCode
+                    ?? (recovery || attemptCost?.kind !== "unavailable"
+                      ? t("logs.detail.attempt.completed") : t(metricReasonKey(attemptCost.reason)));
                   return (
                     <tr key={`${attempt.ordinal}-${attempt.provider}-${attempt.model}`}>
                       <td className="num mono">{attempt.ordinal}</td>
                       <td>
                         <span>{formatProviderDisplayName(attempt.provider, t)}</span><br />
                         <span className="mono muted log-detail-break">{attempt.model}</span>
+                        {typeof attempt.accountLogLabel === "string" && ACCOUNT_LOG_LABEL_RE.test(attempt.accountLogLabel) && (
+                          <div className="muted text-caption log-detail-break">
+                            {t("logs.detail.attempt.account")} <span className="mono">{attempt.accountLogLabel}</span>
+                          </div>
+                        )}
                         {(attempt.requestedEffort || attempt.effectiveEffort) && (
                           <>
                             <br />
@@ -1424,7 +1457,11 @@ function LogDetailDialog({
                           </span>
                         )}
                       </td>
-                      <td className="log-detail-break">{reason}</td>
+                      <td className="log-detail-break">
+                        {attempt.status >= 100 && <><span className="mono">{attempt.status}</span>{" · "}</>}
+                        {reason}
+                        {recovery && <div className="muted text-caption">{recovery}</div>}
+                      </td>
                     </tr>
                   );
                 })}</tbody>

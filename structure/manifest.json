@@ -328,6 +328,8 @@
       "scope": "The optional expert consultation sidecar: manual/preflight/adaptive policies, evidence, durable task allowance, metadata activity, and loopback routing.",
       "documents": [
         "src/advisor/",
+        "src/server/management/advisor-routes.ts",
+        "src/server/advisor-destination.ts",
         "src/server/responses/advisor-slot.ts",
         "src/server/responses/advisor-question.ts",
         "src/server/responses/advisor-plan-slot.ts",
@@ -467,8 +469,9 @@
       "path": "transports/responses-combo-boundaries.md",
       "tier": 3,
       "title": "Combo Streaming Boundaries",
-      "scope": "Combo preflight output commitment, turn lease lifetime, and bounded hop warnings. Original client labels on terminal envelopes and failed-turn request identities.",
+      "scope": "Combo preflight output commitment, turn lease lifetime, and bounded hop warnings. Reasoning-effort diagnostic limits for repair and fallback. Original client labels on terminal envelopes and failed-turn request identities.",
       "documents": [
+        "src/providers/reasoning-metadata.ts",
         "src/server/"
       ]
     },
@@ -748,6 +751,29 @@
         "src/server/responses/passthrough-completion.ts",
         "src/server/responses/passthrough-dispatch.ts",
         "src/codex/catalog/routed-gather.ts"
+      ]
+    },
+    {
+      "path": "providers/zai-image-detail.md",
+      "tier": 4,
+      "title": "Z.AI Image Detail",
+      "scope": "Exact-destination Responses projection that degrades unsupported original image detail to high for Z.AI.",
+      "documents": [
+        "src/adapters/openai-responses/zai-input.ts",
+        "src/adapters/openai-responses/passthrough.ts"
+      ]
+    },
+    {
+      "path": "providers/aimlapi.md",
+      "tier": 4,
+      "title": "AI/ML API",
+      "scope": "Type-filtered Chat discovery, seeded models and attribution headers bound to the preset destination.",
+      "documents": [
+        "src/providers/registry/entries-extended.ts",
+        "src/providers/registry.ts",
+        "src/providers/registry-static-headers.ts",
+        "src/providers/routed-config.ts",
+        "src/oauth/index.ts"
       ]
     },
     {
@@ -1239,6 +1265,20 @@
       ]
     },
     {
+      "path": "clients/connections.md",
+      "tier": 5,
+      "title": "Client Connections",
+      "scope": "Read-only Connections view (desired, observed, owner, drift, restore preview) and the Claude Code first-party preview.",
+      "documents": [
+        "gui/",
+        "src/claude/",
+        "src/codex/",
+        "src/integrations/",
+        "src/lib/",
+        "src/server/"
+      ]
+    },
+    {
       "path": "clients/claude-desktop-config-reads.md",
       "tier": 5,
       "title": "Claude Desktop Configuration Reads",
@@ -1531,7 +1571,9 @@
         "src/client/machine-listener.ts",
         "src/client/link-home.ts",
         "src/client/link-parity-reporter.ts",
+        "src/client/runtime-recycle.ts",
         "src/client/runtime-restart.ts",
+        "src/client/runtime-rollback.ts",
         "src/cli/link-apply-restart.ts",
         "src/cli/status-codex-settings.ts",
         "src/cli/status-link.ts",
@@ -1667,6 +1709,16 @@
   "contracts": {
     "version": 1,
     "entries": [
+      {
+        "id": "reasoning-effort-diagnostic-limits",
+        "owner": {
+          "document": "transports/responses-combo-boundaries.md",
+          "anchor": "reasoning-effort-diagnostics"
+        },
+        "dependents": [
+          "providers-and-adapters.md"
+        ]
+      },
       {
         "id": "paginated-history-writer",
         "owner": {

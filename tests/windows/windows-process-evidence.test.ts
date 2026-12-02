@@ -1,10 +1,11 @@
 // Process evidence for the checked Windows stop (#7771): creation times, the Schedule
 // service PID, the checked terminate and the exit watch. Hermetic everywhere except the
 // cases gated on real Windows, which exercise the owner snapshot and x64 FFI on our own child.
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { join } from "node:path";
 import { SPAWN_BUDGET_MS } from "../helpers/test-budget";
 import { observeClientStopOwner, readClientStopProcessStart } from "../../src/client/stop-teardown-owner";
+import { resolveWindowsCurrentSid } from "../../src/codex/windows-current-sid";
 
 import { resolveTrustedWindowsPowerShellExe, resolveTrustedWindowsSystemDirectory } from "../../src/lib/windows-elevation";
 import { windowsLauncherVbsPath } from "../../src/service/state";
@@ -77,6 +78,101 @@ const SNAPSHOT_JSON = JSON.stringify([
   { ProcessId: 20, ParentProcessId: 900, Name: "wscript.exe", CommandLine: "wscript.exe x.vbs", CreationDate: "2026-11-12T01:02:03.1234567Z" },
   { ProcessId: 4, ParentProcessId: 0, Name: "System", CommandLine: null, CreationDate: null },
 ]);
+
+describe("snapshot native wrapper owner proof", () => {
+  const created = "2026-11-12T01:02:03.1234560Z";
+  const ms = Date.parse(created);
+  const ticks = 621_355_968_000_000_000n + BigInt(ms) * 10_000n + 4_560n;
+  const sid = "S-1-5-21-100-200-300-1002";
+  const row = (pid: number) => ({ ProcessId: pid, ParentProcessId: 7, Name: "wscript.exe",
+    CommandLine: `wscript.exe "${windowsLauncherVbsPath()}"`, CurrentUserSid: sid, Owner: null, CreationDate: created });
+  const snapshot = (rows: object[], timeoutMs = 5_000) =>
+    windowsProcessSnapshot({ timeoutMs, run: async () => JSON.stringify(rows) });
+
+  test("proves only an eligible wrapper with a missing CIM owner and the same live incarnation", async () => {
+    setWindowsProcessPlatformForTests("win32");
+    const calls: number[] = [];
+    setWindowsProcessNativeForTests(fakeNative({
+      creationTime: pid => pid === 19 ? ms + 1 : ms,
+      sameUserIdentity: (pid, _withCommandLine, expectedSid) => {
+        calls.push(pid);
+        if (expectedSid !== sid && expectedSid !== "S-1-12-1-100-200-300-400") return null;
+        if (pid === 12) return { ticks: ticks + 10n }; // Same epoch ms, different CIM microsecond.
+        if (pid === 13) throw new Error("unavailable");
+        if (pid === 14) return null;
+        return { ticks };
+      },
+    }));
+    const output = await snapshot([
+      row(10), { ...row(11), CurrentUserSid: "S-1-12-1-100-200-300-400" },
+      row(12), row(13), row(14),
+      { ...row(15), CurrentUserSid: "S-1-5-18" }, { ...row(16), CurrentUserSid: "S-1-5-21-100-200-300-4294967296" },
+      { ...row(17), CommandLine: row(17).CommandLine.replace('vbs"', 'vbs.bak"') }, { ...row(18), Name: "unrelated.exe" },
+      row(19), { ...row(20), CreationDate: "invalid" }, { ...row(21), CreationDate: created.replace("4560", "457") },
+      { ...row(22), Owner: { Sid: "S-1-5-21-100-200-300-1003", ReturnValue: 0, CreationDate: created } },
+      { ...row(23), Owner: { Sid: sid, ReturnValue: 2, CreationDate: created } },
+      { ...row(24), Owner: { Sid: sid, ReturnValue: 0, CreationDate: created.replace("4560", "4570") } },
+      row(0), row(0x1_0000_0000),
+    ]);
+    expect(output?.filter(entry => entry.foreignOwner === false).map(entry => entry.pid)).toEqual([10, 11]);
+    expect(output?.filter(entry => entry.foreignOwner === true).map(entry => entry.pid)).toEqual([22]);
+    expect(calls).toEqual([10, 11, 12, 13, 14]);
+    expect(JSON.stringify(output)).not.toContain(sid);
+  });
+
+  test("bounds optional native reads and leaves unread owners unknown", async () => {
+    setWindowsProcessPlatformForTests("win32");
+    let calls = 0;
+    setWindowsProcessNativeForTests(fakeNative({ creationTime: () => ms, sameUserIdentity: () => { calls++; return { ticks }; } }));
+    const rows = Array.from({ length: 34 }, (_, i) => row(i + 100));
+    const bounded = await snapshot(rows);
+    expect(calls).toBe(32);
+    expect(bounded).toHaveLength(34);
+    expect(bounded?.slice(32).every(entry => entry.foreignOwner === null)).toBe(true);
+    const expired = await snapshot([row(201)], 0);
+    expect(calls).toBe(32);
+    expect(expired?.[0]?.foreignOwner).toBeNull();
+    setWindowsProcessNativeForTests(null);
+    expect((await snapshot([row(202)]))?.[0]?.foreignOwner).toBeNull();
+  });
+
+  test("discards proof that returns after the original snapshot deadline", async () => {
+    setWindowsProcessPlatformForTests("win32");
+    const creationPids: number[] = [];
+    let now = 0, reads = 0;
+    const clock = spyOn(performance, "now").mockImplementation(() => now);
+    try {
+      setWindowsProcessNativeForTests(fakeNative({ creationTime: pid => {
+        creationPids.push(pid);
+        return ms;
+      }, sameUserIdentity: () => {
+        reads++;
+        now = 100;
+        return { ticks };
+      } }));
+      const entries = await snapshot([row(10), row(11)], 100);
+      expect(reads).toBe(1);
+      expect(creationPids).toEqual([10]);
+      expect(entries?.map(entry => entry.foreignOwner)).toEqual([null, null]);
+      expect(entries?.[1]).toMatchObject({ pid: 11, parentPid: 7, startTime: null });
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  test("discards a native creation-time read that finishes at the snapshot deadline", async () => {
+    setWindowsProcessPlatformForTests("win32");
+    let now = 0;
+    const clock = spyOn(performance, "now").mockImplementation(() => now);
+    try {
+      setWindowsProcessNativeForTests(fakeNative({ creationTime: () => { now = 100; return ms; } }));
+      const entries = await snapshot([row(10)], 100);
+      expect(entries?.[0]).toMatchObject({ pid: 10, parentPid: 7, startTime: null, foreignOwner: null });
+    } finally {
+      clock.mockRestore();
+    }
+  });
+});
 
 describe("Windows process evidence: pure decoding", () => {
   test("FILETIME converts to epoch ms by truncation; zero is unreadable", () => {
@@ -240,6 +336,17 @@ const liveX64 = process.platform !== "win32" || process.arch !== "x64";
 
 const portablePowerShell = Bun.which("pwsh");
 
+const ownerBudgetCases = {
+  available: [32, 32],
+  expired: [0, 0],
+  "expires-during-enumeration": [0, 0],
+  "expires-during-owner": [1, 0],
+  "expires-during-refresh": [1, 1],
+  "cap-reached": [0, 0],
+  "cap-during-owner": [1, 0],
+  "cap-during-refresh": [1, 1],
+} as const;
+
 // The budgets run in one test that shares one 60 s window: a slow first PowerShell start may use
 // most of it, but a hang still fails inside the 120 s Linux batch deadline, naming the active budget.
 // "cap-reached" is the hosted-runner regression: the loop's own 1.5 s budget is fresh, but the
@@ -248,28 +355,32 @@ const portablePowerShell = Bun.which("pwsh");
 // refresh read must not start either.
 test.skipIf(process.platform !== "win32" && !portablePowerShell)("owner enrichment prioritizes this home and retains every row", async () => {
   const deadline = Date.now() + 60_000;
-  for (const budget of ["available", "expired", "expires-during-owner", "cap-reached", "cap-during-owner"] as const) {
+  for (const budget of Object.keys(ownerBudgetCases) as (keyof typeof ownerBudgetCases)[]) {
     try { await ownerEnrichmentCase(budget, deadline); }
     catch (error) { throw new Error("budget=" + budget + ": " + (error instanceof Error ? error.message : String(error)), { cause: error }); }
   }
 }, 65_000);
 
-async function ownerEnrichmentCase(budget: "available" | "expired" | "expires-during-owner" | "cap-reached" | "cap-during-owner", deadline: number): Promise<void> {
+async function ownerEnrichmentCase(budget: keyof typeof ownerBudgetCases, deadline: number): Promise<void> {
   const powershell = process.platform === "win32" ? resolveTrustedWindowsPowerShellExe() : portablePowerShell!;
   const launcher = Buffer.from(windowsLauncherVbsPath(), "utf8").toString("base64");
   // A cap equal to the reserve puts the owner cutoff at the helper's own start.
   const script = windowsProcessSnapshotScript(budget === "cap-reached" ? SNAPSHOT_OWNER_RESERVE_MS : 60_000).replace(
     "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value", "'S-1-5-21-100-200-300-1001'",
-  ).replace("[Diagnostics.Stopwatch]::StartNew()", "[pscustomobject]@{ ElapsedMilliseconds = " + (budget === "expired" ? 1500 : 0) + " }");
+  ).replace("[Diagnostics.Stopwatch]::StartNew()", "(New-FixtureClock)");
   const prelude = [
     "$script:ownerReads = 0; $script:refreshReads = 0;",
+    "function New-FixtureClock { $script:elapsed = " + (budget === "expired" ? 1500 : 0) + "; $clock = [pscustomobject]@{};",
+    "  $clock | Add-Member ScriptProperty ElapsedMilliseconds { $script:elapsed }; return $clock };",
     "function Get-CimInstance { param($ClassName, $InputObject, $ErrorAction, $OperationTimeoutSec)",
-    "  if ($InputObject) { $script:refreshReads++; return $InputObject };",
+    "  if ($InputObject) { $script:refreshReads++; " + (budget === "expires-during-refresh" ? "$script:elapsed = 1500; " : "")
+      + (budget === "cap-during-refresh" ? "$ownerBudget.Until = [DateTime]::UtcNow.AddMinutes(-1); " : "") + "return $InputObject };",
+    budget === "expires-during-enumeration" ? "$script:elapsed = 1500;" : "",
     "  1..40 | ForEach-Object { [pscustomobject]@{ ProcessId = $_; ParentProcessId = 900; Name = 'cmd.exe';",
     "    CommandLine = if ($_ -eq 40) { 'wscript.exe \"' + [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + launcher + "')) + '\"' } else { 'cmd.exe' };",
     "    CreationDate = [datetime]'2026-11-12T01:02:03Z' } } };",
     "function Invoke-CimMethod { param($InputObject, $MethodName, $ErrorAction, $OperationTimeoutSec)",
-    "  $script:ownerReads++; " + (budget === "expires-during-owner" ? "$ownerBudget.Clock.ElapsedMilliseconds = 1500; " : "")
+    "  $script:ownerReads++; " + (budget === "expires-during-owner" ? "$script:elapsed = 1500; " : "")
       + (budget === "cap-during-owner" ? "$ownerBudget.Until = [DateTime]::UtcNow.AddMinutes(-1); " : "")
       + "@{ Sid = $currentSid; ReturnValue = 0 } };",
     "$rows = & { " + script + " };",
@@ -286,14 +397,14 @@ async function ownerEnrichmentCase(budget: "available" | "expired" | "expires-du
   expect(errors).toBe("");
   expect(exitCode).toBe(0);
   const result = JSON.parse(output);
-  const rows = parseWindowsProcessSnapshot(result.Snapshot)!;
+  const rows = parseWindowsProcessSnapshot(Array.isArray(result.Snapshot) ? result.Snapshot.join("\n") : result.Snapshot)!;
   expect(rows).toHaveLength(40);
   expect(rows.map(row => row.pid)).toEqual(Array.from({ length: 40 }, (_, index) => index + 1));
-  expect(result.OwnerReads).toBe(budget === "available" ? 32 : budget === "expires-during-owner" || budget === "cap-during-owner" ? 1 : 0);
-  const refreshed = budget === "available" ? 32 : 0;
-  expect(result.RefreshReads).toBe(refreshed);
+  const [ownerReads, refreshReads] = ownerBudgetCases[budget];
+  expect(result.OwnerReads).toBe(ownerReads);
+  expect(result.RefreshReads).toBe(refreshReads);
   expect(rows[39]!.foreignOwner).toBe(budget === "available" ? false : null);
-  const ordinaryRefreshed = Math.max(0, refreshed - 1);
+  const ordinaryRefreshed = budget === "available" ? 31 : 0;
   expect(rows.slice(0, ordinaryRefreshed).every(row => row.foreignOwner === false)).toBe(true);
   expect(rows.slice(ordinaryRefreshed, 39).every(row => row.foreignOwner === null)).toBe(true);
 }
@@ -337,6 +448,17 @@ test.skipIf(process.platform !== "win32")("the live capped snapshot reads and re
 }, 10_000);
 
 describe("Windows process evidence: live x64 primitive", () => {
+  test.skipIf(liveX64)("matches an expected user SID on the current process handle", () => {
+    const current = resolveWindowsCurrentSid(() => { throw new Error("native current SID unavailable"); });
+    const other = current === "S-1-5-21-1-2-3-4" ? "S-1-5-21-1-2-3-5" : "S-1-5-21-1-2-3-4";
+    const native = windowsProcessNative();
+    expect(native).not.toBeNull();
+    const identity = native!.sameUserIdentity(process.pid);
+    expect(typeof identity?.ticks).toBe("bigint");
+    expect(native!.sameUserIdentity(process.pid, false, current)?.ticks).toBe(identity!.ticks);
+    expect(native!.sameUserIdentity(process.pid, false, other)).toBeNull();
+  });
+
   test.skipIf(liveX64)("reads a child's creation time, refuses a mismatched identity and ends the bound one", async () => {
     const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], {
       stdio: ["ignore", "ignore", "ignore"], windowsHide: true,

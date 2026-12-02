@@ -1,3 +1,5 @@
+import { getProviderRegistryEntry } from "../providers/registry";
+import { resolveVideoImageInput } from "./video-image-input";
 import type { AnthropicImageRecovery } from "../server/responses/image-context-recovery";
 import type { createAnthropicThinkingRecovery } from "../server/responses/anthropic-thinking-recovery";
 import { markSidecarContextOverflow, sidecarLoopTerminalEvent, upstreamErrorCode, type SidecarLoopFailure } from "../server/responses/context-overflow";
@@ -44,8 +46,8 @@ import {
 import { parseStreamWithProgress, withHeartbeats, RoutedModelInactivityError, WebSearchConsumerInactivityError, WebSearchStreamProtocolError, WebSearchAdapterEventError } from "../web-search/progress-stream";
 import { fulfillImageCall } from "./fulfill";
 import { parseVideoCallArgs, pollVideoWithHeartbeats, buildVideoResult, createVideoBudget } from "./fulfill-video";
-import { submitVideoJob } from "./xai-video-client";
-import { downloadVideoToArtifact, createImageBudget, pruneArtifacts } from "./artifacts";
+import { videoWireFor } from "./video-wire";
+import { createImageBudget, pruneArtifacts } from "./artifacts";
 import { IMAGE_GEN_TOOL_NAME, VIDEO_GEN_TOOL_NAME } from "./synthetic-tool";
 import type { ImageBridgePlan, VideoBridgePlan } from "./types";
 import { guardEmptyToolCatalogStream, type ClientToolCatalogRestriction } from "../lib/empty-tool-catalog";
@@ -1073,7 +1075,7 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
                 fulfilled.push({ call, result: vResult, args: pArgs });
                 continue;
               }
-              const vArgs = parseVideoCallArgs(call.args);
+              const vArgs = parseVideoCallArgs(call.args, videoPlan!.model);
               const videoAuth = videoPlan!.auth;
               let vResult;
               if (!vArgs.ok) {
@@ -1082,7 +1084,6 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
                 // An unusable images.videoProvider answers the call; it never reaches any upstream.
                 vResult = { ok: false, model: videoPlan!.model, prompt: vArgs.prompt, files: [], count: 0, error: videoPlan!.unavailable };
               } else {
-                paidVideoCalls += 1;
                 const videoTimeout = videoTimeoutMs ?? 300_000;
                 const deadlineSignal = AbortSignal.timeout(videoTimeout);
                 try {
@@ -1091,9 +1092,21 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
                   const linkedDeadline = signal
                     ? AbortSignal.any([signal, deadlineSignal])
                     : deadlineSignal;
-                  const { requestId } = await submitVideoJob(
+                  const allowArtifacts = videoAuth.providerName === "xai" && videoAuth.baseUrl === (getProviderRegistryEntry("xai")?.baseUrl ?? "https://api.x.ai/v1").replace(/\/+$/, "");
+                  const resolveInput = (value: string) => resolveVideoImageInput(value, Date.now(), allowArtifacts);
+                  const image = vArgs.image === undefined ? undefined : resolveInput(vArgs.image);
+                  const lastFrame = vArgs.lastFrame === undefined ? undefined : resolveInput(vArgs.lastFrame);
+                  const keyframes = vArgs.keyframes?.map(frame => ({ ...frame, image: resolveInput(frame.image) }));
+                  const referenceImages = vArgs.referenceImages?.map(resolveInput);
+                  const wire = videoWireFor(videoAuth);
+                  paidVideoCalls += 1;
+                  const { requestId } = await wire.submit(
                     {
                       prompt: vArgs.prompt, model: videoPlan!.model,
+                      ...(image !== undefined ? { image } : {}),
+                      ...(lastFrame !== undefined ? { lastFrame } : {}),
+                      ...(keyframes !== undefined ? { keyframes } : {}),
+                      ...(referenceImages !== undefined ? { referenceImages } : {}),
                       ...(vArgs.duration != null ? { duration: vArgs.duration } : {}),
                       ...(vArgs.resolution != null ? { resolution: vArgs.resolution } : {}),
                       ...(vArgs.aspectRatio != null ? { aspectRatio: vArgs.aspectRatio } : {}),
@@ -1104,8 +1117,8 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
                   if (remainingMs <= 0) {
                     vResult = { ok: false, model: videoPlan!.model, prompt: vArgs.prompt, files: [], count: 0, error: `video generation timed out after ${Math.floor(videoTimeout / 1000)}s` };
                   } else {
-                  const pollGen = pollVideoWithHeartbeats(requestId, videoAuth, linkedDeadline, remainingMs);
-                  let pollResult: { ok: true; videoUrl: string } | { ok: false; error: string };
+                  const pollGen = pollVideoWithHeartbeats(requestId, videoAuth, linkedDeadline, remainingMs, undefined, wire.poll, wire.requireUrl);
+                  let pollResult: { ok: true; videoUrl?: string } | { ok: false; error: string };
                   try {
                     for (;;) {
                       const { value, done } = await pollGen.next();
@@ -1117,7 +1130,7 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
                   }
                   if (signal.aborted) throw new LoopError(499, "client closed request during video-bridge");
                   if (pollResult.ok) {
-                    const dlPath = await downloadVideoToArtifact(pollResult.videoUrl, vBudget, signal);
+                    const dlPath = await wire.download(requestId, pollResult.videoUrl, videoAuth, vBudget, signal);
                     vResult = buildVideoResult(dlPath, vArgs.prompt, videoPlan!.model);
                   } else {
                     vResult = { ok: false, model: videoPlan!.model, prompt: vArgs.prompt, files: [], count: 0, error: pollResult.error };

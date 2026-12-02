@@ -28,6 +28,7 @@ import {
   nativeModelRows,
   nativeReasoningEfforts,
   uniqueCatalogModelsForPublicList,
+  isNativeOpenAiProviderEnabled,
   shouldIncludeAccountBoundNativeOpenAi,
   catalogModelEfforts,
 } from "../../codex/catalog";
@@ -50,6 +51,7 @@ import { enrichProviderFromRegistry } from "../../providers/derive";
 import { ensureCodexEntitlementFreshness } from "../../codex/model-entitlements";
 import { fetchAllModels } from "./shared";
 import { CatalogGatherBusyError, gatherRoutedModels, type GatherRoutedModelsOptions } from "../../codex/catalog/routed-gather";
+import { agyCatalogSelection } from "../../adapters/agy-acp/profiles";
 import { isProviderDiscoveryInFlight, withProviderDiscoveryInFlight } from "../../codex/catalog/provider-models";
 import { captureModelDiscoveryBaseline, finalizeModelDiscovery } from "../../providers/new-model-policy-runtime";
 import { reconcileSuccessfulModelDiscoveries } from "../../providers/new-model-policy";
@@ -64,7 +66,8 @@ export async function refreshProviderDiscovery(config: OcxConfig, name: string) 
   const provider = config.providers[name];
   if (!provider || provider.disabled || provider.adapter === "jev-decision") return undefined;
   if (isProviderDiscoveryInFlight(name)) return "in-progress" as const;
-  if (!expireModelCache(name)) return getProviderDiscoveryStatus(name);
+  const authority = provider.adapter === "agy-acp" ? agyCatalogSelection()?.authority : undefined;
+  if (!expireModelCache(name, authority)) return getProviderDiscoveryStatus(name);
   return withProviderDiscoveryInFlight(name, async () => {
     const baseline = captureModelDiscoveryBaseline(config);
     const initial = initialModelSelectionPending(provider) ? captureInitialSelectionBaseline(config) : null;
@@ -710,8 +713,15 @@ export async function loadExportModels(
   // Management deliberately lists the full roster so hidden models can be enabled.
   // A client picker must also honor the provider selection, not just its blocklist.
   const visibleRouted = new Set(filterCatalogVisibleModels(rows.filter(row => !row.native), admitted));
+  // A native row is only selectable while the canonical OpenAI provider can route it. The
+  // router answers a bare `gpt-*` with `NoEnabledOpenAiProviderError` as soon as that provider
+  // is disabled, so exporting the row would hand a client a selector the proxy refuses. The
+  // account-qualified rows that `listManagementModelRows` only builds under
+  // `shouldIncludeAccountBoundNativeOpenAi` are therefore already absent here in that state.
+  const nativeRoutable = isNativeOpenAiProviderEnabled(admitted);
   const projected = attachNestedSelectors(admitted, attachExportAliasSelectors(admitted, rows.map(toExportModel)));
-  const exported = projected.filter((_, index) => !rows[index]!.disabled && (rows[index]!.native || visibleRouted.has(rows[index]!)));
+  const exported = projected.filter((_, index) => !rows[index]!.disabled
+    && (rows[index]!.native ? nativeRoutable : visibleRouted.has(rows[index]!)));
   // Retain the FINAL projection, not an input to it. A preview that rebuilt from raw provider
   // caches would miss static and forward providers, which never populate one, and would skip the
   // retention, metadata, combo and filtering this function applies afterwards.

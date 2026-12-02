@@ -25,7 +25,7 @@ import { providerTlsFetch } from "../../lib/provider-tls-profile";
 import { inheritPassiveKeyProof, markPassiveKeyTransparent } from "../../lib/passive-key-fetch-proof";
 import type { CodexWsQuotaObserver } from "./codex-ws-metadata";
 import { configuredOutboundFetch } from "../../lib/proxy-env";
-import { isLoopbackUrl, rewriteUpstream } from "../../plugins/upstream-hooks";
+import { hasUpstreamRewriters, isLoopbackUrl, rewriteUpstream } from "../../plugins/upstream-hooks";
 import {
   describeProviderEgressForLog,
   bindProviderSocketRoute,
@@ -33,14 +33,17 @@ import {
   providerEgressSendInit,
   providerEgressIsExplicit,
   resolveProviderEgress,
+  type PoolAccountRoute,
   type ProviderEgressBinding,
 } from "../../lib/provider-egress";
 import { redactSecretString } from "../../lib/redact";
 import { observeUpstreamRefusal } from "../../lib/upstream-refusal-log";
+import { inheritTlsContextProof, isTlsContextTransparentExecutor, markTlsContextTransparentExecutor } from "../../lib/tls-context-proof";
 import { outboundCredentials } from "../../lib/outbound-credential-registry";
 import { compressUpstreamRequestBody, isCanonicalCodexResponsesUrl } from "./request-compression";
 import { redeemOutboundTurnState, TURN_STATE_BINDING_INIT, turnStateBinding } from "../turn-state-handles";
 import { EXECUTOR_PHYSICAL_SEND_RECEIPT, inheritAdapterSupportExecutor, markPhysicalSendReceiptExecutor, registerAdapterSupportExecutor } from "../../lib/executor-physical-send-receipt";
+import { assertSendAdmission } from "./send-admission";
 
 export { withUpstreamHttpVersion };
 
@@ -152,10 +155,10 @@ export function wantsFreshConnection(
   if (!hostsEnv) return false;
   try {
     const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-    const host = new URL(rawUrl).hostname.toLowerCase();
+    const host = new URL(rawUrl).hostname.toLowerCase().replace(/\.$/, "");
     const targets = hostsEnv
       .split(",")
-      .map(h => h.trim().toLowerCase().replace(/^\.+/, ""))
+      .map(h => h.trim().toLowerCase().replace(/^\.+/, "").replace(/\.$/, ""))
       .filter(Boolean);
     for (const target of targets) {
       if (host === target || host.endsWith(`.${target}`)) return true;
@@ -238,6 +241,21 @@ export function sendWithConnectionPolicy(
   // retry and HTTP fallback re-enters here with the caller's original string, so each send derives
   // its own coded bytes; `headers` is already this send's private copy.
   const target = input instanceof Request ? input.url : String(input);
+  const classicalTlsHosts = process.env.OCX_TLS_CLASSICAL_GROUPS_HOSTS;
+  const classicalTls = classicalTlsHosts && wantsFreshConnection(input, classicalTlsHosts)
+    && new URL(target).protocol === "https:";
+  const requestTls = (init as BunFetchRequestInit | undefined)?.tls;
+  if (classicalTls && (init as BunFetchRequestInit | undefined)?.session && !requestTls) {
+    return Promise.reject(new Error("Cannot apply classical TLS groups to a FetchSession without explicit request TLS settings"));
+  }
+  const providerTransport = egress?.provider as { fetch?: unknown; tlsProfile?: unknown } | undefined;
+  if (classicalTls && (
+    !isTlsContextTransparentExecutor(physicalFetch)
+    || (typeof providerTransport?.fetch === "function" && !isTlsContextTransparentExecutor(providerTransport.fetch))
+    || providerTransport?.tlsProfile !== undefined
+  )) {
+    return Promise.reject(new Error("Cannot apply classical TLS groups to a custom provider transport"));
+  }
   const body = init?.body;
   const compressed = compressUpstreamRequestBody(target, body, headers);
   if (compressed) {
@@ -253,10 +271,12 @@ export function sendWithConnectionPolicy(
     headers,
     redirect: "manual",
     ...(fresh ? { keepalive: false } : {}),
+    ...(classicalTls ? { tls: { ...(init as BunFetchRequestInit | undefined)?.tls, ecdhCurve: "X25519:P-256:P-384" } } : {}),
     ...egressInit,
     ...(decide || redirectedToLoopback ? { [EGRESS_DECIDED]: true } : {}),
     ...{ [UPSTREAM_REWRITTEN]: true },
   };
+  assertSendAdmission();
   (init as Record<symbol, ((destination: string, headers: Headers) => void) | undefined> | undefined)?.[PHYSICAL_SEND_GUARD]?.(target, headers);
   // Final headers, after plugin rewrites: an upstream can only echo what it received here, so the
   // request log refuses any diagnostic that repeats one of these values (see request-log-terminal-status).
@@ -340,6 +360,11 @@ export interface ProviderFetchOptions {
    * incremental prefixes are scoped to it; absent means no caller may continue a prefix.
    */
   codexWsCaller?: string;
+  /**
+   * The pool account serving this request, read at each physical send (and for the WebSocket
+   * route decision), so a request that failover moves to another account takes that account's route.
+   */
+  account?: () => PoolAccountRoute | undefined;
   /** Revalidate/rebuild a queued request at its physical send boundary, after pacing. */
   dispatchOverride?: (input: Parameters<typeof globalThis.fetch>[0], init: RequestInit, execute: typeof globalThis.fetch,
     reacquirePacing?: (provider: OcxProviderConfig, modelId?: string) => Promise<void>) => Promise<Response>;
@@ -355,7 +380,7 @@ export function providerFetch(
   const customExecutor = (provider as OcxProviderConfig & { fetch?: typeof globalThis.fetch }).fetch;
   // The route is applied at the physical send (see `sendWithConnectionPolicy`). This binding is
   // only what that boundary needs to decide it.
-  const egressBinding: ProviderEgressBinding = { providerName, provider };
+  const egressBinding: ProviderEgressBinding = { providerName, provider, ...(options.account ? { account: options.account } : {}) };
   // Resolved per request, not once per wrapper: `providers.<name>.noProxy` is evaluated against
   // the destination, so two requests through the same executor can legitimately take different
   // routes. A malformed value throws and rejects the request rather than degrading to the
@@ -364,6 +389,7 @@ export function providerFetch(
     providerName,
     provider,
     url: typeof input === "string" ? input : input instanceof URL ? input : input.url,
+    account: options.account?.(),
   });
   // The built-in executor forwards its init to a transport that honours the proxy option.
   const configuredFetch = markEgressTransparentExecutor(Object.assign(
@@ -371,6 +397,7 @@ export function providerFetch(
     { preconnect: globalThis.fetch.preconnect?.bind(globalThis.fetch) },
   ) as typeof globalThis.fetch);
   markPassiveKeyTransparent(configuredFetch);
+  markTlsContextTransparentExecutor(configuredFetch);
   const base = customExecutor ?? configuredFetch;
   const transport = options.providerName ? providerTlsFetch(options.providerName, provider, base) : base;
   const preconnect = (...args: Parameters<typeof globalThis.fetch.preconnect>): void => {
@@ -397,6 +424,7 @@ export function providerFetch(
     { preconnect },
   ) as typeof globalThis.fetch);
   inheritPassiveKeyProof(dispatch, transport);
+  inheritTlsContextProof(dispatch, transport);
   const httpFetch = Object.assign(
     async (input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit,
       reacquirePacing?: (provider: OcxProviderConfig, modelId?: string) => Promise<void>,
@@ -411,8 +439,10 @@ export function providerFetch(
       // full decision can be made now. With an override, only the configured value is checked:
       // the override may rebuild against a different host and select a different transport, and
       // refusing on this destination would reject a request whose real route is fine.
+      // The NO_PROXY exemption is asked early only when this URL is final: a plugin rewrite may
+      // still move it, and is then decided at the physical send, before its receipt.
       if (override) egressFor(input);
-      else providerEgressSendInit(egressBinding, transport, input);
+      else providerEgressSendInit(egressBinding, transport, input, { exemption: !hasUpstreamRewriters() });
       // The hook inspects the outgoing headers and refuses the send by throwing; it is not a
       // mutator, and the copy it receives is deliberately not threaded onward. `Connection`
       // is decided inside `dispatch`, which runs after this, so the fresh-connection policy
@@ -573,6 +603,8 @@ export function providerFetch(
     unpacedFetch: markPhysicalSendReceiptExecutor(Object.assign(unpaced, { preconnect }) as typeof globalThis.fetch),
   });
   markEgressTransparentExecutor(paceAware as unknown as typeof globalThis.fetch);
+  inheritTlsContextProof(paceAware as unknown as typeof globalThis.fetch, transport);
+  inheritTlsContextProof(paceAware.unpacedFetch, transport);
   if (customExecutor === undefined && transport === base && !options.dispatchOverride) bindProviderSocketRoute(paceAware, providerName, provider);
   const { onPhysicalDispatch, dispatchOverride, beforeDispatch, accountAutoPause, ...supportOptions } = options;
   if (onPhysicalDispatch || dispatchOverride || beforeDispatch || accountAutoPause) {

@@ -1,3 +1,4 @@
+import { codexAccountEgressRoute } from "../../codex/account-egress";
 import { conversationStateAccountId, releaseRequestOwnedMainOnOutcome, isKeyedRequestOwnedMain } from "../../codex/request-owned-affinity";
 import { CodexInstallationIdUnavailableError } from "../../codex/installation-id";
 import { captureAccountAutoPauseAttempt, wasPermanentAccountRefusal } from "../../oauth/account-auto-pause";
@@ -68,6 +69,8 @@ import {
   CodexAuthContextError,
   CodexAccountCooldownError,
   CodexMainProfileDrainingError,
+  CodexMainAccountHardLockError,
+  CodexMainAccountCreditsOffError,
   headersForCodexAuthContext,
   applyCodexAuthContextToProvider,
   stripCodexRuntimeProviderFields,
@@ -122,6 +125,10 @@ export function codexLogAccountId(authCtx: CodexAuthContext): string | null {
   return authCtx.kind === "pool" || authCtx.kind === "main-pool" ? authCtx.accountId : null;
 }
 
+/** The route of the pool account this auth context sends with (`codexAccounts[].egress`), if it has one. */
+export function codexPoolAccountEgressRoute(config: OcxConfig, authCtx: CodexAuthContext) {
+  return codexAccountEgressRoute(config, codexLogAccountId(authCtx));
+}
 
 export function isFixedCodexAccount(authCtx: CodexAuthContext): boolean {
   return (authCtx.kind === "pool" || authCtx.kind === "main-pool")
@@ -832,6 +839,17 @@ export async function retryCodexPoolOnAlternateAccount(
       releaseCodexAuthContextProbeLease(firstAuthCtx);
       throw error;
     }
+    // The only alternate was main, and main's own policy refused it. The first account declined
+    // the model, so its 400 is not why this request cannot be served: returning it reports the
+    // model as unsupported while the login that can serve it is waiting for a reset. Let the
+    // owner map the policy refusal instead, which names that reset.
+    if ((error instanceof CodexMainAccountHardLockError || error instanceof CodexMainAccountCreditsOffError)
+      && await shouldRetryCodexPoolAccountModel400(firstResponse, route.modelId, options.abortSignal, parsed.modelId)) {
+      accountMovePermit?.release();
+      releaseCodexAuthContextProbeLease(firstAuthCtx);
+      await firstResponse.body?.cancel().catch(() => undefined);
+      return { kind: "transport", error, authCtx: firstAuthCtx };
+    }
   }
   // A validated request-owned main bearer is a real alternate when the failed credential was a
   // stored Pool account. It has no Pool account id to promote or cool, but it can own this one
@@ -1086,7 +1104,7 @@ export async function retryCodexPoolOnAlternateAccount(
             upstream.signal,
             connectMs,
             stream,
-            providerFetch(retryProvider, options.codexWsRuntimeIdentity, {
+            providerFetch(retryProvider, options.codexWsRuntimeIdentity, { account: () => codexPoolAccountEgressRoute(config, retryAuthCtx),
               httpOnly,
               providerName: route.providerName,
               modelId: route.modelId,

@@ -50,7 +50,7 @@ through the disk reader. A row keeps:
   names a rate limit stays `rate_limited` even when it also mentions quota, a 5xx stays a server failure
   whatever its text says, and a bare status maps to a fixed condition. It is presentation-only; routing,
   retry and recovery keep their own classifiers in `src/lib/errors.ts`. `upstreamConditionMessage` holds the
-  proxy-written sentence for each member and names only a well-formed configured provider id.
+  proxy-written sentence for each member and names only a well-formed configured provider id. Claude’s exact verification notice on HTTP 403 maps to `account_verification_required`; Messages serves a fixed Anthropic portal link, without upstream URL parameters or account IDs.
 - `rateLimitResetAt`, finite epoch milliseconds after the request and at most eight days later, derived
   server-side from the exact Meta Muse quota sentence on a Muse 429; the dashboard quota observation in
   `gui/src/muse-limit-observation.ts` reads only this number. Legacy rows that stored the sentence recover
@@ -202,7 +202,7 @@ HTTP and WebSocket.
 
 Client `Retry-After` advice is a string this proxy formats: `formatClientRetryAfter` in
 `src/lib/client-retry-after.ts` turns delay seconds (fractions round up) or an HTTP date in any RFC 9110
-form (IMF-fixdate, RFC 850, asctime, all read as GMT field by field) into
+form (IMF-fixdate, RFC 850, asctime, all read as GMT field by field, with a month-end `23:59:60` leap second carried into the following day after calendar validation) into
 an integer of seconds clamped to 0..691200 (eight days, so a weekly usage-window reset such as a local Codex account
 cooldown still reaches the client), and yields nothing for any other input. The Ollama surface keeps its
 own smaller bound (`ollamaRetryAfter`). Every other client boundary uses `formatClientRetryAfter`
@@ -269,7 +269,7 @@ the adapter request contains the resolved wire model. Local model refusals proje
 rows to client or catalog model identities and validated provider ids, omitting an untrusted routing decision. `projectAdmissionModelDeniedLog` in `src/server/admission-model-scope.ts` applies that bound before any Chat, Claude or native Messages final-log write, and before returning late guard, compact and sidecar refusals. The response builder only builds the owned envelope. The projected original selector (or fixed placeholder) is recorded explicitly even when compact routing has not initialized the context. Input-admission projection runs before either buffered or streaming delivery. Input-only ceilings are named as input limits; the actual shared context window remains separate in both direct refusals and combo-exhaustion wording. No provider diagnostic
 is interpolated into those local messages. No serialized flag, code or header mints identity. The combo ladder checks the resolved child route against both the ingress model scope and the current configured-key scope. A refused member is skipped for an eligible sibling first; when none remains, the local scope refusal uses the original client selector. Locally generated combo exhaustion returns HTTP 503 across all three wires. Chat Completions uses `server_error` with code `server_is_overloaded`. Messages uses `api_error` with code `combo_unavailable`, and Responses uses `server_error` with code `combo_unavailable`.
 The shared builders live in `src/combos/resolve.ts`, `src/server/admission-model-scope.ts`,
-`src/server/responses/input-admission.ts` and `src/oauth/generic-account-failover.ts`. See [combo output headroom](../transports/responses-failover.md#combo-output-headroom) for the strict pre-dispatch gate, including the input margin and reserve when `max_output_tokens` is omitted.
+`src/server/responses/input-admission.ts` and `src/oauth/generic-account-failover.ts`. See [combo output headroom](../transports/responses-failover.md#combo-output-headroom) for the strict pre-dispatch gate, including the input margin and reserve when `max_output_tokens` is omitted. Its `estimateInputTokens` charges media by decoded size from the string length: images at the tile proxy, audio at its own rate, and video at about 1,250 bytes per token (Gemini's ~100 tokens per second at roughly 1 Mbit/s), with a fetched video URL charged as one minute (6,000 tokens). Video size comes from the shared decoder in `src/lib/media-data-url.ts`; a data URL it refuses is charged its conservative upper bound, because native Responses passthrough forwards such a clip. The 50 MiB inline video cap is enforced at the [adapter guard](../adapters/registry.md#untranslated-input-media), not here.
 `src/lib/upstream-retry.ts` accepts finite numeric Retry-After seconds, including fractions, or dates
 accepted by `Date.parse`. Negative delays and past dates give zero.
 `fetchWithTransientRetry` stops on a transient 5xx whose bounded body prefix proves context overflow. It reads at most 16,384
@@ -279,7 +279,7 @@ and configuration-failure mentions are excluded per sentence in the unwrapped pr
 many tokens" is insufficient. An explicit "prompt is too long" suffices in the absence of a throughput signal.
 Body inspection time does not count toward the upstream slow-attempt budget, and empty chunks cannot
 starve the deadline or cancellation. `tests/lib/upstream-retry.test.ts` covers retry and cancellation.
-Before a spend-guarded retry, paced responses release their body lease by retaining bounded raw bytes via an optional caller-supplied reader. The retained body carries read failures for the receiver's usual error policy, and retry accounting keeps the upstream status.
+Before a spend-guarded retry, paced responses release their body lease by retaining bounded raw bytes via an optional caller-supplied reader. The retained body carries read failures for the receiver's usual error policy, and retry accounting keeps the upstream status. The shared detector folds negation asides without repartitioning whitespace across optional patterns; `tests/lib/definite-overflow-verdict.test.ts` checks bounded-response classification and abort-timer responsiveness through the retry helper.
 `InvalidSendBudgetError` displays only a finite non-negative number or `invalid`.
 `UpstreamRetryEvidenceError` uses fixed retry-evidence wording and retains the original rejection
 only as `Error.cause`. Chat request-read failures keep typed local size/encoding messages; other
@@ -527,6 +527,8 @@ limit are relayed unchanged, regardless of upstream chunk boundaries. The echo j
 data fields with LF before parsing JSON. It writes the rewritten payload to the first data
 field and leaves later data fields empty, preserving control lines and all line endings.
 Starts whose last event field is `error` retain their canonical form.
+The empty-tool guard relays a late LF as part of the preceding CR delimiter without buffering
+it as part of the next frame. Complete-frame origin tracking stays attached to that next frame.
 The native Messages tap
 refreshes its pending-read stall deadline on each nonempty raw chunk before frame buffering.
 The single pre-echo flag authorizes owned data under the

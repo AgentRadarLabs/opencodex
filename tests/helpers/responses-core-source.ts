@@ -42,6 +42,8 @@ export const RESPONSES_CORE_MODULES = [
   "core-auth.ts",
   "core-normalize.ts",
   "core-combo.ts",
+  // Reached from core-combo.ts: the per-target send-budget scope moved out of it (#9163).
+  "combo-send-budget-scope.ts",
   // Reached from core.ts: the keepalive head a slow streaming combo selection commits (#8326).
   "combo-selection-keepalive.ts",
   "deferred-send-reporter.ts",
@@ -50,6 +52,7 @@ export const RESPONSES_CORE_MODULES = [
   "core-combo-native.ts",
   // Reached from core-combo.ts: tool-loop continuations stay on the lane's previous target (#7298).
   "combo-tool-loop-pin.ts",
+  "command-code-decision-refusal.ts",
   // Reached from core-combo.ts: opt-in JEV session pin keeps a session on its decided target (#7525).
   "jev-session-pin.ts",
   // Reached from core-combo.ts: the JEV model backend's internal decision turn.
@@ -95,6 +98,8 @@ export const RESPONSES_CORE_MODULES = [
   "spend-storage-error.ts",
   // Reached from passthrough dispatch: local pacing refusals retain 429 and Retry-After.
   "pacing-overload.ts",
+  // Reached from core.ts, the Combo loop and the physical send: Combo admission checked again at the send.
+  "send-admission.ts",
   "reset-replay.ts",
   "passthrough-delivery.ts",
   // Reached from passthrough-delivery.ts: buffered combo children must honor a required tool_choice (#7456).

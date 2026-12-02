@@ -1,4 +1,6 @@
 {
+  "media-data-url.test.ts": "lib",
+  "video-input-guard.test.ts": "adapters",
   "anthropic-oauth-caller-system-shape.test.ts": "adapters/anthropic",
   "anthropic-oauth-internal-system-wire.test.ts": "adapters/anthropic",
   "anthropic-per-message-effort.test.ts": "adapters/anthropic",
@@ -33,6 +35,7 @@
   "provider-quota-abliteration.test.ts": "providers",
   "claude-inbound-tool-loading.test.ts": "claude-integration",
   "command-code-plan-denial.test.ts": "providers",
+  "command-code-decision-model.test.ts": "providers",
   "claude-tool-loading-destinations.test.ts": "claude-integration",
   "claude-chat-tool-dispatch.test.ts": "claude-integration",
   "claude-chat-tool-dispatch-routes.test.ts": "claude-integration",
@@ -47,5 +50,7 @@
   "google-error-details.test.ts": "adapters/google",
   "google-retry-structured.test.ts": "adapters/google",
   "google-finish-fidelity.test.ts": "adapters/google",
-  "google-request-fidelity.test.ts": "adapters/google"
+  "google-request-fidelity.test.ts": "adapters/google",
+  "json-byte-size.test.ts": "lib",
+  "zai-input.test.ts": "adapters/openai"
 }

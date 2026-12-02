@@ -12,6 +12,10 @@ import {
   type ComboPick,
 } from "./combos";
 import type { NormalizedComboConfig } from "./combos/types";
+import { cachedProviderQuotaIsExhausted } from "./combos/resolve";
+import { getCachedProviderRoutingQuota } from "./providers/quota-routing-cache";
+import { codexQuotaScopeForModel } from "./codex/routing/health-store";
+import { codexPoolHasConfirmedUsageLimit } from "./codex/routing/selection";
 import { hasOwnProvider } from "./config/provider-name";
 import { anthropicInstanceRowShapeMatches } from "./providers/anthropic-instance-id";
 import { isProviderApiKeyPaused } from "./providers/api-key-pause";
@@ -35,6 +39,7 @@ import { decodeRoutedModelId, decodeRoutedModelIdOrThrow, encodeRoutedModelId } 
 import { effectiveProviderAliasDecision, resolveModelAlias } from "./providers/default-aliases";
 import { resolveBlockedModelRedirect } from "./lib/shadow-call";
 import { workBuddyCatalogIdentity } from "./providers/workbuddy";
+import { agyCatalogSelection } from "./adapters/agy-acp/profiles";
 import { getRoutingCached } from "./codex/model-cache";
 import { codexAccountNamespaceEntries } from "./codex/account-namespaces";
 import {
@@ -180,6 +185,7 @@ export function knownModelIdsForProvider(
   const cachedModels = getRoutingCached(provName, () => {
     // This callback runs only for a scoped entry, not for each provider in an alias scan.
     const routed = routedProviderConfig(provName, prov);
+    if (routed.adapter === "agy-acp") return agyCatalogSelection()?.authority;
     let key = routed.apiKey;
     let destination = routed.baseUrl;
     if (routed.authMode === "oauth") {
@@ -533,7 +539,11 @@ function routeModelInternal(
   }
 
   if (!bypassCombos && !preservesPhysicalComboProvider(config)) {
-    const combo = tryPickComboModel(config, modelId, preview, comboPick.comboEligible, comboPick.comboRandomSeed);
+    const combo = tryPickComboModel(
+      config, modelId, preview,
+      (target, now) => comboDestinationQuotaExhausted(config, target, now),
+      comboPick.comboEligible, comboPick.comboRandomSeed,
+    );
     if (combo) {
       const concrete = `${combo.target.provider}/${combo.target.model}`;
       // The selected target is already a concrete provider/model reference. Resolve it without
@@ -772,6 +782,40 @@ export function routeCompactionModel(
 /** Resolve a combo-selected provider/model target without consulting public combo aliases again. */
 export function routeConcreteModel(config: OcxConfig, modelId: string): RouteResult {
   return routeModelInternal(config, modelId, true, undefined);
+}
+
+/**
+ * OCX-11: where a combo target physically dispatches, after provider aliases and
+ * blockedModelRedirects. A target that does not resolve keeps its configured selector; its
+ * dispatch fails on its own.
+ */
+export function resolvedComboDestination(config: OcxConfig, target: { provider: string; model: string }): { provider: string; model: string } {
+  try {
+    const route = routeConcreteModel(config, `${target.provider}/${target.model}`);
+    return { provider: route.providerName, model: route.modelId };
+  } catch {
+    return { provider: target.provider, model: target.model };
+  }
+}
+
+/**
+ * Quota-only selection reads the quota of the destination a target resolves to, after redirects:
+ * the cached quota of a key provider, or the confirmed usage limits of the canonical Codex pool.
+ */
+export function comboDestinationQuotaExhausted(config: OcxConfig, target: { provider: string; model: string }, now: number): boolean {
+  let route: RouteResult;
+  try {
+    route = routeConcreteModel(config, `${target.provider}/${target.model}`);
+  } catch {
+    return false;
+  }
+  if (cachedProviderQuotaIsExhausted(getCachedProviderRoutingQuota(route.providerName, route.provider, now), now, route.modelId)) {
+    return true;
+  }
+  return route.codexAccountMode === "pool" && !route.codexAccountId
+    && isCanonicalOpenAiForwardProvider(route.provider)
+    && codexQuotaScopeForModel(route.modelId) === "shared"
+    && codexPoolHasConfirmedUsageLimit(config, now);
 }
 
 function routeByKnownModelPattern(config: OcxConfig, modelId: string, redirectState: BlockedModelRedirectState): RouteResult | undefined {

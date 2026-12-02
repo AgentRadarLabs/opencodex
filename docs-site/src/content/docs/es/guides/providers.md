@@ -7,6 +7,12 @@ Un **proveedor** es un punto final de LLM ascendente más cómo llegar a él: un
 
 La vista general del proveedor del panel separa los detalles de conexión, el uso de la cuenta y las notas editables. Las notas aparecen una vez, debajo de las secciones de conexión y autenticación. Los ajustes preestablecidos de patrocinador compatibles también muestran una breve introducción, una etiqueta de patrocinador y enlaces al sitio o consola del proveedor. Estos enlaces conservan los parámetros de referencia del preset. La información del patrocinador se muestra solo cuando el nombre del proveedor configurado, el adaptador y el punto final coinciden con el ajuste preestablecido; nunca cambia el enrutamiento, la selección de la cuenta o los valores predeterminados.
 
+<a id="reasoning-effort-rejection-diagnostics"></a>
+
+## Diagnósticos de rechazo del esfuerzo de razonamiento
+
+Los reintentos al mismo proveedor y modelo con un esfuerzo menor, y el aprendizaje de niveles no admitidos, usan un diagnóstico de error completo de hasta 1.024 unidades de código UTF-16, incluido cualquier texto envolvente. Un diagnóstico mayor no autoriza estos reintentos ni el aprendizaje a partir de su prefijo. El cuerpo original sigue disponible para el manejo habitual de errores, incluida la conmutación ordinaria de Combo; se mantienen los límites existentes de visualización de errores del cliente. Un error legítimo pero demasiado largo tampoco activa la reducción automática del esfuerzo ni actualiza los niveles aprendidos. Los diagnósticos breves como `cannot use parameter 'reasoning_effort'` siguen identificando el esfuerzo; un campo ajeno real sigue bloqueando el reintento y el aprendizaje.
+
 <a id="openai-account-modes"></a>
 
 ## Modos de cuenta OpenAI
@@ -32,7 +38,7 @@ Para el inicio de sesión Codex en el modo Pool, la descripción general de prov
 
 Cuando la información de restablecimiento está disponible, la visión general muestra el siguiente tiempo de restablecimiento y la capacidad que se espera que se recupere como `+N% pool capacity`. **Cobertura incompleta** significa que una o más cuentas del grupo no podrían contribuir de manera segura a la estimación, por ejemplo, porque su plan o cuota es desconocido, su lectura es obsoleta o la cuenta está pausada o necesita reautenticación.
 
-Las cuentas Business Premium identificadas como `self_serve_business_prolite` cuentan como cinco unidades Standard en esta estimación. Ese peso solo sirve para mostrar capacidad: no selecciona cuentas ni crea una ventana de cinco horas si el proveedor solo informa uso semanal. La calibración sigue los [límites oficiales de Business](https://help.openai.com/en/articles/12003714-chatgpt-business-models-and-limits), comprobados el 20 de octubre de 2026. Los planes desconocidos mantienen el peso base y se informa su cantidad.
+Pro 100 (`prolite`), Pro 200 (`pro`) y Pro 500 (`promax`) cuentan como 10, 20 y 50 unidades Plus, respectivamente. Las cuentas Business Premium identificadas como `self_serve_business_prolite` cuentan como cinco unidades Standard en esta estimación. Ese peso solo sirve para mostrar capacidad: no selecciona cuentas ni crea una ventana de cinco horas si el proveedor solo informa uso semanal. La calibración sigue los [límites oficiales de Business](https://help.openai.com/en/articles/12003714-chatgpt-business-models-and-limits), comprobados el 20 de octubre de 2026. Los planes desconocidos mantienen el peso base y se informa su cantidad.
 
 Una advertencia de **Cobertura de ventana parcial** significa que algunas cuentas incluidas informaron una ventana de cuota pero no otra. La descripción general mantiene esas ventanas separadas y marca cada ventana afectada incompleta en lugar de tratar la lectura faltante como uso para esa ventana.
 
@@ -154,7 +160,9 @@ La pestaña Cuentas Antigravity muestra un nivel de membresía observado como un
 
 Gemini 4 Argon (`gemini-4-argon`) aparece en el preajuste `google` con niveles de pensamiento bajos, medios (el predeterminado) y altos. Google lo ofrece solo en el nivel pagado Gemini API, no en el nivel gratuito. El `google-antigravity`, Argon aparece con los mismos tres niveles, que se asignan a los modelos del protocolo `gemini-4-argon-low`, `-medium` y `-high`. Google lo limita a las cuentas AI Ultra y Enterprise elegibles. Cloud Code Assist sirve Argon solo al cliente Antigravity CLI, por lo que OpenCodex envía todas las solicitudes de modelos Gemini 4 y el descubrimiento de modelos con el CLI User-Agent (`antigravity/cli/1.3.4` ) y mantiene el IDE User-Agent para cualquier otro modelo. Gemini 4 Hydrogen (low, medium, high por defecto y xhigh) aparece en `google-antigravity` solo cuando la lista de modelos de tu cuenta lo incluye, y cada nivel se asigna a su modelo del protocolo `gemini-4-hydrogen-*`; solicitar `max` o `ultra` también selecciona xhigh.
 
-En Vertex AI, `gemini-4-argon`, `gemini-4-carbon` y `gemini-4-hydrogen` reciben las imágenes devueltas por herramientas, como capturas de pantalla, dentro de la respuesta de función correspondiente. El descubrimiento de modelos de Vertex AI, sus reglas de credenciales y este tratamiento se describen en [Google Vertex AI](/es/guides/google-vertex/).
+El preajuste `google` incluye Gemini 4 Neon, Hydrogen, Carbon y Argon, Gemini 3.8 Flash, Gemini 3.6 Flash, Gemini 3.5 Flash-Lite y Gemini 3.1 Pro Preview, y usa `gemini-3.6-flash` como modelo predeterminado. Google ya no ofrece `gemini-3.5-flash` ni `gemini-3.7-flash` en AI Studio y redirige sus endpoints a `gemini-3.6-flash` y `gemini-3.8-flash` ([deprecaciones](https://ai.google.dev/gemini-api/docs/deprecations), consultado el 2026-11-26), por lo que las instalaciones nuevas ya no los incluyen. Una lista de modelos guardada los conserva y una selección guardada sigue funcionando. Las estimaciones de uso de Gemini 4 Argon y Carbon usan la tarifa de lista de Google: 4 USD de entrada, 20 USD de salida y 0,20 USD de entrada en caché por millón de tokens. No se aplica la tarifa introductoria vigente hasta el 30 de noviembre de 2026.
+
+En Vertex AI, los modelos Gemini 3 y posteriores (incluidos `gemini-4-argon`, `gemini-4-carbon`, `gemini-4-hydrogen` y `gemini-4-neon`) reciben las imágenes devueltas por herramientas, como capturas de pantalla, dentro de la respuesta de función correspondiente. El descubrimiento de modelos de Vertex AI, sus reglas de credenciales y este tratamiento se describen en [Google Vertex AI](/es/guides/google-vertex/).
 
 Para Gemini en Antigravity, incluyendo Argon, los resúmenes de pensamiento marcados por el proveedor se mantienen separados de la respuesta: Responses usa elementos de resumen de razonamiento, Chat Completions usa `reasoning_content` y Messages usa `thinking` bloques. Los clientes deciden cómo mostrar esos campos. Un cliente Responses puede solicitar `reasoning.summary: "none"` para suprimir resúmenes; esto no desactiva el razonamiento interno del modelo. Una firma de pensamiento es metadatos de continuación y puede acompañar al texto ordinario, por lo que su presencia por sí sola no oculta ese texto. OpenCodex conserva texto de respuesta sin marcar incluso cuando su redacción suena como planificación o análisis.
 
@@ -269,7 +277,7 @@ Los precios de uso de Kimi Coding para `k3`, `k3[1m]`, `k3-256k`, `k3.1-pro` y `
 
 El preajuste `moonshot` (Kimi API) incluye `kimi-k3.1-pro` y `kimi-k3.1-pro-highspeed` junto a `kimi-k3` y los identificadores K2 aún admitidos. K3.1 tiene contexto de 1M de tokens, entrada de texto e imágenes y razonamiento obligatorio. El selector ofrece `low` / `high` / `max` (`max` de forma predeterminada); los esfuerzos Codex `medium` se envían como `high`, y `xhigh` como `max`. Un `none` explícito omite `reasoning_effort` para utilizar el valor predeterminado del proveedor. No se envían parámetros fijos de muestreo, como `temperature`, `top_p` o penalizaciones.
 
-Al iniciar, una lista guardada de modelos `moonshot` que aún coincida con la lista integrada anterior recibe ambos identificadores si apunta al endpoint internacional o de China. Esta actualización no añade modelos a listas editadas ni a una URL personalizada; la migración de identificadores retirados se aplica por separado. El preajuste usa ahora `kimi-k3.1-pro`, recomendado por el proveedor. `kimi-k2.5`, retirado el 2026-08-31, desaparece de los modelos iniciales de la API. Las selecciones guardadas en los endpoints oficiales internacional o chino migran a `kimi-k3.1-pro`, actualizando los metadatos integrados antiguos de contexto y razonamiento y conservando las anulaciones explícitas. Los destinos personalizados mantienen sus selecciones. `kimi-k2.6` y `kimi-k2.7-code`, incluido highspeed, siguen disponibles para usuarios existentes. Moonshot cierra la serie K2 a cuentas nuevas el 2026-10-31 y prevé retirarla a finales de diciembre de 2026; consulta la [lista de modelos de Kimi API](https://platform.kimi.ai/docs/models.md), comprobada el 2026-10-28.
+Al iniciar, una lista guardada de modelos `moonshot` que aún coincida con la lista integrada anterior recibe ambos identificadores si apunta al endpoint internacional o de China. Esta actualización no añade modelos a listas editadas ni a una URL personalizada; la migración de identificadores retirados se aplica por separado. El preajuste usa ahora `kimi-k3.1-pro`, recomendado por el proveedor. `kimi-k2.5`, retirado el 2026-08-31, desaparece de los modelos iniciales de la API. Las selecciones guardadas en los endpoints oficiales internacional o chino migran a `kimi-k3.1-pro`, actualizando los metadatos integrados antiguos de contexto y razonamiento y conservando las anulaciones explícitas. Los destinos personalizados mantienen sus selecciones. `kimi-k2.6` y `kimi-k2.7-code`, incluido highspeed, siguen disponibles para usuarios existentes. Moonshot cierra la serie K2 a cuentas nuevas el 2026-10-31 y prevé retirarla a finales de diciembre de 2026; consulta la [lista de modelos de Kimi API](https://platform.kimi.ai/docs/models.md), comprobada el 2026-10-28, y la [página de precios de Kimi API](https://platform.kimi.ai/docs/pricing/chat), que mantenía ese plan el 2026-11-26. Los modelos iniciales conservan ambos identificadores hasta que Moonshot publique la fecha de retirada.
 
 Un proveedor personalizado de `openai-chat` puede habilitar esta opción cuando su proveedor documente compatibilidad con `prompt_cache_key`:
 
@@ -472,6 +480,19 @@ están en la página [Catálogo de proveedores con clave API](/es/guides/api-key
 
 <a id="4-local-providers"></a>
 
+### RunAPI
+
+[RunAPI](https://runapi.host/register?aff=5RJC) es un patrocinador Standard; el enlace conserva su
+parámetro de referencia. Selecciona **RunAPI** en **Añadir proveedor** o ejecuta
+`ocx provider add runapi` e introduce una clave API de RunAPI. El preajuste usa la URL base
+`https://runapi.host/v1` con Chat Completions de OpenAI, y el descubrimiento en vivo de `/v1/models`
+muestra los modelos que tu clave puede usar; el preajuste no fija ninguna lista de modelos ni un modelo
+predeterminado. RunAPI es una pasarela unificada a más de 200 modelos de OpenAI, Anthropic, Google, xAI,
+DeepSeek, Alibaba, Moonshot y otros, con pago por uso. Admite OpenAI Chat Completions, OpenAI Responses
+y Anthropic Messages, según el modelo. Un proveedor guardado con la URL base anterior
+`https://runapi.co/v1` conserva ese punto final; cambia su URL base a `https://runapi.host/v1` para
+seguir el preajuste.
+
 ## 4. Proveedores locales
 
 Apunte opencodex a un servidor local compatible con OpenAI, normalmente con una clave en blanco:
@@ -521,6 +542,8 @@ La sección **Límites de solicitudes** de la descripción general de proveedore
 
 Proveedores con una consulta activa: OpenAI/Codex, Anthropic, xAI, Cursor, Kimi, Google Antigravity, OpenCode Go, OpenRouter, DeepSeek, ClinePass, Z.AI, MiniMax, Moonshot, Venice, Synthetic, DeepInfra, Neuralwatt, Command Code y proveedores personalizados basados en a6api o Abliteration.
 
+**Saldos de Venice.** Cualquier alias de proveedor que utilice el endpoint canónico `https://api.venice.ai/api/v1` puede mostrar ventanas separadas de saldo DIEM y USD. La ventana DIEM también muestra el uso del periodo cuando está disponible. La sonda consulta primero `/billing/balance` y recurre a `/api_keys/rate_limits` si la facturación falla o no devuelve un saldo utilizable.
+
 **Uso mensual de Anthropic.** Las cuentas con facturación por uso, como las de Enterprise,
 pueden mostrar una barra mensual cuando Anthropic indica que el uso adicional está activado
 y no informa de ventanas del plan. La barra se muestra sin fecha de restablecimiento y desaparece
@@ -560,10 +583,12 @@ Un resultado denegado por acceso no prueba por sí mismo un inicio de sesión ve
 
 Las solicitudes de chat compatibles con la traducción OpenAI reducen las imágenes en línea cuando sus datos base64 combinados superan los 3,5 MiB. Las imágenes más antiguas pierden detalle primero. Este es un presupuesto de imagen de mejor esfuerzo, por lo que el texto grande, los esquemas o las imágenes que no se pueden procesar aún pueden exceder un límite de solicitud ascendente. Las URL de imágenes remotas no se descargan y las imágenes que no se pueden reducir permanecen adjuntas. El passthrough de Native Chat mantiene sus bytes de imagen originales.
 
+Tras ajustar las imágenes al límite de tamaño, las solicitudes a Venice amplían las imágenes pequeñas en línea hasta que su lado más corto mida 64 píxeles, siempre que se puedan leer sus dimensiones y el códec confirme que la imagen de origen tiene como máximo 16 millones de píxeles. Si se omite la ampliación o falla, la solicitud conserva la imagen del paso anterior, que puede haberse vuelto a codificar. Venice aún puede rechazar una imagen que no alcance su tamaño mínimo.
+
 
 ### Cambios del catálogo y cuotas
 
-Mientras un inicio de sesión esté en curso, **Cuentas** ofrece **Cancelar** al aparecer instrucciones. Las plazas Business Premium `self_serve_business_prolite` pesan cinco unidades Standard en la estimación, según los límites Business oficiales citados en la sección de capacidad, verificados el 20 de octubre de 2026. No cambia selección de cuentas ni crea ventanas que no informe el proveedor. Un grupo OAuth Anthropic activado con dos o más cuentas ofrece estimación equivalente, con igual peso por cuenta; usa últimas lecturas sin consultas extra y señala cobertura incompleta por pausa, reautenticación o datos obsoletos. Con el grupo desactivado o una sola cuenta muestra su lectura individual.
+Mientras un inicio de sesión esté en curso, **Cuentas** ofrece **Cancelar** al aparecer instrucciones. Pro 100 (`prolite`), Pro 200 (`pro`) y Pro 500 (`promax`) cuentan como 10, 20 y 50 unidades Plus, respectivamente. Las plazas Business Premium `self_serve_business_prolite` pesan cinco unidades Standard en la estimación, según los límites Business oficiales citados en la sección de capacidad, verificados el 20 de octubre de 2026. No cambia selección de cuentas ni crea ventanas que no informe el proveedor. Un grupo OAuth Anthropic activado con dos o más cuentas ofrece estimación equivalente, con igual peso por cuenta; usa últimas lecturas sin consultas extra y señala cobertura incompleta por pausa, reautenticación o datos obsoletos. Con el grupo desactivado o una sola cuenta muestra su lectura individual.
 
 Las configuraciones v1 migran al marcador 2 y una fila compatible con opciones. Se guarda una sola copia `~/.opencodex/config.json.pre-openai-tiers-v2.bak`; `cp ~/.opencodex/config.json.pre-openai-tiers-v2.bak ~/.opencodex/config.json` la restaura.
 

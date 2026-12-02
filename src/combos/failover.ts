@@ -1,19 +1,22 @@
 import { parseResetCooldownMs } from "../codex/routing";
 import { CYBER_POLICY_FALLBACK_MESSAGE, TERMINAL_REFUSAL_FALLBACK_MESSAGE, classifyError, isCyberPolicyCode, isCyberPolicyMessage, isRateLimitOrQuotaFailureMessage, isSubscriptionGateMessage, isTerminalRefusalCode, safetyRefusalCodeFromMessage } from "../lib/errors";
 import { isHardPolicyOrOriginRefusal } from "../lib/hard-refusal";
-import { parseHttpDate } from "../lib/http-date";
 import { isNonReplayableUpstreamCode } from "../lib/upstream-retry";
 import { isAnthropicBillingFailure, isAnthropicExtraUsageFailure } from "../providers/anthropic-billing-refusal";
 import { hasConflictingReasoningEffortCode } from "../providers/reasoning-metadata";
 import { isKiroAccountProfileRefusal } from "../adapters/kiro-refusal";
+import { OLLAMA_LATE_ATTRIBUTION_LIMIT_MESSAGE } from "../adapters/ollama-late-attribution";
+import { M365_RESPONSE_LIMIT_MESSAGES } from "../adapters/m365-copilot/response-limits";
 import type { OcxComboTarget } from "../types";
 import { targetKey } from "./types";
 import { PersistedCooldownMap } from "./cooldown-store";
+import { MAX_COOLDOWN_MS, MAX_SERVER_DELAY_MS, parseRetryAfterMs } from "./retry-after-delay";
 import { registerOptionalShutdownHook } from "../lib/optional-shutdown-hooks";
 import { isDefiniteContextOverflow } from "../lib/context-overflow-verdict";
 
 // The verdict lives in a dependency-free leaf so the presentation classifier can share it.
 export { isDefiniteContextOverflow };
+export { parseRetryAfterMs };
 import {
   captureConfigGeneration,
   sweepExpiredOnWrite,
@@ -24,11 +27,12 @@ interface TargetCooldown {
   cooldownUntil: number;
   revision: number;
   status?: number;
+  quotaExhausted?: true;
+  /** Process-local credential binding. Cooldown files carry the advisory marker only. */
+  quotaBinding?: string;
 }
 
 const DEFAULT_COOLDOWN_MS = 60_000;
-const MAX_COOLDOWN_MS = 10 * 60_000;
-const MAX_SERVER_DELAY_MS = 24 * 60 * 60_000;
 /** Short cooldown for request-rate 429s (for example provider code 1302) that omit Retry-After. */
 export const COMBO_REQUEST_RATE_COOLDOWN_MS = 5_000;
 
@@ -58,35 +62,6 @@ function cooldownMapKey(
   target: Pick<OcxComboTarget, "provider" | "model">,
 ): string {
   return `${comboId}\0${targetKey(target)}`;
-}
-
-/** Parse a Retry-After delay, optionally retaining an upstream delay up to one day. */
-export function parseRetryAfterMs(
-  value: string | null | undefined,
-  now = Date.now(),
-  options?: { preserveImmediate?: boolean; preserveServerDelay?: boolean },
-): number | undefined {
-  const text = value?.trim();
-  if (!text) return undefined;
-  // Keep legacy bounded parsing for other callers. Combo cooldowns preserve
-  // multi-hour upstream delays, but never quarantine a target beyond one day.
-  const maximum = options?.preserveServerDelay === true
-    ? MAX_SERVER_DELAY_MS
-    : MAX_COOLDOWN_MS;
-  if (/^\d+(?:\.\d+)?$/.test(text)) {
-    const seconds = Number(text);
-    if (
-      Number.isFinite(seconds)
-      && (seconds > 0 || (options?.preserveImmediate && seconds === 0))
-    ) {
-      return Math.min(Math.max(Math.ceil(seconds * 1000), 1), maximum);
-    }
-  }
-  const timestamp = parseHttpDate(text, now, { legacy: true });
-  if (timestamp === undefined) return undefined;
-  const delay = timestamp - now;
-  if (delay > 0) return Math.min(delay, maximum);
-  return options?.preserveImmediate ? 1 : undefined;
 }
 
 /**
@@ -143,6 +118,20 @@ export function comboTargetCooldownStatus(
 ): number | undefined {
   return isComboTargetInCooldown(comboId, target, now)
     ? targetCooldowns.get(cooldownMapKey(comboId, target))?.status : undefined;
+}
+
+export function strictComboTargetCooldown(
+  comboId: string,
+  target: Pick<OcxComboTarget, "provider" | "model">,
+  activeBinding: string | undefined,
+  now: number,
+): "quota exhausted" | "cooldown" | undefined {
+  if (!isComboTargetInCooldown(comboId, target, now)) return undefined;
+  const entry = targetCooldowns.get(cooldownMapKey(comboId, target))!;
+  if (!entry.quotaExhausted) return "cooldown";
+  if (activeBinding && entry.quotaBinding === activeBinding) return "quota exhausted";
+  // A replaced key or a cooldown loaded from disk has to be checked afresh.
+  return undefined;
 }
 
 /** Identity of the current live write, independent of its possibly repeated expiry. */
@@ -236,6 +225,7 @@ export function coolComboTarget(
     status?: number;
     code?: string | null;
     message?: string;
+    quotaBinding?: string;
   },
 ): boolean {
   const now = options?.now ?? Date.now();
@@ -271,6 +261,7 @@ export function coolComboTarget(
     cooldownUntil: now + (serverDelayMs !== undefined && process.env.OPENCODEX_AGENTRADAR !== "1"
       ? serverDelayMs : Math.min(Math.max(serverDelayMs ?? cooldownMs, 1), MAX_COOLDOWN_MS)),
     status: options?.status,
+    ...(options?.quotaBinding ? { quotaExhausted: true, quotaBinding: options.quotaBinding } : {}),
   });
   sweepExpiredOnWrite(now);
   return true;
@@ -302,6 +293,7 @@ export interface CommittedTerminalServingAttempt {
 
 export interface CommittedTerminalCooldownFacts {
   comboId?: string;
+  quotaOnlyFallback?: boolean;
   terminalStatus?: string;
   terminalReason?: CommittedIncompleteReason;
   servingAttempt?: CommittedTerminalServingAttempt;
@@ -320,7 +312,7 @@ export interface CommittedTerminalCooldownFacts {
  * effort and context configuration stay untouched.
  */
 export function coolComboTargetForCommittedTerminal(facts: CommittedTerminalCooldownFacts): void {
-  if (!facts.comboId || facts.terminalStatus !== "incomplete") return;
+  if (!facts.comboId || facts.quotaOnlyFallback || facts.terminalStatus !== "incomplete") return;
   const cooldownMs = facts.terminalReason === undefined
     ? undefined
     : COMMITTED_TERMINAL_COOLDOWN_MS[facts.terminalReason];
@@ -664,7 +656,7 @@ function isExactInvalidReasoningEffortRefusal(status: number, message: string, c
   if (code !== undefined && code !== null && typeof code !== "string") return false;
   const outerCode = normalizedFailureCode(code);
   if (!EXACT_EFFORT_COMPATIBLE_CODES.has(outerCode)) return false;
-  if (isHardPolicyOrOriginRefusal(message) || hasConflictingReasoningEffortCode(message)) return false;
+  if (isHardPolicyOrOriginRefusal(message) || hasConflictingReasoningEffortCode(message, 16_384)) return false;
   let text = message.trim();
   for (let depth = 0; depth < 3; depth += 1) {
     if (text.startsWith("Provider error 400: ")) text = text.slice("Provider error 400: ".length).trim();
@@ -833,6 +825,26 @@ function hasFreePromptCapField(message: string): boolean {
 function hasAccountExhaustionCode(code?: string | null): boolean {
   const normalized = normalizedFailureCode(code);
   return ACCOUNT_EXHAUSTION_CODES.has(normalized) || normalized === "insufficient_quota";
+}
+
+const BILLING_EXHAUSTION_CODES = new Set([
+  "credit_balance_exhausted", "credit_balance_too_low", "insufficient_balance", "billing_hard_limit_reached",
+  "organization_spend_limit_exceeded", "project_spend_limit_exceeded", "organization_usage_limit_exceeded",
+]);
+
+/** Use structured budget evidence or a recognized quota refusal, never a bare 429. */
+export function isConfirmedComboExhaustion(status: number, message: string, code?: string, type?: string): boolean {
+  if (isAnthropicBillingFailure(status, message, code ?? type) || isAnthropicExtraUsageFailure(status, message, code ?? type)) return true;
+  const identity = code ?? type;
+  const normalized = normalizedFailureCode(identity);
+  // A structured exhaustion code is authoritative on a request, quota or upstream failure status.
+  const structuredStatus = status === 400 || status === 402 || status === 422 || status === 429 || (status >= 500 && status < 600);
+  if (structuredStatus && (hasAccountExhaustionCode(identity) || BILLING_EXHAUSTION_CODES.has(normalized))) return true;
+  if (status !== 402 && status !== 429 && status !== 502) return false;
+  if (normalized === "rate_limit_exceeded" || normalized === "too_many_requests"
+    || isTransientRequestRateLimit({ status, code: identity, message })
+    || /rate limit|per minute|per second/i.test(message)) return false;
+  return status === 429 && ACCOUNT_EXHAUSTION_TEXT.test(message);
 }
 
 /**
@@ -1266,23 +1278,56 @@ const RESPONSE_REQUEST_ECHO_KEYS = new Set([
  * Any other wording (an account, model, parameter or billing problem, in any phrasing) does not
  * match, so the body keeps dev's decision; only known shapes are admitted.
  */
-const MODERATION_REFUSAL_PROSE = new RegExp("^(?:"
-  + "(?:content )?(?:refused|flagged|blocked|rejected|filtered)(?: by (?:the )?(?:moderation|content filter))?\\.?"
+// The anchored scan commits to the first verdict alternative that matches, so alternatives run
+// longest-first: Azure's fixed wording leads ("the response was filtered" is a strict prefix of it)
+// and the noun-phrased verdict precedes the bare one (its `by ... system` clause reaches further).
+const MODERATION_REFUSAL_VERDICT = new RegExp("^(?:"
+  + "the response was filtered due to the prompt triggering azure openai'?s content management policy\\.?"
   + "|(?:(?:the|your) )?(?:input|request|prompt|content|message|response|output)(?: (?:was|has been|is))?"
   + " (?:refused|flagged|blocked|rejected|filtered)(?: by (?:the )?(?:moderation|content filter)(?: system)?)?\\.?"
-  + "|the response was filtered due to the prompt triggering azure openai'?s content management policy\\.?"
+  + "|(?:content )?(?:refused|flagged|blocked|rejected|filtered)(?: by (?:the )?(?:moderation|content filter))?\\.?"
   + "|(?:your )?(?:input|request|prompt|content) violated (?:the )?content (?:safety|management|filtering) polic(?:y|ies)\\.?"
-  + ")(?:"
-  + " categor(?:y|ies): [a-z][a-z/_-]*(?:(?:,? and |, )[a-z][a-z/_-]*)*\\.?"
+  + ")", "i");
+const MODERATION_REFUSAL_TAIL = new RegExp("(?:"
+  + "( categor(?:y|ies): )"
   + "| please (?:modify|revise|rephrase|change|adjust|edit) (?:your|the) (?:prompt|input|request|message)(?: and (?:retry|try again))?\\.?"
   + "| (?:please )?(?:retry|try again)(?: later)?\\.?"
   + "| to learn more about our content filtering policies please read our documentation: https://[^ ]+"
-  + ")*$", "i");
+  + ")", "iy");
+const MODERATION_CATEGORY_WORD = /[a-z][a-z/_-]*/iy;
+const MODERATION_CATEGORY_AND = / and /iy;
 
-/** Whether a prose string is a known moderation refusal copy and nothing else (bounded, linear). */
+/** Whether the whole string is known moderation refusal copy. */
 function isModerationRefusalProse(text: string): boolean {
   if (text.length > 2_000) return false;
-  return MODERATION_REFUSAL_PROSE.test(text.replace(/\s+/g, " ").trim());
+  const prose = text.replace(/\s+/g, " ").trim();
+  const verdict = MODERATION_REFUSAL_VERDICT.exec(prose);
+  if (!verdict) return false;
+
+  // A comma can introduce the category "and" or the separator ", and ". Keep both
+  // interpretations until the rest of the sentence distinguishes them. Each token
+  // boundary is visited once, even when several interpretations reach it.
+  const tailStarts = new Set([verdict[0].length]);
+  const categoryStarts = new Set<number>();
+  for (let index = verdict[0].length; index < prose.length; index++) {
+    if (tailStarts.has(index)) {
+      MODERATION_REFUSAL_TAIL.lastIndex = index;
+      const tail = MODERATION_REFUSAL_TAIL.exec(prose);
+      if (tail) {
+        const next = tail[1] ? categoryStarts : tailStarts;
+        next.add(MODERATION_REFUSAL_TAIL.lastIndex);
+      }
+    }
+    if (!categoryStarts.has(index)) continue;
+    MODERATION_CATEGORY_WORD.lastIndex = index;
+    if (!MODERATION_CATEGORY_WORD.test(prose)) continue;
+    const end = MODERATION_CATEGORY_WORD.lastIndex;
+    tailStarts.add(prose[end] === "." ? end + 1 : end);
+    if (prose.startsWith(", ", end)) categoryStarts.add(end + 2);
+    MODERATION_CATEGORY_AND.lastIndex = prose[end] === "," ? end + 1 : end;
+    if (MODERATION_CATEGORY_AND.test(prose)) categoryStarts.add(MODERATION_CATEGORY_AND.lastIndex);
+  }
+  return tailStarts.has(prose.length);
 }
 
 /**
@@ -1307,8 +1352,15 @@ function isAllowedModerationParam(param: string): boolean {
  * Any hard-refusal token in any spelling. A moderation code beside one is not evidence that another
  * target may serve the request: the client must not retry these.
  */
-const HARD_STOP_TOKEN =
-  /(?<![a-z0-9])(?:cyber_policy|origin_rejected|bio_policy|misalignment_policy_violation|invalid_prompt|content_policy_violation|context_length_exceeded|client_closed_request|client_cancelled|upstream_no_response|upstream_closed_before_response|upstream_reset_replay_refused)(?![a-z0-9])/i;
+const HARD_STOP_TOKENS = [
+  "cyber_policy", "origin_rejected", "bio_policy", "misalignment_policy_violation", "invalid_prompt",
+  "content_policy_violation", "context_length_exceeded", "client_closed_request", "client_cancelled",
+  "upstream_no_response", "upstream_closed_before_response", "upstream_reset_replay_refused",
+];
+const hardStopPattern = (tokens: readonly string[]) => new RegExp(`(?<![a-z0-9])(?:${tokens.join("|")})(?![a-z0-9])`, "i");
+const HARD_STOP_TOKEN = hardStopPattern(HARD_STOP_TOKENS);
+/** A provider 413 naming a context overflow is still this target's limit, so only the others veto its hop. */
+const HARD_STOP_TOKEN_413 = hardStopPattern(HARD_STOP_TOKENS.filter(token => token !== "context_length_exceeded"));
 
 /** JSON \uXXXX escapes decoded, so an escaped code cannot slip past {@link HARD_STOP_TOKEN}. */
 function withJsonEscapesDecoded(text: string): string {
@@ -1319,8 +1371,8 @@ function withJsonEscapesDecoded(text: string): string {
  * Whether any hard-refusal token appears in any spelling: JSON escapes decoded (including \n, \t
  * and \r), camel humps split, and hyphens, dots, slashes and whitespace folded to underscores.
  */
-function namesHardStopToken(text: string): boolean {
-  return HARD_STOP_TOKEN.test(withJsonEscapesDecoded(text)
+function namesHardStopToken(text: string, pattern: RegExp = HARD_STOP_TOKEN): boolean {
+  return pattern.test(withJsonEscapesDecoded(text)
     .replace(/\\[ntr]/g, "_")
     .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
     .replace(/[-.\s/]+/g, "_"));
@@ -1530,6 +1582,8 @@ export function comboFailureCooldownScope(
     malformedResponseFormat?: boolean;
     openRouterOpaque400?: boolean;
     unofferedToolCallRefusal?: boolean;
+    /** The caller proved this is the undeclared-tool guard's own refusal (#9163). */
+    undeclaredToolCallRefusal?: boolean;
     /** Whole-body moderation verdict from a reader that saw the complete bounded body. */
     providerModerationRefusal?: boolean;
   },
@@ -1558,6 +1612,9 @@ export function comboFailureCooldownScope(
     || (options?.unofferedToolCallRefusal !== undefined
       ? options.unofferedToolCallRefusal
       : isUnofferedToolCallRefusal(status, message, rawCode))
+    // The guard-refused child's model invented the call (#9163): the request fit, the target is
+    // healthy, and only a caller with provenance states this verdict, so it must not cool one.
+    || options?.undeclaredToolCallRefusal === true
   ) return "none";
   if (isProviderScopedQuotaCap(status, message, rawCode)) return "provider";
   // A rejected or unpaid credential is provider-wide evidence: every target that routes
@@ -1572,6 +1629,58 @@ export function comboFailureCooldownScope(
   // target health and must not quarantine the target.
   if (isUncodedUpstream400(status, message, rawCode, options)) return "none";
   return "target";
+}
+
+/** The proxy's own 413 refusals: its translation buffer and body caps, identical for every target. */
+const PROXY_OWNED_413_CODES = ["translation_buffer_limit", "inbound_body_too_large", "outbound_body_too_large"];
+/**
+ * The wording every translator-budget refusal carries ("request ..." or "upstream translation
+ * buffer exceeded the safe limit"). Several producers format that 413 with type and code
+ * `request_too_large`, which drops `translation_buffer_limit` from the body, so the wording is
+ * the one identity that always survives to the combo decision.
+ */
+const PROXY_TRANSLATION_BUFFER_WORDING = "translation buffer exceeded the safe limit";
+/** Request verdicts a 413 can still state; the status alone never outranks them. */
+const VERDICT_413_CODES = ["content_policy_violation", "client_closed_request", "client_cancelled"];
+
+/**
+ * Whether a 413 is a provider's own intake refusal rather than one this proxy produced. The proxy
+ * carries its codes in the structured code (or the type a body falls back to) and in the bounded
+ * classification text, so either one marks the refusal as ours. The Ollama late-attribution limit
+ * is proxy-owned too and is recognized only by its exact constant, as `isLateAttributionRefusal`
+ * does. A 413 that also states a terminal, safety or origin refusal keeps that verdict.
+ */
+function isProviderIntakeRefusal(message: string, rawCode: string | null | undefined, classifiedCode?: string | null): boolean {
+  const code = normalizedFailureCode(rawCode);
+  // The classifier's own reading of the text counts too: an uncoded "Request canceled by client"
+  // is client_closed_request, and a whole-body caller has no classified code to pass.
+  const inferred = normalizedFailureCode(classifiedCode ?? classifyError(413, "upstream_error", message).code);
+  if (PROXY_OWNED_413_CODES.includes(code) || VERDICT_413_CODES.includes(code) || VERDICT_413_CODES.includes(inferred)
+    || isTerminalRefusalCode(code) || isTerminalRefusalCode(inferred)) {
+    return false;
+  }
+  if (safetyRefusalCodeFromMessage(message) !== undefined || isHardPolicyOrOriginRefusal(message)
+    || SAFETY_SYSTEM_WORDING.test(message)) return false;
+  if (namesHardStopToken(message, HARD_STOP_TOKEN_413)) return false;
+  const lower = message.toLowerCase();
+  if (PROXY_OWNED_413_CODES.some(owned => lower.includes(owned)) || lower.includes(PROXY_TRANSLATION_BUFFER_WORDING)) {
+    return false;
+  }
+  // An adapter buffer that overflowed while collecting the answer: the provider already ran the
+  // turn, so this 413 is not a refusal before processing and must not reach another target.
+  if (Object.values(M365_RESPONSE_LIMIT_MESSAGES).some(limit => message.includes(limit))) return false;
+  if (message.trim() === OLLAMA_LATE_ATTRIBUTION_LIMIT_MESSAGE) return false;
+  const root = parseErrorEnvelope(message);
+  return (root ? envelopeErrorRecord(root) : undefined)?.message !== OLLAMA_LATE_ATTRIBUTION_LIMIT_MESSAGE;
+}
+
+/**
+ * The whole-body form of {@link isProviderIntakeRefusal}, for a reader that holds the complete
+ * bounded 413 body. The classification text the decision receives is cut at 500 characters, so a
+ * hard refusal or proxy marker after the cut would otherwise leave the hop open.
+ */
+export function isProviderIntakeRefusalBody(body: string): boolean {
+  return isProviderIntakeRefusal(body, undefined);
 }
 
 function isModelLifecycleGone(
@@ -1705,8 +1814,18 @@ export function comboFailureDecision(
     malformedResponseFormat?: boolean;
     openRouterOpaque400?: boolean;
     unofferedToolCallRefusal?: boolean;
+    /**
+     * The caller proved this failure is the undeclared-tool guard's own refusal (#9163): the child
+     * answered with a call to a tool the request never declared, so the guard suppressed the item
+     * and synthesized the terminal. Target-local model behaviour on a healthy target, exactly as
+     * `unofferedToolCallRefusal` is for the upstream-400 verdict shape.
+     */
+    undeclaredToolCallRefusal?: boolean;
     /** Whole-body moderation verdict from a reader that saw the complete bounded body. */
     providerModerationRefusal?: boolean;
+    /** Whole-body 413 intake verdict ({@link isProviderIntakeRefusalBody}); false vetoes the hop. */
+    providerIntakeRefusal?: boolean;
+    confirmedQuotaExhaustion?: boolean;
   },
 ): ComboFailureDecision {
   const rootRawCode = typeof options?.rootCode === "number" ? String(options.rootCode) : options?.rootCode;
@@ -1734,8 +1853,13 @@ function decideComboFailure(
     malformedResponseFormat?: boolean;
     openRouterOpaque400?: boolean;
     unofferedToolCallRefusal?: boolean;
+    /** The caller proved this is the undeclared-tool guard's own refusal (#9163). */
+    undeclaredToolCallRefusal?: boolean;
     /** Whole-body moderation verdict from a reader that saw the complete bounded body. */
     providerModerationRefusal?: boolean;
+    /** Whole-body 413 intake verdict ({@link isProviderIntakeRefusalBody}); false vetoes the hop. */
+    providerIntakeRefusal?: boolean;
+    confirmedQuotaExhaustion?: boolean;
   },
 ): ComboFailureDecision {
   if (status === 499) return "stop";
@@ -1765,10 +1889,17 @@ function decideComboFailure(
   if (isModelLifecycleGone(status, message, rawCode)) return "hop";
   const error = classifyError(status, "upstream_error", message);
   if (isCyberPolicyCode(error.code)) return "stop";
+  // A 413 that is the proxy's own, or that states a terminal refusal, says nothing about another
+  // target's size limit, so every size hop below stays closed for it: the provider-target and
+  // definite overflow hops as well as the provider-413 hop. A whole-body reader's verdict covers a
+  // marker past the 500-character cut; streaming callers pass the whole event, which the message
+  // check reads directly. Hops for other reasons (a model-scoped refusal, say) still apply.
+  const sizeHopVetoed = status === 413
+    && (options?.providerIntakeRefusal === false || !isProviderIntakeRefusal(message, rawCode, error.code));
   // A provider can expose its own target hard cap with a non-semantic vendor code
   // (for example 5059 + invalid_request_prompt_too_long). That is evidence that this
   // target is too small, not that every later combo target is incapable of serving it.
-  if (isProviderTargetContextOverflow(status, message, rawCode)) return "hop";
+  if (!sizeHopVetoed && isProviderTargetContextOverflow(status, message, rawCode)) return "hop";
   // A definite context-window refusal is target-local inside a heterogeneous combo: this model
   // cannot hold the turn, but a later target may have a larger window. Two boundaries keep this
   // safe. It is reached only after cancellation, structured origin/cyber refusals and
@@ -1777,7 +1908,15 @@ function decideComboFailure(
   // commits the child on any text, tool call or unknown event, and only a zero-output terminal
   // becomes a failure response at all, so a turn whose text the client already saw is never
   // reclassified here.
-  if (isDefiniteContextOverflow(status, message)) return "hop";
+  if (!sizeHopVetoed && isDefiniteContextOverflow(status, message)) return "hop";
+  // A provider's HTTP 413 is that target's intake limit (#9017). Combo targets carry different
+  // body and token limits, and the provider refused before processing the turn, so the next
+  // untried target may accept the unchanged request: the same reasoning as the context-overflow
+  // hop above. The proxy's own 413s are identical for every target and stay terminal, as does a
+  // 413 that also states a terminal refusal. Cooldown scope stays "none". This reverses the
+  // generic-413 stop recorded in devlog/_fin/260904_bug_stack_train/040_deferrals.md
+  // (coordinator decision, 2026-11-21); generic 410 is unchanged.
+  if (status === 413 && !sizeHopVetoed) return "hop";
   // A local input-admission refusal (#1524) says "this candidate cannot fit the request",
   // not "the request is impossible": the next candidate may have a larger context window.
   //
@@ -1838,6 +1977,13 @@ function decideComboFailure(
   if (options?.unofferedToolCallRefusal !== undefined
     ? options.unofferedToolCallRefusal
     : isUnofferedToolCallRefusal(status, message, rawCode)) return "hop";
+  // The undeclared-tool guard refused this child after its model answered with a call to a tool
+  // the request never declared (#9163). Same family as the unoffered-tool verdict above, but the
+  // refusal is proxy-synthesized at the client boundary, so it never carries the upstream 400
+  // shape and only a caller with provenance (the guard's own structured code) reaches this arm:
+  // the bare words stay terminal for every quoted or reflected occurrence. Deterministic on this
+  // target, target-local in the combo: another model may know the tool or not hallucinate the name.
+  if (options?.undeclaredToolCallRefusal === true) return "hop";
   if (isAnthropicBillingFailure(status, message, rawCode)) return "hop";
   if (isAnthropicExtraUsageFailure(status, message, rawCode)) return "hop";
   // Kiro's body validator rejects the request for the identity it was routed under. The account
@@ -1848,8 +1994,8 @@ function decideComboFailure(
   if (options?.failedAdapter === "kiro" && isKiroAccountProfileRefusal(status, message)) return "hop";
   // A structured account-window exhaustion code is provider-state evidence even inside a
   // 400 / invalid_request_error envelope, so it must precede that stop. Exhaustion prose alone
-  // never reaches this arm: a validation error can quote quota wording back (#7625).
-  if (hasAccountExhaustionCode(rawCode)) return "hop";
+  // never reaches this arm (#7625). A quota-only Combo's confirmed billing exhaustion joins it here.
+  if (hasAccountExhaustionCode(rawCode) || options?.confirmedQuotaExhaustion) return "hop";
   // OpenRouter can wrap an opaque provider failure as a numeric 400 with `metadata.raw: "ERROR"`
   // and no type. Let a heterogeneous combo try another target in this case, while keeping
   // malformed response_format diagnostics terminal and preserving any structured code.
