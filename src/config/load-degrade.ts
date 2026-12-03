@@ -1,5 +1,5 @@
 import { isSubagentModelEntry, rawSubagentModelForce } from "./subagent-models";
-import { chmodSync, existsSync } from "node:fs";
+import { chmodSync, existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { compactionRecoveryConfigError } from "./schema/compaction-recovery";
 import { nativeReasoningRetentionConfigError } from "./schema/native-reasoning-retention";
@@ -69,7 +69,12 @@ export function hardenExistingSecret(path: string): void {
       // not establish a private DACL and can invalidate that observation before every load.
       hardenSecretPath(path, { required: false });
     } else {
-      try { chmodSync(path, 0o600); } catch { /* best-effort */ }
+      try {
+        // A chmod to the mode the file already has still bumps its ctime and wakes every
+        // directory watcher, including the local-credential observer, whose reconcile then
+        // takes the publication fence and rewrites its metadata on every config read.
+        if ((statSync(path).mode & 0o777) !== 0o600) chmodSync(path, 0o600);
+      } catch { /* best-effort */ }
     }
   }
 }

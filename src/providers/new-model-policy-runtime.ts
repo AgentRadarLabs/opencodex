@@ -106,7 +106,7 @@ export function finalizeModelDiscovery(
       let changed = false;
       const selectedModels = admitSelections(fresh, () => changed = reconcile(fresh));
       return { changed, value: { modelDiscovery: fresh.modelDiscovery, disabledModels: fresh.disabledModels, selectedModels } };
-    });
+    }, { skipLockWhenUnchanged: true });
     if (result.status === "unavailable" || !result.value) return false;
     adoptPersistedModelDiscovery(config, result.value);
     return true;
