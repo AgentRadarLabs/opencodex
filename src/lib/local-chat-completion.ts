@@ -21,6 +21,8 @@ import { sidecarEnter } from "./sidecar-tracker";
 import { internalCallCapability } from "./local-internal-call-capability";
 import { registerAdvisorAdmissionPolicy, SIDECAR_ADMISSION_POLICY_HEADER, SIDECAR_INTERNAL_CAPABILITY_HEADER } from "../server/advisor-admission-scope";
 import { configuredPort } from "../server/auth-cors";
+import { selfFetch } from "../server/index/unix-socket-only";
+
 import type { CapturedAdmissionPolicy } from "../types/admission-policy";
 
 export type LocalChatConfig = Pick<OcxConfig, "port" | "hostname" | "apiKeys" | "unauthenticatedLoopbackListener">;
@@ -90,7 +92,7 @@ export async function postLocalChatCompletion(request: LocalChatCompletionReques
     registration = registerAdvisorAdmissionPolicy(request.admissionPolicy, linkedSignal.signal);
     headers[SIDECAR_ADMISSION_POLICY_HEADER] = registration.token;
     headers[SIDECAR_INTERNAL_CAPABILITY_HEADER] = internalCallCapability();
-    const res = await fetch(`${request.baseUrlOverride ?? localChatCompletionBaseUrl(config)}/v1/chat/completions`, {
+    const res = await selfFetch(`${request.baseUrlOverride ?? localChatCompletionBaseUrl(config)}/v1/chat/completions`, {
       method: "POST",
       headers,
       body: JSON.stringify({ ...request.body, stream: false }),

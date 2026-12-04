@@ -103,7 +103,7 @@ import { redactUrlForLog } from "../lib/redact";
 import { dispatchCommand, decideBusyPreferredPort, decideStartExitTeardown, decideStartWithLiveOwner, startupLeftCodexNativeLine } from "./dispatch";
 import { probeOwnerPastRestartParent, takeRestartHandoffMarkers } from "./restart-handoff";
 import { AuxiliaryListenerBindError, findAvailablePort, isAddrInUse, PortUnavailableError, shouldPersistSelectedPort, waitForPortAvailable } from "../server/ports";
-import { unixSocketOnlyPath } from "../server/index/unix-socket-only";
+import { unixSocketOnlyActive, unixSocketOnlyPath } from "../server/index/unix-socket-only";
 import {
   findLiveProxy,
   proveLiveProxyOwnedByHome,
@@ -761,7 +761,7 @@ async function handleStart(options: { block?: boolean } = {}) {
   // #7423: routing an update kept in place for this proxy is ours once the startup sync published.
   if (!siblingStart && startupSync.published) completeUpdateTeardownHandover(pid => isProcessAlive(pid) && isLikelyOcxProcess(pid));
   await refreshOwnedRaycastCatalog(config, port);
-  if (!cleaned && !shuttingDown) healthSentinel = startServiceHealthSentinel(config); // after startup reconciliation; never mid-boot or mid-drain
+  if (!cleaned && !shuttingDown && !unixSocketOnlyActive()) healthSentinel = startServiceHealthSentinel(config); // AGE-6145: it probes /healthz over TCP; after startup reconciliation; never mid-boot or mid-drain
   // #1046: one warning per startup, after BOTH writes. The server's cache
   // invalidation happens first and the catalog sync second, so the mtime is only
   // final here — and neither write site warns on its own, or a boot that hits

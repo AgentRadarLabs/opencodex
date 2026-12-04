@@ -1,3 +1,4 @@
+import { selfFetch } from "../server/index/unix-socket-only";
 import { configuredAnthropicInstance, isAnthropicOAuthInstance } from "../providers/anthropic-instance";
 import { parseQuotaFailureCode, parseQuotaUnknownReason, type QuotaFailureCode, type QuotaUnknownReason, type ProviderQuota, type AccountQuotaMode } from "../providers/quota-types";
 import { parseWeeklyWindowConflicts, type WeeklyWindowConflict } from "../codex/quota-window-conflict";
@@ -155,7 +156,7 @@ export async function apiJson(
   options: { signal?: AbortSignal; redirect?: RequestRedirect } = {},
 ): Promise<ApiResult> {
   if (baseUrl === LINK_HOME_BASE) return linkHomeApiJson(deps, method, path);
-  const fetchImpl = deps.fetchImpl ?? fetch;
+  const fetchImpl = deps.fetchImpl ?? selfFetch; // AGE-6145: admin token goes over the unix socket in unix-socket-only mode
   try {
     const res = await fetchImpl(`${baseUrl}${path}`, {
       method,

@@ -1,5 +1,5 @@
 import { chmodSync, lstatSync, unlinkSync } from "node:fs";
-import { isAbsolute } from "node:path";
+import { dirname, isAbsolute } from "node:path";
 import type { OcxConfig } from "../../types";
 
 /**
@@ -23,6 +23,26 @@ export function unixSocketOnlyPath(env: NodeJS.ProcessEnv = process.env): string
   }
   return path;
 }
+
+/** True when the env asks for unix-socket-only mode. Never throws, so a refusal path can test it before any path rule runs. */
+export function unixSocketOnlyActive(env: NodeJS.ProcessEnv = process.env): boolean {
+  const path = env[UNIX_SOCKET_ENV];
+  return path !== undefined && path !== "";
+}
+
+/**
+ * fetch for a call OCX makes to its OWN HTTP API. With the env set the call goes over the unix socket
+ * (URL rewritten to http://localhost, path and query kept): a loopback TCP port is shared between
+ * companies, so a credential or prompt sent there could reach another company's process. With the env
+ * unset this is plain fetch with the same arguments.
+ */
+export const selfFetch = ((input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+  const socket = unixSocketOnlyPath();
+  if (socket === undefined) return fetch(input, init);
+  const url = new URL(input instanceof Request ? input.url : String(input));
+  const target = `http://localhost${url.pathname}${url.search}`;
+  return fetch(input instanceof Request ? new Request(target, input) : target, { ...init, unix: socket } as RequestInit);
+}) as typeof fetch;
 
 /** `unixSocketOnlyPath` for a server start: also refuses the config that would add a TCP listener, before any bind. */
 export function unixSocketOnlyPathFor(config: OcxConfig): string | undefined {
@@ -57,16 +77,42 @@ export function removeStaleUnixSocket(path: string): void {
   unlinkSync(path);
 }
 
+type ParentStat = { isSymbolicLink(): boolean; isDirectory(): boolean; uid: number; mode: number };
+
 /**
- * Bind `path` as the only listener: replace a stale socket, serve with `unix` (no port, no hostname),
- * then chmod 0600. A chmod failure stops the server before rethrowing so nothing is left bound.
- * The private parent directory closes the bind-to-chmod window.
+ * The socket's parent must be a real directory (not a symlink), owned by this user, with no group or other
+ * permission, so no other Linux user can reach the socket whatever its own mode is. Throws before any bind.
+ */
+export function assertPrivateSocketParent(
+  path: string,
+  io: { lstat?: (dir: string) => ParentStat; uid?: number | undefined } = {},
+): void {
+  const dir = dirname(path);
+  const uid = "uid" in io ? io.uid : process.getuid?.();
+  let stat: ParentStat;
+  try { stat = (io.lstat ?? lstatSync)(dir); }
+  catch (error) {
+    throw new Error(`${UNIX_SOCKET_ENV} parent directory is not usable: ${dir} (${(error as NodeJS.ErrnoException).code ?? "error"})`);
+  }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error(`${UNIX_SOCKET_ENV} parent must be a real directory, not a symlink: ${dir}`);
+  if (uid !== undefined && stat.uid !== uid) throw new Error(`${UNIX_SOCKET_ENV} parent directory is not owned by this user: ${dir}`);
+  if ((stat.mode & 0o077) !== 0) throw new Error(`${UNIX_SOCKET_ENV} parent directory must allow no group or other access (mode 0700): ${dir}`);
+}
+
+/**
+ * Bind `path` as the only listener: check the parent directory, replace a stale socket, serve with `unix`
+ * (no port, no hostname) under umask 0177 so the socket is created 0600, then chmod 0600 as well. A chmod
+ * failure stops the server before rethrowing so nothing is left bound.
  */
 export function serveOnUnixSocket<S extends { stop(closeActiveConnections?: boolean): unknown }>(
   path: string, serve: (unix: string) => S,
 ): S {
+  assertPrivateSocketParent(path);
   removeStaleUnixSocket(path);
-  const server = serve(path);
+  const priorUmask = process.umask(0o177);
+  let server: S;
+  try { server = serve(path); }
+  finally { process.umask(priorUmask); }
   try { chmodSync(path, 0o600); }
   catch (error) { void server.stop(true); throw error; }
   return server;

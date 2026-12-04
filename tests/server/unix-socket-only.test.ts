@@ -7,12 +7,18 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { connect } from "node:net";
-import { existsSync, lstatSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { saveConfig } from "../../src/config";
 import { startServer, waitForFailedStartRollback } from "../../src/server";
-import { UNIX_SOCKET_ENV, unixSocketOnlyPath } from "../../src/server/index/unix-socket-only";
+import { createClaudeInterceptLifecycle } from "../../src/server/index/claude-intercept-lifecycle";
+import { directLocalHttpFetch } from "../../src/server/direct-local-http";
+import { isConnectionRefused } from "../../src/server/proxy-liveness";
+import { ensureManagementClaudeIntercept } from "../../src/server/management/claude-intercept-routes";
+import {
+  assertPrivateSocketParent, selfFetch, serveOnUnixSocket, UNIX_SOCKET_ENV, unixSocketOnlyPath,
+} from "../../src/server/index/unix-socket-only";
 import { installIsolatedCodexHome } from "../helpers/isolated-codex-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
@@ -131,5 +137,108 @@ describe("unix-socket-only serving", () => {
     expect(String(await startRefused())).toContain("claudeCode.intercept.port");
     expect(existsSync(path)).toBe(false);
     expect(await tcpRefused(48733)).toBe(true);
+  });
+
+  test("refuses a socket parent with group or other bits, a symlinked parent, or one owned by another user", async () => {
+    saveConfig(baseConfig);
+    const loose = join(dir, "loose");
+    mkdirSync(loose);
+    chmodSync(loose, 0o770);
+    process.env[UNIX_SOCKET_ENV] = join(loose, "ocx.sock");
+    expect(String(await startRefused())).toContain("no group or other access");
+    expect(existsSync(join(loose, "ocx.sock"))).toBe(false);
+
+    const real = join(dir, "real");
+    mkdirSync(real, { mode: 0o700 });
+    const link = join(dir, "link");
+    symlinkSync(real, link);
+    process.env[UNIX_SOCKET_ENV] = join(link, "ocx.sock");
+    expect(String(await startRefused())).toContain("not a symlink");
+    expect(existsSync(join(real, "ocx.sock"))).toBe(false);
+
+    process.env[UNIX_SOCKET_ENV] = join(dir, "missing", "ocx.sock");
+    expect(String(await startRefused())).toContain("parent directory is not usable");
+
+    // The uid check is simulated: a private directory that another user owns.
+    const owned = { isSymbolicLink: () => false, isDirectory: () => true, uid: 4242, mode: 0o40700 };
+    expect(() => assertPrivateSocketParent(join(dir, "x.sock"), { lstat: () => owned, uid: 1000 })).toThrow("not owned by this user");
+    expect(() => assertPrivateSocketParent(join(dir, "x.sock"), { lstat: () => owned, uid: 4242 })).not.toThrow();
+    expect(() => assertPrivateSocketParent(join(dir, "x.sock"))).not.toThrow();
+  });
+
+  test("the socket is created 0600 by the bind itself, whatever the process umask, and the umask is restored", () => {
+    const path = join(dir, "umask.sock");
+    const priorUmask = process.umask(0);
+    let modeAtBind = -1;
+    let server: ReturnType<typeof Bun.serve> | undefined;
+    try {
+      server = serveOnUnixSocket(path, unix => {
+        const bound = Bun.serve({ fetch: () => new Response("ok"), unix });
+        modeAtBind = lstatSync(path).mode & 0o777; // before the chmod that follows the bind
+        return bound;
+      });
+      expect(modeAtBind).toBe(0o600);
+      expect(process.umask()).toBe(0);
+    } finally {
+      process.umask(priorUmask);
+      void server?.stop(true);
+    }
+  });
+
+  test("selfFetch reaches the server over the socket and sends nothing to the TCP label port", async () => {
+    const path = join(dir, "ocx.sock");
+    saveConfig({ ...baseConfig, port: 0 });
+    process.env[UNIX_SOCKET_ENV] = path;
+    // Another company's process listening on the shared loopback label port.
+    let decoyHits = 0;
+    const decoy = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => { decoyHits++; return new Response("decoy"); } });
+    const server = startServer(decoy.port!);
+    try {
+      const viaSelf = await selfFetch(`http://127.0.0.1:${decoy.port}/healthz?x=1`, { headers: { "x-opencodex-api-key": "admin-secret" } });
+      expect(viaSelf.status).toBe(200);
+      expect(await viaSelf.text()).not.toBe("decoy");
+      expect((await directLocalHttpFetch(`http://127.0.0.1:${decoy.port}/healthz`)).status).toBe(200);
+      expect(decoyHits).toBe(0);
+    } finally {
+      await server.stop(true);
+      await decoy.stop(true);
+    }
+  });
+
+  test("a missing socket reads as nothing listening, like a free TCP port", async () => {
+    process.env[UNIX_SOCKET_ENV] = join(dir, "absent.sock");
+    const error = await directLocalHttpFetch("http://127.0.0.1:48734/healthz").then(() => null, caught => caught);
+    expect(isConnectionRefused(error)).toBe(true);
+  });
+
+  test("with the env unset selfFetch is plain fetch to the URL", async () => {
+    delete process.env[UNIX_SOCKET_ENV];
+    const seen: string[] = [];
+    const target = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: req => { seen.push(new URL(req.url).pathname + new URL(req.url).search); return new Response("tcp"); } });
+    try {
+      const res = await selfFetch(`http://127.0.0.1:${target.port}/api/x?y=2`);
+      expect(await res.text()).toBe("tcp");
+      expect(seen).toEqual(["/api/x?y=2"]);
+    } finally { await target.stop(true); }
+  });
+
+  test("runtime Claude intercept ensure() refuses in unix mode and opens nothing", async () => {
+    process.env[UNIX_SOCKET_ENV] = join(dir, "ocx.sock");
+    const live = { ...baseConfig, claudeCode: { enabled: true, intercept: { port: 48735 } } } as any;
+    const lifecycle = createClaudeInterceptLifecycle();
+    let binds = 0;
+    lifecycle.start({ config: live, publicPort: 48735, requestedPort: 48735, configDir: home, dispatch: async () => new Response(),
+      startProxy: async () => { binds++; throw new Error("must not bind"); } });
+    try {
+      expect(await lifecycle.ensure()).toEqual({ ok: false, reason: "unix_socket_only" });
+      expect(binds).toBe(0);
+      expect(await tcpRefused(48735)).toBe(true);
+      expect(await tcpRefused(48835)).toBe(true);
+      // The management route refuses before it consults the lifecycle or any injected state.
+      let routed = 0;
+      const outcome = await ensureManagementClaudeIntercept({ config: live, deps: { ensureClaudeIntercept: async () => { routed++; return { ok: false, reason: "failed" }; } } } as any);
+      expect(outcome).toEqual({ ok: false, reason: "unix_socket_only" });
+      expect(routed).toBe(0);
+    } finally { await lifecycle.stop(); }
   });
 });
