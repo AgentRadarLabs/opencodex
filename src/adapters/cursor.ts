@@ -111,8 +111,8 @@ function safeCursorTransportError(err: unknown, sizeContext?: CursorSizeContext)
  * The status Cursor's own error label states. Callers act only on an explicit status (account
  * rotation on 429, the OAuth refresh replay on 401), and Cursor reports quota and auth failures
  * with no HTTP status, so the adapter states it from the label it composed itself in
- * `classifyCursorError`. Matched on the label's start only: upstream detail after the colon never
- * decides it.
+ * `classifyCursorError` (from the same keywords the message-word reading used before). Only the
+ * label's start counts, so a label that merely contains these words further in states nothing.
  */
 export function cursorStatedStatus(message: string): { status: number; errorType: string } | Record<string, never> {
   if (message.startsWith("Cursor rate limit exceeded")) return { status: 429, errorType: "rate_limit_error" };
