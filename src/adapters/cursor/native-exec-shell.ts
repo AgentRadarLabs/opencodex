@@ -1,4 +1,4 @@
-import { registerCursorShellHooks } from "./lazy-hooks";
+import { registerCursorShellHooks, resetCursorShellHooksShutdownForTests } from "./lazy-hooks";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { withoutSupervisorMarkers } from "../../lib/supervisor-markers";
 import { resolve } from "node:path";
@@ -416,6 +416,7 @@ export async function resetBackgroundShellStateForTests(): Promise<void> {
   backgroundShellGate = createAdmissionGate("cursor_background_shells", CURSOR_BACKGROUND_SHELL_MAX_LIVE);
   nextShellId = 1;
   backgroundShellShutdownStarted = false;
+  resetCursorShellHooksShutdownForTests();
   idleTerminations = 0;
   absoluteTerminations = 0;
   unresolvedKills = 0;
