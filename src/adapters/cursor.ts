@@ -108,6 +108,19 @@ function safeCursorTransportError(err: unknown, sizeContext?: CursorSizeContext)
 }
 
 /**
+ * The status Cursor's own error label states. Callers act only on an explicit status (account
+ * rotation on 429, the OAuth refresh replay on 401), and Cursor reports quota and auth failures
+ * with no HTTP status, so the adapter states it from the label it composed itself in
+ * `classifyCursorError`. Matched on the label's start only: upstream detail after the colon never
+ * decides it.
+ */
+export function cursorStatedStatus(message: string): { status: number; errorType: string } | Record<string, never> {
+  if (message.startsWith("Cursor rate limit exceeded")) return { status: 429, errorType: "rate_limit_error" };
+  if (message.startsWith("Cursor authentication failed")) return { status: 401, errorType: "authentication_error" };
+  return {};
+}
+
+/**
  * Size prior for bare resource_exhausted classification (devlog 260): a rough input
  * estimate over the outgoing text vs the model's context window. Only used to keep
  * SMALL requests on the 429 class — unknown/large stays on the overflow mapping.
@@ -722,14 +735,15 @@ export function createCursorAdapter(provider: OcxProviderConfig, deps: CursorAda
       } catch (err) {
         if (isCursorBenignCancelError(err)) return;
         const partialUsage = (err as { partialUsage?: import("../types").OcxUsage }).partialUsage;
+        const message = isTranslatorBudgetExceededError(err)
+          ? "upstream translation buffer exceeded the safe limit"
+          : safeCursorTransportError(err, requestSizeContext);
         emit({
           type: "error",
-          message: isTranslatorBudgetExceededError(err)
-            ? "upstream translation buffer exceeded the safe limit"
-            : safeCursorTransportError(err, requestSizeContext),
+          message,
           ...(isTranslatorBudgetExceededError(err)
             ? { status: 502, errorType: "upstream_error", code: "translation_buffer_limit" }
-            : {}),
+            : cursorStatedStatus(message)),
           // A local envelope rejection is a client error with a stable code, and the caller needs
           // that code to distinguish "this conversation cannot be sent" from a transient upstream
           // fault. Without this the class was flattened to a bare message and the code was lost.

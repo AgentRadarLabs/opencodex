@@ -67,6 +67,7 @@ const STATUS_ROWS: Array<[row: string, status: number]> = [
   ["Volcengine QuotaExceeded / RateLimitExceeded", 429],
   ["DeepSeek insufficient balance", 402],
   ["OpenCode Go / Zen GoUsageLimitError", 429],
+  ["Cursor RESOURCE_EXHAUSTED / rate limit (status stated by the adapter)", 429],
 ];
 
 describe("AGE-2689 rows caught today by an explicit status stay caught", () => {
