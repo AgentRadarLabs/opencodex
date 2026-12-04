@@ -1,3 +1,4 @@
+import { registerCursorBlobHooks } from "./lazy-hooks";
 import type { CursorForegroundShellOwner } from "./native-foreground-shell";
 import { createHash } from "node:crypto";
 import { enforceAppOwnedMemoryBudget } from "../../lib/app-owned-memory";
@@ -832,3 +833,5 @@ export function handleCursorNativeKv(
   }
   return clientBytes({ message: { case: "kvClientMessage", value: create(KvClientMessageSchema, { id: kvMsg.id }) } });
 }
+
+registerCursorBlobHooks({ snapshot: cursorBlobRetainedStoreSnapshot, evictOldest: evictOldestCursorBlobForBudget });

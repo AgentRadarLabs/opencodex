@@ -23,7 +23,7 @@ import {
   backgroundShellAdmissionMetrics,
   beginBackgroundShellShutdown,
   terminateAllBackgroundShells,
-} from "../adapters/cursor/native-exec-shell";
+} from "../adapters/cursor/lazy-hooks";
 import type { CodexAccountSelectionAdmission } from "../codex/auth-context";
 import { releaseNativeMainStartupLifecycle } from "../codex/native-profile-startup";
 
