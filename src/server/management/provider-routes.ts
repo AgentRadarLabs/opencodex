@@ -48,7 +48,6 @@ import { captureModelsOAuthTarget, mayResolveModelsOAuth, modelsOAuthTargetMatch
 import { providerDestinationResolvedError } from "../../lib/destination-policy";
 import { reconcileLiveStateStores } from "../../lib/state-store-registrations";
 import { ProviderOutboundPolicyError, providerOutboundGet, providerOutboundPost, providerRedirectError } from "../../lib/provider-outbound";
-import { fetchCursorUsableModels } from "../../adapters/cursor/live-models";
 import { fetchDevinUsableModels } from "../../adapters/devin/live-models";
 import { resolveDevinApiBaseUrl } from "../../oauth/devin/api-base";
 import { parseAntigravityAvailableModels } from "../../providers/antigravity-models";
@@ -1674,6 +1673,7 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
     if (prov.adapter === "zed") return (await import("./zed-provider-probe")).probeZedProvider(prov, apiKey, snapshot?.providerUserId);
     if (prov.adapter === "cursor") {
       const started = Date.now();
+      const { fetchCursorUsableModels } = await import("../../adapters/cursor/live-models");
       const live = await fetchCursorUsableModels({
         apiKey: apiKey ?? "",
         baseUrl: prov.baseUrl,

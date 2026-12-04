@@ -45,7 +45,7 @@ import {
 import {
   cursorBlobRetainedStoreSnapshot,
   evictOldestCursorBlobForBudget,
-} from "../adapters/cursor/native-exec";
+} from "../adapters/cursor/lazy-hooks";
 import {
   evictOldestResponseContinuationForBudget,
   responseContinuationRetainedStoreSnapshot,
