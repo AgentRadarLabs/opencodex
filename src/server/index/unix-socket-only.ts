@@ -31,8 +31,12 @@ export function unixSocketOnlyPathFor(config: OcxConfig): string | undefined {
   return path;
 }
 
-/** The unauthenticated loopback listener and the hub management ingress are TCP: refuse before any bind. */
+/** The unauthenticated loopback listener, the hub management ingress and a fixed Claude intercept port are TCP: refuse before any bind. */
 export function assertUnixSocketOnlyCompatible(config: OcxConfig): void {
+  // Requested port 0 keeps the intercept off only while no fixed port is configured (claude-intercept-lifecycle.ts).
+  if (typeof config.claudeCode?.intercept?.port === "number") {
+    throw new Error(`${UNIX_SOCKET_ENV} cannot be combined with claudeCode.intercept.port (it is a TCP listener)`);
+  }
   if (config.unauthenticatedLoopbackListener?.enabled === true) {
     throw new Error(`${UNIX_SOCKET_ENV} cannot be combined with unauthenticatedLoopbackListener (it is a TCP listener)`);
   }

@@ -123,4 +123,13 @@ describe("unix-socket-only serving", () => {
     expect(existsSync(path)).toBe(false);
     expect(await tcpRefused(48732)).toBe(true);
   });
+
+  test("refuses a fixed Claude intercept port, which would open TCP, binding nothing", async () => {
+    const path = join(dir, "ocx.sock");
+    saveConfig({ ...baseConfig, claudeCode: { intercept: { port: 48733 } } } as any);
+    process.env[UNIX_SOCKET_ENV] = path;
+    expect(String(await startRefused())).toContain("claudeCode.intercept.port");
+    expect(existsSync(path)).toBe(false);
+    expect(await tcpRefused(48733)).toBe(true);
+  });
 });
