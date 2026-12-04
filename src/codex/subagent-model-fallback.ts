@@ -9,7 +9,7 @@ import { codexAccountUsesCreditsAfterLimit } from "./account-credit-use";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { hasOwnProvider } from "../config";
-import { isRateLimitOrQuotaFailureMessage } from "../lib/errors";
+import { isRateLimitOrQuotaFailureMessage, providerBodyMayCarryQuotaEvidence } from "../lib/errors";
 import type { OcxParsedRequest, OcxConfig } from "../types";
 import { slugsEquivalent } from "../providers/slug-codec";
 import { CODEX_HOME, getCodexHome } from "./paths";
@@ -606,6 +606,18 @@ export function maybePrimeSubagentQuota(
     }
   })();
   return quotaPrimeInFlight;
+}
+
+/**
+ * What a non-fixed-account dispatch failure may tell subagent health. A numeric 429/402 is
+ * explicit quota evidence. The body is read only behind an explicit 5xx or a JSON 400/422
+ * (field rules); any other status passes as its bare number, which never reads as quota, so an
+ * echoed "rate limit" in a 4xx body cannot mark the model quota_exhausted and rewrite the next spawn.
+ */
+export function subagentQuotaFailureEvidence(status: number, errorText: string): string | number {
+  if (status === 429 || status === 402) return status;
+  if (providerBodyMayCarryQuotaEvidence(status, errorText)) return `Provider error ${status}: ${errorText}`;
+  return status;
 }
 
 export function recordSubagentQuotaFailureForThreadSpawn(

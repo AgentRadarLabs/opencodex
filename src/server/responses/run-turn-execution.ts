@@ -25,7 +25,7 @@ import type { AttemptRecoveryKind } from "../../usage/log";
 import { providerFetch } from "./fetch-helpers";
 import { assignNativeLogConversationId, normalizeLogConversationId } from "../request-log-conversation";
 import { normalizeDeclaredToolName, type AdapterEvent, type OcxProviderContinuationState } from "../../types";
-import { adapterFailureFromMessage, SEND_BUDGET_EXHAUSTED_CODE, SPEND_LEDGER_STORAGE_UNAVAILABLE_CODE, type OcxErrorPayload } from "../../lib/errors";
+import { SEND_BUDGET_EXHAUSTED_CODE, SPEND_LEDGER_STORAGE_UNAVAILABLE_CODE, type OcxErrorPayload } from "../../lib/errors";
 import { SendBudgetExhaustedError, markResponseNonReplayable } from "../../lib/upstream-retry";
 import { markRewrittenUpstreamError } from "../../adapters/upstream-http-error";
 import { hasKeyPoolFailover, rotateProviderTransportOn401, rotateProviderTransportOn429 } from "../../providers/key-failover";
@@ -540,7 +540,8 @@ export async function executeResponsesRunTurn(
       error: Extract<AdapterEvent, { type: "error" }>,
     ): Promise<boolean> => {
       const sent = transportState.sentOAuthSnapshot;
-      const status = error.status ?? adapterFailureFromMessage(error.message).httpStatus;
+      // Only a status the adapter stated counts: message words never authorize a refresh or an account switch.
+      const status = error.status;
       if (status !== 401 || !transportState.isOAuth401ReplayProvider || !sent || oauth401ReplayAttempted) return false;
       oauth401ReplayAttempted = true;
       if (error.usage) transportState.bindKeyUsageFromBridge(error.usage);
@@ -641,7 +642,8 @@ export async function executeResponsesRunTurn(
       // request and misroutes later ones. The passthrough path has never had this problem
       // because it answers before any rotation arm is reached.
       if (error.code === SEND_BUDGET_EXHAUSTED_CODE) return false;
-      const status = error.status ?? adapterFailureFromMessage(error.message).httpStatus;
+      // Only a status the adapter stated counts: message words never authorize a refresh or an account switch.
+      const status = error.status;
       if (
         status !== 429
         || !transportState.genericFailoverAccountId

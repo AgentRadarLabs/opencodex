@@ -58,7 +58,7 @@ describe("incomplete quota terminal attribution", () => {
     { incomplete_details: { reason: "insufficient_quota" } },
     { error: { code: "usage_limit_reached" } },
     { error: { type: "rate_limit_error" } },
-    { incomplete_details: { message: "The usage limit has been reached" } },
+    { incomplete_details: { message: "429" } },
   ]) {
     test(`SSE inspection records quota health for ${JSON.stringify(response)}`, () => {
       const log = inspect(response);
@@ -70,6 +70,29 @@ describe("incomplete quota terminal attribution", () => {
       expect(getCodexAccountCooldownUntil("incomplete-quota-fixture")).toBeGreaterThan(Date.now());
     });
   }
+
+  // AGE-2689 N8: the message of an incomplete terminal is words, not a field. Quota wording with
+  // no explicit status or code/type/reason field must not reach pool cooldown or terminal status.
+  for (const message of [
+    "The usage limit has been reached",
+    "rate limit exceeded, too many requests",
+    "You exceeded your current quota",
+    "Provider error 429: rate limit",
+  ]) {
+    test(`quota words alone in the incomplete message do not cool the account: ${message}`, () => {
+      const log = inspect({ incomplete_details: { message } });
+      expect(log.terminalHttpStatus).toBeUndefined();
+      codexForwardTerminalOutcomeRecorder(getDefaultConfig(), auth(), provider, "gpt-test", log)!("incomplete");
+      expect(getCodexAccountCooldownUntil("incomplete-quota-fixture")).toBeNull();
+    });
+  }
+
+  test("a quota-worded message beside a structured quota field still cools the account", () => {
+    const log = inspect({ incomplete_details: { reason: "usage_limit_reached", message: "The usage limit has been reached" } });
+    expect(log.terminalHttpStatus).toBe(429);
+    codexForwardTerminalOutcomeRecorder(getDefaultConfig(), auth(), provider, "gpt-test", log)!("incomplete");
+    expect(getCodexAccountCooldownUntil("incomplete-quota-fixture")).toBeGreaterThan(Date.now());
+  });
 
   for (const reason of ["max_output_tokens", "content_filter", "steered", "upstream_stall_timeout", "unknown"]) {
     test(`ordinary ${reason} incomplete does not cool the account`, () => {

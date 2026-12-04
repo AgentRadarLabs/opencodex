@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -16,8 +16,10 @@ import {
   resolveConfiguredModelFallbackForPrimary,
   scanCodexAgentRolesWithTomlModelFallback,
   scanOpencodexDerivedCodexAgentRolesWithoutModelPin,
+  recordSubagentQuotaFailureForThreadSpawn,
   selectAvailableSubagentModel,
   setSubagentQuotaPrimeForTests,
+  subagentQuotaFailureEvidence,
   subagentFallbackGuidanceText,
 } from "../../src/codex/subagent-model-fallback";
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
@@ -34,6 +36,7 @@ import {
 } from "../../src/codex/routing";
 import type { OcxConfig } from "../../src/types";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { repoPath } from "../helpers/repo-root";
 
 // beforeEach writes three Codex credentials (NTFS ACL harden on Windows). Under
 // `bun test --isolate` on a loaded windows-latest runner that can exceed the
@@ -558,6 +561,55 @@ test("the native-main drain sentinel covers the flagships without widening to gp
     resetSubagentModelFallbackStateForTests();
     noteSubagentModelFailure("kimi/k3", "provider temporarily rate limited", cfg());
     expect(isSubagentModelUnavailable("kimi/k3", cfg())).toBe(true);
+  });
+
+  // AGE-2689 N7: the adapter-dispatch caller builds its evidence with subagentQuotaFailureEvidence.
+  // Numeric 429/402 is explicit; body words count only behind a 5xx or a JSON 400/422 field verdict.
+  describe("AGE-2689 subagent quota evidence from a non-pool dispatch failure", () => {
+    const spawn = () => new Headers({ "x-openai-subagent": "collab_spawn" });
+    const wordsBody = "rate limit exceeded: too many requests, usage limit reached, insufficient_quota";
+    function failureMarksModel(status: number, body: string): boolean {
+      resetSubagentModelFallbackStateForTests();
+      recordSubagentQuotaFailureForThreadSpawn(spawn(), "kimi/k3", subagentQuotaFailureEvidence(status, body), cfg());
+      return isSubagentModelUnavailable("kimi/k3", cfg());
+    }
+
+    for (const status of [401, 403, 404, 409, 413, 415]) {
+      test(`quota words in a ${status} body do not mark the model quota_exhausted`, () => {
+        expect(failureMarksModel(status, wordsBody)).toBe(false);
+        expect(failureMarksModel(status, JSON.stringify({ error: { message: wordsBody, type: "invalid_request_error" } }))).toBe(false);
+      });
+    }
+
+    for (const status of [400, 422]) {
+      test(`a prose ${status} body with quota words does not mark the model`, () => {
+        expect(failureMarksModel(status, wordsBody)).toBe(false);
+      });
+    }
+
+    for (const status of [429, 402]) {
+      test(`an explicit ${status} marks the model whatever the body says`, () => {
+        expect(subagentQuotaFailureEvidence(status, "anything")).toBe(status);
+        expect(failureMarksModel(status, "anything")).toBe(true);
+      });
+    }
+
+    test("a JSON 400 whose error.code field is insufficient_quota still marks the model", () => {
+      const body = JSON.stringify({ error: { message: "quota", type: "invalid_request_error", code: "insufficient_quota" } });
+      expect(failureMarksModel(400, body)).toBe(true);
+    });
+
+    test("a quota body behind a 5xx still marks the model", () => {
+      const body = JSON.stringify({ error: { message: "The usage limit has been reached", type: "usage_limit_reached" } });
+      expect(failureMarksModel(502, body)).toBe(true);
+      expect(failureMarksModel(502, "connection reset")).toBe(false);
+    });
+
+    test("adapter-dispatch builds that evidence through the helper, not from the message", () => {
+      const dispatch = readFileSync(repoPath("src/server/responses/adapter-dispatch.ts"), "utf8");
+      expect(dispatch).toContain("subagentQuotaFailureEvidence(upstreamResponse.status,");
+      expect(dispatch).not.toContain("`Provider error ${upstreamResponse.status}: ${redactSecretString(errorText.slice(0, 500))}`");
+    });
   });
 
   test("noteSubagentModelFailure ignores unrelated errors", () => {

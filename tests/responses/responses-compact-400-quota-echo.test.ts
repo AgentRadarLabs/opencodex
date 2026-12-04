@@ -107,6 +107,39 @@ describe("compact reads a non-ok body for quota with its real status", () => {
     });
   });
 
+  // AGE-2689 N6: only an explicit status (429/402, 5xx) or a JSON 400/422 field verdict counts.
+  // Any other status, or a prose 400/422, carries words the client may have sent itself.
+  for (const status of [409, 413, 415]) {
+    test(`AGE-2689: quota words in a ${status} body do not cool the pool account`, async () => {
+      await withPoolEnv(`ocx-compact-words-${status}-`, async config => {
+        const result = await compactAgainst(status, ECHO, config);
+        expect(result.res.status).toBe(status);
+        expect(result.sends).toBe(1);
+        expect(result.accountMarked).toBe(false);
+      });
+    });
+  }
+
+  for (const status of [400, 422]) {
+    test(`AGE-2689: a prose ${status} body with quota words does not cool the pool account`, async () => {
+      await withPoolEnv(`ocx-compact-prose-${status}-`, async config => {
+        const result = await compactAgainst(status, "rate limit exceeded: too many requests (usage limit reached)", config);
+        expect(result.res.status).toBe(status);
+        expect(result.sends).toBe(1);
+        expect(result.accountMarked).toBe(false);
+      });
+    });
+  }
+
+  for (const status of [429, 402]) {
+    test(`AGE-2689: an explicit ${status} still cools the account whatever the body says`, async () => {
+      await withPoolEnv(`ocx-compact-explicit-${status}-`, async config => {
+        const result = await compactAgainst(status, "{}", config);
+        expect(result.accountMarked).toBe(true);
+      });
+    });
+  }
+
   test("a quota body behind a 5xx still cools the account", async () => {
     await withPoolEnv("ocx-compact-5xx-quota-", async config => {
       const body = JSON.stringify({ error: { message: "The usage limit has been reached", type: "usage_limit_reached" } });

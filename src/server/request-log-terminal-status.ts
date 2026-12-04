@@ -6,7 +6,6 @@ import {
   httpStatusFromTerminalError,
   isCyberPolicyCode,
   isCyberPolicyMessage,
-  isRateLimitOrQuotaFailureMessage,
   recognizedUpstreamError,
   responsesCompletionError,
   upstreamErrorMessageFromPayload,
@@ -420,12 +419,16 @@ function captureTerminalHttpStatus(
   ));
   const ordinaryIncompleteReason = typeof responseDetails?.reason === "string"
     && ["max_output_tokens", "content_filter", "steered", "upstream_stall_timeout", "adapter_eof"].includes(responseDetails.reason);
+  // Message words never mark quota here: the message of an incomplete terminal can echo anything.
+  // A message that is exactly a numeric 429/402 is an explicit status, not a word guess.
+  const explicitStatusMessage = (candidate: { message?: unknown } | undefined): boolean => (
+    typeof candidate?.message === "string" && /^\s*(?:429|402)\s*$/.test(candidate.message)
+  );
   if (type === "response.incomplete" && !structuredRefusal && (quotaTag(responseDetails?.reason) || candidates.some(candidate =>
     quotaTag(candidate?.code)
     || quotaTag(candidate?.type) || candidate?.type === "rate_limit_error"
-    || (!ordinaryIncompleteReason && typeof candidate?.message === "string" && isRateLimitOrQuotaFailureMessage(candidate.message))
+    || (!ordinaryIncompleteReason && explicitStatusMessage(candidate))
   ))) {
-    // The shared quota classifier also accepts a numeric HTTP status as its message.
     // Preserve explicit payment-required evidence rather than relabeling it as 429.
     noteStatus(candidates.some(candidate => typeof candidate?.message === "string"
       && Number(candidate.message.trim()) === 402) ? 402 : 429);

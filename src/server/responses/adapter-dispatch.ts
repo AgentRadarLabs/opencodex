@@ -112,7 +112,7 @@ import { consumeComboFailure, readQuotaRefusal, recordGenericAccountRefusal } fr
 import { streamingContextOverflowResponse, jsonContextOverflowResponse, lateAttributionLimitResponse } from "./context-overflow";
 import { OllamaLateAttributionBudgetError } from "../../adapters/ollama-native";
 import { isFixedCodexAccount } from "./core-codex-account";
-import { recordSubagentQuotaFailureForThreadSpawn } from "../../codex/subagent-model-fallback";
+import { recordSubagentQuotaFailureForThreadSpawn, subagentQuotaFailureEvidence } from "../../codex/subagent-model-fallback";
 import { CYBER_POLICY_ERROR_CODE } from "../../lib/errors";
 import { resolveClientRetryAfter } from "../../lib/retry-after";
 import { cancelBodyOnAbort } from "../../lib/abort";
@@ -1927,9 +1927,7 @@ export async function prepareAdapterExchange(
         recordSubagentQuotaFailureForThreadSpawn(
           req.headers,
           subagentQuotaFailureModel,
-          upstreamResponse.status === 429 || upstreamResponse.status === 402
-            ? upstreamResponse.status
-            : `Provider error ${upstreamResponse.status}: ${redactSecretString(errorText.slice(0, 500))}`,
+          subagentQuotaFailureEvidence(upstreamResponse.status, redactSecretString(errorText.slice(0, 500))),
           config,
           requestState.subagentFallbackAccountId,
         );
