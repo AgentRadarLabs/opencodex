@@ -1749,10 +1749,7 @@ export async function handleResponsesCompact(
       && (buffered.status === 429 || buffered.status === 402);
     const bodyInferredQuota = !replayRefused
       && !buffered.ok
-      && !explicitQuotaStatus
-      // The body is read only behind an explicit 5xx or a JSON 400/422 (field rules). Any other
-      // 4xx states a verdict on the request, and its body may echo the client's own words.
-      && providerBodyMayCarryQuotaEvidence(buffered.status, bufferedErrorText)
+      && !explicitQuotaStatus && providerBodyMayCarryQuotaEvidence(buffered.status, bufferedErrorText)
       && isRateLimitOrQuotaFailureMessage(`Provider error ${buffered.status}: ${bufferedErrorText}`);
     const quotaFailure = explicitQuotaStatus || bodyInferredQuota;
     // Record pool health only after the body is fully delivered (or definitively failed).
