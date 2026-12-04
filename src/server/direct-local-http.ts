@@ -1,4 +1,5 @@
 import net, { type Socket } from "node:net";
+import { unixSocketOnlyPath } from "./index/unix-socket-only";
 
 const DIRECT_LOCAL_HTTP_MAX_BYTES = 8 * 1024 * 1024;
 const DIRECT_LOCAL_HTTP_TIMEOUT_MS = 10_000;
@@ -241,6 +242,13 @@ function parseResponse(bytes: Buffer): Response {
   });
 }
 
+/** A socket path nothing has bound reports ENOENT; as "nothing is listening" it must read as a refusal, like a free TCP port. */
+function connectUnixSocket(path: string): Socket {
+  const socket = net.createConnection({ path });
+  socket.once("error", error => { if ((error as NodeJS.ErrnoException).code === "ENOENT") (error as NodeJS.ErrnoException).code = "ECONNREFUSED"; });
+  return socket;
+}
+
 /**
  * Fetch one bodyless local HTTP GET or POST over a direct TCP connection.
  *
@@ -346,7 +354,9 @@ export async function directLocalHttpFetch(
       settleAfterClose(error);
     };
 
-    socket = (io.connect ?? ((host, selectedPort) => net.createConnection({
+    // AGE-6145: in unix-socket-only mode a local request goes over the socket, never to a shared loopback TCP port.
+    const unixPath = io.connect ? undefined : unixSocketOnlyPath();
+    socket = (io.connect ?? ((host, selectedPort) => unixPath !== undefined ? connectUnixSocket(unixPath) : net.createConnection({
       host,
       port: selectedPort,
       autoSelectFamily: true,

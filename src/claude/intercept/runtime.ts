@@ -46,7 +46,7 @@ const PICKER_AUTHORITY_ERROR_CODES = new Set([
 
 export { CLAUDE_INTERCEPT_PORT_OFFSET, claudeInterceptEnabled, claudeInterceptProxyPort, claudePickerProxyPort } from "./port-policy";
 
-export type ClaudeInterceptOutcome = { ok: true; state: ClaudeInterceptState } | { ok: false; reason: "disabled" | "client_role" | "ephemeral_port" | "port_in_use" | "stopped" | "failed"; port?: number; message?: string };
+export type ClaudeInterceptOutcome = { ok: true; state: ClaudeInterceptState } | { ok: false; reason: "disabled" | "client_role" | "unix_socket_only" | "ephemeral_port" | "port_in_use" | "stopped" | "failed"; port?: number; message?: string };
 
 export interface ClaudeInterceptState {
   pickerReason?: "port_in_use" | "failed" | null;

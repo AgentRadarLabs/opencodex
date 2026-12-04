@@ -103,6 +103,7 @@ import { redactUrlForLog } from "../lib/redact";
 import { dispatchCommand, decideBusyPreferredPort, decideStartExitTeardown, decideStartWithLiveOwner, startupLeftCodexNativeLine } from "./dispatch";
 import { probeOwnerPastRestartParent, takeRestartHandoffMarkers } from "./restart-handoff";
 import { AuxiliaryListenerBindError, findAvailablePort, isAddrInUse, PortUnavailableError, shouldPersistSelectedPort, waitForPortAvailable } from "../server/ports";
+import { unixSocketOnlyActive, unixSocketOnlyPath } from "../server/index/unix-socket-only";
 import {
   findLiveProxy,
   proveLiveProxyOwnedByHome,
@@ -529,7 +530,7 @@ async function handleStart(options: { block?: boolean } = {}) {
         }
         // Recovery rechecked liveness under its lease. This fence owns the bind decision: an
         // updater may have stopped the old runtime and acquired this lease for replacement.
-        const fencedLive = await findLiveProxy(START_OWNERSHIP_LIVENESS);
+        const unixSocketPath = unixSocketOnlyPath(), fencedLive = unixSocketPath !== undefined ? null : await findLiveProxy(START_OWNERSHIP_LIVENESS); // AGE-6145: unix-only mode opens and probes no TCP port
         if (fencedLive) {
           const decision = decideStartWithLiveOwner({
             livePort: fencedLive.port,
@@ -552,7 +553,7 @@ async function handleStart(options: { block?: boolean } = {}) {
 
         // Port selection is check-then-bind. The lease prevents every cooperating start or
         // updater from turning that check into a different ownership decision.
-        let port = await chooseListenPort(requestedPort, { sibling: siblingStart });
+        let port = unixSocketPath !== undefined ? requestedPort ?? loadConfig().port ?? 10100 : await chooseListenPort(requestedPort, { sibling: siblingStart }); // unix mode: the port is only a label
         raiseWindowsProxyPriority();
         const serverModule = await import("../server");
         const readinessGate = createReadinessGate();
@@ -583,7 +584,7 @@ async function handleStart(options: { block?: boolean } = {}) {
               console.error(`❌ ${err.message}`);
               throw new StartCommandExit(1);
             }
-            if (err instanceof AuxiliaryListenerBindError || !isAddrInUse(err) || attempt >= 2) throw err;
+            if (unixSocketPath !== undefined || err instanceof AuxiliaryListenerBindError || !isAddrInUse(err) || attempt >= 2) throw err;
             if (requestedPort !== undefined) {
               console.log(`⚠️  Port ${port} was taken while starting; waiting to retry the same port...`);
               const hostname = config.hostname ?? "127.0.0.1";
@@ -760,7 +761,7 @@ async function handleStart(options: { block?: boolean } = {}) {
   // #7423: routing an update kept in place for this proxy is ours once the startup sync published.
   if (!siblingStart && startupSync.published) completeUpdateTeardownHandover(pid => isProcessAlive(pid) && isLikelyOcxProcess(pid));
   await refreshOwnedRaycastCatalog(config, port);
-  if (!cleaned && !shuttingDown) healthSentinel = startServiceHealthSentinel(config); // after startup reconciliation; never mid-boot or mid-drain
+  if (!cleaned && !shuttingDown && !unixSocketOnlyActive()) healthSentinel = startServiceHealthSentinel(config); // AGE-6145: it probes /healthz over TCP; after startup reconciliation; never mid-boot or mid-drain
   // #1046: one warning per startup, after BOTH writes. The server's cache
   // invalidation happens first and the catalog sync second, so the mtime is only
   // final here — and neither write site warns on its own, or a boot that hits

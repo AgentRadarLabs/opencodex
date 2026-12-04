@@ -1,4 +1,5 @@
 /** Bounded, serial observation of fixed management read surfaces. */
+import { selfFetch } from "../server/index/unix-socket-only";
 import { readBoundedResponseBytes } from "../lib/bounded-body";
 import { runningProxyUpdateHeaders } from "../oauth/login-cli";
 import { findLiveProxy, type LiveProxy } from "../server/proxy-liveness";
@@ -112,7 +113,7 @@ export async function withObserveStream(
     const timer = setTimeout(abort, timeoutMs);
     try {
       signal.throwIfAborted();
-      const responsePromise = (deps.fetchImpl ?? fetch)(`${origin}${path}?${query}`, {
+      const responsePromise = (deps.fetchImpl ?? selfFetch)(`${origin}${path}?${query}`, {
         method: "GET", headers: runningProxyUpdateHeaders(), credentials: "omit", redirect: "error", signal: request.signal,
       });
       // A test transport or late fetch may settle after abort. Release its body too.
