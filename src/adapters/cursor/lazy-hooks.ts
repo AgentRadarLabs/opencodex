@@ -36,6 +36,11 @@ export function registerCursorShellHooks(next: CursorShellHooks): void {
   if (shellShutdownStarted) next.beginShutdown();
 }
 
+/** Test-only: forget a recorded shutdown, as the shell module's own reset does. */
+export function resetCursorShellHooksShutdownForTests(): void {
+  shellShutdownStarted = false;
+}
+
 export function registerCursorBlobHooks(next: CursorBlobHooks): void {
   blobHooks = next;
 }
