@@ -3,6 +3,7 @@
 # Keeps MAX_BOXES cax21 boxes while fork CI runs are active, none otherwise. Needs bash, curl, jq.
 # Env in: HCLOUD_TOKEN (fork Hetzner project), GH_TOKEN (GITHUB_TOKEN, actions: read),
 #         GH_ADMIN_TOKEN (app installation token, administration: write, for runner registration/removal).
+# Env in (workflow): CI_RUNNER_MODE ("own" lets boxes be created; anything else deletes them all).
 # Env for tests only: HCLOUD_API, GH_API, BURST_NOW (epoch), PER_PAGE.
 set -euo pipefail
 
@@ -14,12 +15,14 @@ LABEL_KEY=fork-ci-box
 LABEL_VAL=1
 FIREWALL_NAME=agentradar-ci-fork-burst
 LEAK_HOURS=6
+HARD_HOURS=12      # a box past LEAK_HOURS with a busy runner is kept until this age
+SETUP_MINUTES=20  # a box older than this with no runner of its name registered is dead
 REPO=AgentRadarLabs/opencodex
 NAME_PREFIX=fork-ci-box-
 CONTROLLER_NAME=agentradar-ci-controller
 RUNNER_LABELS=hz-burst,hz-ephemeral
 WORKFLOWS=(ci.yml fork-release.yml)
-STATUSES=(queued in_progress waiting requested pending)
+RUNS_PER_PAGE=50
 MAX_PAGES=40
 
 # Runner pin (same release and linux-arm64 sha256 as infra/environments/ci-burst/scripts/startup-arm64.sh in agentradar-liza).
@@ -138,17 +141,21 @@ delete_runner() { # id name
   esac
 }
 
+# One list call per workflow, no status filter (one snapshot): active = runs whose status is not "completed".
+# A workflow file the repo does not have (404) counts 0; any other error dies.
 count_active() {
-  local wf st
-  : > "$TMP/runids"
+  local wf n total=0
   for wf in "${WORKFLOWS[@]}"; do
-    for st in "${STATUSES[@]}"; do
-      gh_list gh "/repos/$REPO/actions/workflows/$wf/runs?status=$st" workflow_runs .id >> "$TMP/runids.part"
-      jq -r '.[]' "$TMP/runids.part" >> "$TMP/runids"
-      rm -f "$TMP/runids.part"
-    done
+    http gh GET "$GH_API/repos/$REPO/actions/workflows/$wf/runs?per_page=$RUNS_PER_PAGE"
+    if [ "$HTTP_CODE" = 404 ]; then
+      log "workflow $wf not found, counted 0" >&2
+      continue
+    fi
+    want '^200$' "GET workflow $wf runs"
+    n=$(jq '[.workflow_runs[] | select(.status != "completed")] | length' "$TMP/resp")
+    total=$((total + n))
   done
-  sort -u "$TMP/runids" | grep -c . || true
+  echo "$total"
 }
 
 create_boxes() { # n
@@ -186,24 +193,45 @@ create_boxes() { # n
   rm -f "$TMP/userdata" "$TMP/create.json"
 }
 
-# 2. servers (+ wrong-project guard)
+# 2. servers (+ wrong-project guard) and runners
 refresh_servers
 BEFORE=$(box_count)
+gh_list ghadmin "/repos/$REPO/actions/runners" runners '{id,name,status,busy}' > "$TMP/runners.json"
 
-# 1. active fork CI runs
-ACTIVE=$(count_active)
+# 6. guards that run before (and without) counting runs:
+#  - older than LEAK_HOURS: deleted, unless its runner is busy (kept until HARD_HOURS)
+#  - older than SETUP_MINUTES with no runner of its name registered: setup failed, it must not hold a slot
+mapfile -t doomed < <(jq -r --argjson now "$NOW" --argjson leak "$((LEAK_HOURS * 3600))" --argjson hard "$((HARD_HOURS * 3600))" \
+  --argjson setup "$((SETUP_MINUTES * 60))" --slurpfile rn "$TMP/runners.json" \
+  '.[] | ($now - (.created | sub("\\+00:00$"; "Z") | sub("\\.[0-9]+"; "") | fromdateiso8601)) as $age
+   | .name as $n | ($rn[0] | map(select(.name == $n)) | first // null) as $r
+   | if $age > $hard then "\(.id) \(.name) older than \($hard / 3600 | floor) h, deleted"
+     elif $age > $leak and ($r != null and $r.busy == true) then "\(.id) \(.name) KEEP older than \($leak / 3600 | floor) h but its runner is busy"
+     elif $age > $leak then "\(.id) \(.name) older than \($leak / 3600 | floor) h, deleted"
+     elif $age > $setup and $r == null then "\(.id) \(.name) never registered"
+     else empty end' "$TMP/boxes.json")
+for d in "${doomed[@]}"; do
+  id=${d%% *}; rest=${d#* }; name=${rest%% *}; why=${rest#* }
+  case $why in
+    KEEP*) log "box $name ${why#KEEP }, kept" ;;
+    "never registered") log "box $name never registered"; delete_server "$id" "$name" ;;
+    *) log "box $name $why"; delete_server "$id" "$name" ;;
+  esac
+done
+refresh_if_changed
 
-# 6. leak guard: boxes older than LEAK_HOURS go, whatever the load
-mapfile -t leaked < <(jq -r --argjson now "$NOW" --argjson lim "$((LEAK_HOURS * 3600))" \
-  '.[] | select($now - (.created | sub("\\+00:00$"; "Z") | sub("\\.[0-9]+"; "") | fromdateiso8601) > $lim) | "\(.id) \(.name)"' "$TMP/boxes.json")
-if [ "${#leaked[@]}" -gt 0 ]; then
-  for l in "${leaked[@]}"; do delete_server "${l%% *}" "${l#* }"; done
-  refresh_if_changed
+# 1. active fork CI runs (only when boxes may be wanted)
+MODE=${CI_RUNNER_MODE:-}
+ACTIVE=0
+if [ "$MODE" = own ]; then
+  ACTIVE=$(count_active)
+else
+  log "CI_RUNNER_MODE is not own: no boxes wanted, existing ones are removed"
 fi
 
 # 3. desired
 DESIRED=0
-[ "$ACTIVE" -le 0 ] || DESIRED=$MAX_BOXES
+[ "$MODE" = own ] && [ "$ACTIVE" -gt 0 ] && DESIRED=$MAX_BOXES
 
 # 4/5. create or delete
 CUR=$(box_count)
@@ -226,7 +254,6 @@ fi
 AFTER=$(box_count)
 
 # 5. runners: all fork-ci-box-* when no box is wanted, runners of servers deleted now, offline ones without a server
-gh_list ghadmin "/repos/$REPO/actions/runners" runners '{id,name,status}' > "$TMP/runners.json"
 mapfile -t gone < <(jq -r --arg p "$NAME_PREFIX" --argjson all "$([ "$DESIRED" -eq 0 ] && echo true || echo false)" \
   --slurpfile live "$TMP/servers.json" --rawfile dead "$TMP/deleted_names" \
   '($live[0] | map(.name)) as $names | ($dead | split("\n")) as $dn

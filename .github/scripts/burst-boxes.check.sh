@@ -76,11 +76,12 @@ else
   case "$path" in
     /repos/AgentRadarLabs/opencodex/actions/workflows/*/runs?*)
       need "$STUB_GH"
-      p=${path#*/workflows/}; wf=${p%%/*}; st=$(q status)
-      n=$(jq -r --arg k "$wf:$st" '.[$k] // 0' "$FIX/runs.json")
-      jq -n --argjson n "$n" --arg k "$wf:$st" '[range($n) | {id:"\($k)#\(.)"}]' > "$FIX/runs.sel"
-      jq -c --argjson p "$(q page)" --argjson n "$(q per_page)" '{workflow_runs: .[($p-1)*$n : $p*$n]}' "$FIX/runs.sel" > "$FIX/runs.page"
-      reply 200 "$(jq -c --argjson t "$n" '. + {total_count:$t}' "$FIX/runs.page")" ;;
+      p=${path#*/workflows/}; wf=${p%%/*}
+      if [ -f "$FIX/wf404" ] && grep -qxF "$wf" "$FIX/wf404"; then reply 404 '{"message":"Not Found"}'; fi
+      # every run of the workflow, whatever its status (no status filter is served: one snapshot)
+      jq -c --arg w "$wf:" '[to_entries[] | select(.key | startswith($w)) | .key as $k | range(.value) | {id:"\($k)#\(.)", status:($k | sub("^[^:]*:"; ""))}]' "$FIX/runs.json" > "$FIX/runs.all"
+      jq -c --argjson p "$(pg=$(q page); echo "${pg:-1}")" --argjson n "$(q per_page)" '{workflow_runs: .[($p-1)*$n : $p*$n]}' "$FIX/runs.all" > "$FIX/runs.page"
+      reply 200 "$(cat "$FIX/runs.page")" ;;
     /repos/AgentRadarLabs/opencodex/actions/runners\?*)
       need "$STUB_GHA"
       reply 200 "$(page_of "$FIX/runners.json" "$(q page)" "$(q per_page)" runners)" ;;
@@ -108,7 +109,7 @@ new_case() {
   FIX=$WORK/case.$CASES; mkdir -p "$FIX"; export FIX
   echo '[]' > "$FIX/servers.json"; echo '[]' > "$FIX/runners.json"; echo '{}' > "$FIX/runs.json"
   echo '[{"id":77,"name":"agentradar-ci-fork-burst"},{"id":78,"name":"other-firewall"}]' > "$FIX/firewalls.json"
-  echo 1000 > "$FIX/next_id"; : > "$FIX/calls.log"; : > "$FIX/race_extra"; rm -f "$FIX/fail"
+  echo 1000 > "$FIX/next_id"; : > "$FIX/calls.log"; : > "$FIX/race_extra"; rm -f "$FIX/fail" "$FIX/wf404"
   SID=0; RID=0
 }
 add_server() { # name age_seconds [box=1]
@@ -126,7 +127,7 @@ run() { # [VAR=val ...]: runs the script, RC and $FIX/out.txt
   set +e
   env PATH="$BIN:$PATH" FIX="$FIX" STUB_HC=$T_HC STUB_GH=$T_GH STUB_GHA=$T_GHA STUB_REG=$T_REG BURST_NOW=$NOW \
     HCLOUD_TOKEN=$T_HC GH_TOKEN=$T_GH GH_ADMIN_TOKEN=$T_GHA \
-    HCLOUD_API=http://hcloud.test/v1 GH_API=http://gh.test CLOUD_INIT_TPL="$TPL" "$@" bash "${SCRIPT_UNDER_TEST:-$SCRIPT}" > "$FIX/out.txt" 2>&1
+    HCLOUD_API=http://hcloud.test/v1 GH_API=http://gh.test CLOUD_INIT_TPL="$TPL" CI_RUNNER_MODE=own "$@" bash "${SCRIPT_UNDER_TEST:-$SCRIPT}" > "$FIX/out.txt" 2>&1
   RC=$?
   set -e
 }
@@ -319,6 +320,77 @@ new_case "missing token"
 run GH_ADMIN_TOKEN=
 rc_is 1; out_has "GH_ADMIN_TOKEN is not set"
 eq "$(n_calls '.')" 0 "calls"
+
+# 15. runs are one snapshot per workflow (no status filter), completed ones do not count
+new_case "single snapshot count"
+set_runs ci.yml queued 1; set_runs ci.yml in_progress 1; set_runs ci.yml requested 1; set_runs ci.yml waiting 1; set_runs ci.yml pending 1; set_runs ci.yml completed 5
+set_runs fork-release.yml completed 3
+run
+rc_is 0; summary_is "active=5 boxes=0->2 created=2 deleted=0"
+eq "$(n_calls '^GET /repos/.*/workflows/.*/runs\?')" 2 "run list calls (one per workflow)"
+eq "$(n_calls 'runs\?.*status=')" 0 "status-filtered calls"
+
+# 16. a workflow file the repo does not have counts 0; other errors die
+new_case "404 workflow counts 0"
+echo fork-release.yml > "$FIX/wf404"; set_runs ci.yml queued 1
+run
+rc_is 0; summary_is "active=1 boxes=0->2 created=2 deleted=0"; out_has "workflow fork-release.yml not found, counted 0"
+new_case "both workflows 404"
+printf 'ci.yml\nfork-release.yml\n' > "$FIX/wf404"; add_server fork-ci-box-1-1 600; add_runner fork-ci-box-1-1 online
+run
+rc_is 0; summary_is "active=0 boxes=1->0 created=0 deleted=1"
+new_case "runs list error dies"
+echo '^GET /repos/.*/workflows/fork-release.yml/runs' > "$FIX/fail"; set_runs ci.yml queued 1
+run
+rc_is 1; out_has "HTTP 500"
+eq "$(n_calls '^POST /servers')" 0 "creates"
+
+# 17. the leak and failed-setup guards run even when counting fails
+new_case "guards run when the count fails"
+add_server fork-ci-box-old 25000; add_server fork-ci-box-nevers 1500; add_server fork-ci-box-ok 600
+add_runner fork-ci-box-old online; add_runner fork-ci-box-ok online
+echo '^GET /repos/.*/workflows/ci.yml/runs' > "$FIX/fail"
+run
+rc_is 1; out_has "HTTP 500"
+eq "$(n_calls '^DELETE /servers/')" 2 "server deletes before the failure"
+eq "$(jq -r 'map(.name)|join(",")' "$FIX/servers.json")" "fork-ci-box-ok" "servers left"
+
+# 18. old box with a busy runner is kept up to 12 h, then deleted
+new_case "busy old box kept"
+add_server fork-ci-box-busy 25000; add_server fork-ci-box-idle 600
+add_runner fork-ci-box-busy online true; add_runner fork-ci-box-idle online; set_runs ci.yml in_progress 1
+run
+rc_is 0; summary_is "active=1 boxes=2->2 created=0 deleted=0"; out_has "fork-ci-box-busy older than 6 h but its runner is busy, kept"
+new_case "busy box past 12 h deleted"
+add_server fork-ci-box-busy 44000; add_server fork-ci-box-idle 600
+add_runner fork-ci-box-busy online true; add_runner fork-ci-box-idle online; set_runs ci.yml in_progress 1
+run
+rc_is 0; summary_is "active=1 boxes=2->2 created=1 deleted=1"; out_has "fork-ci-box-busy older than 12 h, deleted"
+
+# 19. CI_RUNNER_MODE not own: everything is deleted, nothing created, runs are not even counted
+new_case "mode off deletes all"
+add_server fork-ci-box-1-1 600; add_server fork-ci-box-1-2 600
+add_runner fork-ci-box-1-1 online; add_runner fork-ci-box-1-2 online; add_runner team-runner online; set_runs ci.yml in_progress 2
+run CI_RUNNER_MODE=off
+rc_is 0; summary_is "active=0 boxes=2->0 created=0 deleted=2"
+eq "$(n_calls '^POST /servers')" 0 "creates"
+eq "$(n_calls '^DELETE /repos/.*/runners/')" 2 "runner deletes"
+eq "$(jq -r 'map(.name)|join(",")' "$FIX/runners.json")" "team-runner" "runners left"
+new_case "mode unset deletes all"
+add_server fork-ci-box-1-1 600; set_runs ci.yml in_progress 2
+run CI_RUNNER_MODE=
+rc_is 0; summary_is "active=0 boxes=1->0 created=0 deleted=1"
+
+# 20. failed setup: a box past 20 min with no runner of its name is deleted and replaced; younger or registered ones stay
+new_case "unregistered box deleted"
+add_server fork-ci-box-dead 1500; add_server fork-ci-box-new 600; set_runs ci.yml queued 1
+run
+rc_is 0; summary_is "active=1 boxes=2->2 created=1 deleted=1"; out_has "box fork-ci-box-dead never registered"
+if jq -e 'any(.[]; .name == "fork-ci-box-dead")' "$FIX/servers.json" >/dev/null; then fail "dead box still there"; fi
+new_case "registered box (even offline) stays"
+add_server fork-ci-box-a 1500; add_server fork-ci-box-b 1500; add_runner fork-ci-box-a online; add_runner fork-ci-box-b offline; set_runs ci.yml queued 1
+run
+rc_is 0; summary_is "active=1 boxes=2->2 created=0 deleted=0"
 
 # 14. the tokens appear in no output and in no curl argument
 for d in "$WORK"/case.*; do

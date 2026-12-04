@@ -2,7 +2,8 @@ name: Burst boxes
 
 # Reconciler for the fork's own CI boxes (no always-on box, at most 2 boxes, only while fork CI runs are active).
 # It runs from the default branch and fetches its two scripts from there. See .github/scripts/burst-boxes.sh.
-# Needs the repo variable CI_RUNNER_MODE=own and, in the environment burst-boxes (protected branches only), the secrets
+# CI_RUNNER_MODE=own lets it create boxes; any other value makes it delete every box and runner (rollback).
+# Needs, in the environment burst-boxes (limited to the branch main), the secrets
 # HCLOUD_FORK_CI_TOKEN and BURST_APP_KEY (PEM) and the variable BURST_APP_ID.
 
 on:
@@ -24,7 +25,6 @@ concurrency:
 
 jobs:
   reconcile:
-    if: vars.CI_RUNNER_MODE == 'own'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: burst-boxes
@@ -48,6 +48,7 @@ jobs:
           HCLOUD_TOKEN: ${{ secrets.HCLOUD_FORK_CI_TOKEN }}
           BURST_APP_ID: ${{ vars.BURST_APP_ID }}
           BURST_APP_KEY: ${{ secrets.BURST_APP_KEY }}
+          CI_RUNNER_MODE: ${{ vars.CI_RUNNER_MODE }}
         run: |
           set -euo pipefail
           umask 077
