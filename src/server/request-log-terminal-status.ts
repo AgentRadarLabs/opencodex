@@ -420,18 +420,20 @@ function captureTerminalHttpStatus(
   const ordinaryIncompleteReason = typeof responseDetails?.reason === "string"
     && ["max_output_tokens", "content_filter", "steered", "upstream_stall_timeout", "adapter_eof"].includes(responseDetails.reason);
   // Message words never mark quota here: the message of an incomplete terminal can echo anything.
-  // A message that is exactly a numeric 429/402 is an explicit status, not a word guess.
-  const explicitStatusMessage = (candidate: { message?: unknown } | undefined): boolean => (
-    typeof candidate?.message === "string" && /^\s*(?:429|402)\s*$/.test(candidate.message)
-  );
+  // An explicit status is not a word guess: a message that is exactly a numeric 429/402, or that
+  // starts with this proxy's own `Provider error 429|402` prefix, carries that status.
+  const explicitMessageStatus = (candidate: { message?: unknown } | undefined): number | undefined => {
+    if (typeof candidate?.message !== "string") return undefined;
+    const match = /^(?:429|402)$|^Provider error (429|402)\b/.exec(candidate.message.trim());
+    return match ? Number(match[1] ?? match[0]) : undefined;
+  };
   if (type === "response.incomplete" && !structuredRefusal && (quotaTag(responseDetails?.reason) || candidates.some(candidate =>
     quotaTag(candidate?.code)
     || quotaTag(candidate?.type) || candidate?.type === "rate_limit_error"
-    || (!ordinaryIncompleteReason && explicitStatusMessage(candidate))
+    || (!ordinaryIncompleteReason && explicitMessageStatus(candidate) !== undefined)
   ))) {
     // Preserve explicit payment-required evidence rather than relabeling it as 429.
-    noteStatus(candidates.some(candidate => typeof candidate?.message === "string"
-      && Number(candidate.message.trim()) === 402) ? 402 : 429);
+    noteStatus(candidates.some(candidate => explicitMessageStatus(candidate) === 402) ? 402 : 429);
     return;
   }
   if (type === "error") {

@@ -73,11 +73,27 @@ describe("incomplete quota terminal attribution", () => {
 
   // AGE-2689 N8: the message of an incomplete terminal is words, not a field. Quota wording with
   // no explicit status or code/type/reason field must not reach pool cooldown or terminal status.
+  // An explicit `Provider error 429|402` prefix on the message is a status, so it cools as before.
+  for (const [message, status] of [["Provider error 429: rate limit", 429], ["Provider error 402: payment required", 402]] as const) {
+    test(`an explicit status prefix in the incomplete message still cools the account: ${message}`, () => {
+      const log = inspect({ incomplete_details: { message } });
+      expect(log.terminalHttpStatus).toBe(status);
+      codexForwardTerminalOutcomeRecorder(getDefaultConfig(), auth(), provider, "gpt-test", log)!("incomplete");
+      expect(getCodexAccountCooldownUntil("incomplete-quota-fixture")).toBeGreaterThan(Date.now());
+    });
+  }
+
+  test("\"The usage limit has been reached\" alone (no status prefix, no field) does not set a status or cool", () => {
+    const log = inspect({ incomplete_details: { message: "The usage limit has been reached" } });
+    expect(log.terminalHttpStatus).toBeUndefined();
+    codexForwardTerminalOutcomeRecorder(getDefaultConfig(), auth(), provider, "gpt-test", log)!("incomplete");
+    expect(getCodexAccountCooldownUntil("incomplete-quota-fixture")).toBeNull();
+  });
+
   for (const message of [
     "The usage limit has been reached",
     "rate limit exceeded, too many requests",
     "You exceeded your current quota",
-    "Provider error 429: rate limit",
   ]) {
     test(`quota words alone in the incomplete message do not cool the account: ${message}`, () => {
       const log = inspect({ incomplete_details: { message } });

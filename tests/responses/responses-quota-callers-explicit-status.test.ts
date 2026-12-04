@@ -19,7 +19,9 @@ import type { OcxConfig } from "../../src/types";
 import { fixturePath } from "../helpers/repo-root";
 
 // The recorded Anthropic 400 (tests/fixtures/anthropic-extra-usage-thirdparty-400.txt): a gateway log
-// line cut at 200 chars; only the closing quote and braces the cut removed are added.
+// line cut at 200 chars. RECORDED_BODY is NOT byte-identical to a provider body: the recording ends
+// mid-message, so the closing quote and two braces ("}}") that the cut removed are appended by hand
+// to make it parseable JSON. Every byte before that is the recording.
 const RECORDED_LINE = readFileSync(fixturePath("anthropic-extra-usage-thirdparty-400.txt"), "utf8");
 const RECORDED_BODY = `${RECORDED_LINE.slice("Provider error 400: ".length)}"}}`;
 
@@ -96,20 +98,25 @@ describe("AGE-2689 rows caught today by a recorded body stay caught", () => {
 
 /**
  * Rows caught today for which this repo holds NO recorded provider body (CODE or DOCS evidence
- * only in TABLE.md). Their 400/422 JSON path goes through the same classifier call as before (the
- * gate only checks that a 400/422 body is a JSON object), and the unit tests in
- * responses-compact-400-quota-echo.test.ts and subagent-model-fallback.test.ts pin the
- * insufficient_quota code field. The rest are listed, not invented.
+ * only in TABLE.md) or whose status is unknown. They are listed, never invented, and none is
+ * claimed as covered by this file. Their 400/422 JSON path goes through the same classifier call
+ * as before (the gate only checks that a 400/422 body is a JSON object); the insufficient_quota
+ * code field is pinned through the recorded envelope in subagent-model-fallback.test.ts.
+ *
+ * The Claude API key spend-limit 400 is left here on purpose. src/lib/errors.ts and
+ * anthropic-billing-refusal.ts fix only the OPENING of error.message (ANTHROPIC_SPEND_LIMIT is a
+ * start-anchored prefix regex), so any body built for it would be hand-written provider text with
+ * an unknown tail; the recording holds the extra-usage wording only.
  */
 export const NOT_COVERED = [
-  "Claude API key spend limit 400 (message starts 'You have reached your specified API usage limits')",
+  "Claude API key spend limit 400 (message starts 'You have reached your specified API usage limits'; only the prefix is defined, no recording)",
   "Claude API key prepaid credit balance empty 400",
   "Claude 'You're out of extra usage' 400 (derived wording only, no recording)",
   "Volcengine InvalidSubscription 400",
   "OpenRouter err_free_prompt_cap 400/422",
-  "Codex 502 'The usage limit has been reached' behind a 5xx (synthetic in the existing compact test only)",
+  "Codex 502 'The usage limit has been reached' behind a 5xx (only the pre-existing synthetic compact test)",
+  "MiniMax (status unknown in TABLE.md)",
+  "Alibaba (status unknown in TABLE.md)",
+  "Kimi OAuth",
+  "other key providers",
 ] as const;
-
-test("the not-covered list is explicit", () => {
-  expect(NOT_COVERED.length).toBe(6);
-});

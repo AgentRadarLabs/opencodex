@@ -134,7 +134,8 @@ describe("compact reads a non-ok body for quota with its real status", () => {
   for (const status of [429, 402]) {
     test(`AGE-2689: an explicit ${status} still cools the account whatever the body says`, async () => {
       await withPoolEnv(`ocx-compact-explicit-${status}-`, async config => {
-        const result = await compactAgainst(status, "{}", config);
+        // Status-only: no provider payload is needed, the explicit status is the evidence.
+        const result = await compactAgainst(status, "", config);
         expect(result.accountMarked).toBe(true);
       });
     });

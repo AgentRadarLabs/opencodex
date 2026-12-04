@@ -594,14 +594,25 @@ test("the native-main drain sentinel covers the flagships without widening to gp
       });
     }
 
-    test("a JSON 400 whose error.code field is insufficient_quota still marks the model", () => {
-      const body = JSON.stringify({ error: { message: "quota", type: "invalid_request_error", code: "insufficient_quota" } });
+    // The recorded Anthropic 400 (tests/fixtures/anthropic-extra-usage-thirdparty-400.txt), parsed from the
+    // file: the logger cut it at 200 chars, so only the closing quote and braces the cut removed are added.
+    const recordedLine = readFileSync(repoPath("tests/fixtures/anthropic-extra-usage-thirdparty-400.txt"), "utf8");
+    const recordedBody = `${recordedLine.slice("Provider error 400: ".length)}"}}`;
+
+    test("the recorded Anthropic extra-usage 400 (field rule) still marks the model", () => {
+      expect(failureMarksModel(400, recordedBody)).toBe(true);
+    });
+
+    test("the recorded 400 envelope with error.code insufficient_quota (field rule) still marks the model", () => {
+      const recorded = JSON.parse(recordedBody) as { error: Record<string, unknown> };
+      const body = JSON.stringify({ ...recorded, error: { ...recorded.error, message: "quota", code: "insufficient_quota" } });
       expect(failureMarksModel(400, body)).toBe(true);
     });
 
-    test("a quota body behind a 5xx still marks the model", () => {
-      const body = JSON.stringify({ error: { message: "The usage limit has been reached", type: "usage_limit_reached" } });
-      expect(failureMarksModel(502, body)).toBe(true);
+    // No recorded 5xx quota body exists in this repo; a 5xx quota body stays covered by the pre-existing
+    // compact test (responses-compact-400-quota-echo.test.ts "a quota body behind a 5xx"). Only the
+    // non-quota side is pinned here.
+    test("a 5xx without quota evidence does not mark the model", () => {
       expect(failureMarksModel(502, "connection reset")).toBe(false);
     });
 
