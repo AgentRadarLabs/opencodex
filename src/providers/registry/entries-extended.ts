@@ -1114,6 +1114,9 @@ export const PROVIDER_REGISTRY_EXTENDED: readonly ProviderRegistryEntry[] = [
   {
     id: "mistral", label: "Mistral", baseUrl: "https://api.mistral.ai/v1", adapter: "openai-chat", authKind: "key",
     dashboardUrl: "https://console.mistral.ai/api-keys", defaultModel: "codestral-latest", promptCacheKey: true,
+    // Static seed only (liveModels is left unset, so live discovery still runs): the four vendor
+    // aliases the product lists, all present in the vendored model metadata. defaultModel is unchanged.
+    models: ["codestral-latest", "mistral-large-latest", "mistral-medium-latest", "mistral-small-latest"],
     foldDeveloperRoleToSystem: true,
     // Native text-only input enrolls this model in the existing vision sidecar.
     modelInputModalities: { "zai-glm-5-3": ["text"] },
