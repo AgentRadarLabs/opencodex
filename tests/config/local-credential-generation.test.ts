@@ -588,3 +588,51 @@ test("an unknown entry in the shared native-profile vault still reaches the obse
     }
   });
 });
+test("a config read that finds the secret already private neither touches it nor advances the generation", async () => {
+  await withLocalCredentialFixture(async f => {
+    const { hardenExistingSecret } = await import("../../src/config/load-degrade");
+    const path = join(f.home, "config.json");
+    f.put(path, { providers: {} });
+    f.start();
+    const settled = await settleGeneration(f.inventory);
+    const ctimeBefore = lstatSync(path, { bigint: true }).ctimeNs;
+    await new Promise(resolve => setTimeout(resolve, 30));
+    // Every request path loads config; a chmod to the mode the file already has still wakes the
+    // directory watcher, so the observer would take the fence and rewrite its metadata per read.
+    for (let i = 0; i < 5; i += 1) hardenExistingSecret(path);
+    await new Promise(resolve => setTimeout(resolve, 400));
+    expect(lstatSync(path, { bigint: true }).ctimeNs).toBe(ctimeBefore);
+    expect(await generationOf(f.inventory)).toBe(settled);
+    if (process.platform === "win32") return;
+    // Control: a real change of mode is still repaired and still observed, so the quiet above
+    // is not a dead watcher.
+    chmodSync(path, 0o644);
+    await waitForNewGeneration(f.inventory, settled);
+    hardenExistingSecret(path);
+    expect(lstatSync(path).mode & 0o777).toBe(0o600);
+    expect(await waitForNewGeneration(f.inventory, settled)).not.toBe(settled);
+  });
+});
+test("a persisted-config read that has nothing to write takes no cross-process mutation lock", async () => {
+  await withLocalCredentialFixture(async f => {
+    const { getDefaultConfig, saveConfig, mutatePersistedConfig } = await import("../../src/config");
+    saveConfig(getDefaultConfig());
+    const db = join(f.home, "config-mutation.sqlite");
+    for (const suffix of ["", "-journal", "-wal", "-shm"]) rmSync(db + suffix, { force: true });
+    let calls = 0;
+    const unchanged = mutatePersistedConfig(() => { calls += 1; return { changed: false, value: "v" }; }, { skipLockWhenUnchanged: true });
+    expect(unchanged).toEqual({ status: "unchanged", value: "v" });
+    expect(calls).toBe(1);
+    expect(existsSync(db)).toBe(false);
+    // Writers keep the lock: a change is applied under it, and without the option so is a no-op.
+    const committed = mutatePersistedConfig(config => {
+      config.modelDiscovery = { newModelPolicy: "off" };
+      return { changed: true, value: "w" };
+    }, { skipLockWhenUnchanged: true });
+    expect(committed.status).toBe("committed");
+    expect(existsSync(db)).toBe(true);
+    for (const suffix of ["", "-journal", "-wal", "-shm"]) rmSync(db + suffix, { force: true });
+    expect(mutatePersistedConfig(() => ({ changed: false, value: "x" })).status).toBe("unchanged");
+    expect(existsSync(db)).toBe(true);
+  });
+});

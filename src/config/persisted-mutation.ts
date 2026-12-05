@@ -43,12 +43,21 @@ function unavailableConfigMutationReason(snapshot: ConfigFileSnapshot): "missing
  */
 export function mutatePersistedConfig<T>(
   mutate: (config: OcxConfig) => PersistedConfigMutation<T>,
+  options: { skipLockWhenUnchanged?: boolean } = {},
 ): PersistedConfigMutationOutcome<T> {
   // Avoid creating/opening the coordinator database for a read-path update that already knows
   // there is no valid config. The same check runs again under the transaction for authority.
   const observed = readConfigFileSnapshot();
   if (observed.diagnostics.source !== "file" || observed.raw === undefined) {
     return { status: "unavailable", reason: unavailableConfigMutationReason(observed) };
+  }
+  if (options.skipLockWhenUnchanged) {
+    // Read-path callers (model discovery) usually find nothing to write. A callback that reports
+    // no change on this snapshot would report the same under the lock, whose first step is the
+    // same file read, so the cross-process transaction (open, BEGIN IMMEDIATE, COMMIT) is only
+    // worth taking when something would be written. The callback runs on a clone either way.
+    const dryRun = mutate(structuredClone(observed.diagnostics.config));
+    if (!dryRun.changed) return { status: "unchanged", value: dryRun.value };
   }
   return withConfigMutationLockSync(() => {
     let base = readConfigFileSnapshot();

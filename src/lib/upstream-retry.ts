@@ -114,6 +114,25 @@ export function isReplayRefusalCode(code: unknown): boolean {
 
 /** Client-facing status for {@link UPSTREAM_RESET_REPLAY_REFUSED_CODE}. */
 export const REPLAY_REFUSED_STATUS = 429;
+/** Retryable client-facing status for the same refusal, used by the opt-in below. */
+export const REPLAY_REFUSED_STATUS_RETRYABLE = 502;
+
+let replayRefusalRetryable = false;
+
+/**
+ * Opt in to answering an ambiguous reset refusal with a retryable 502 instead of 429.
+ *
+ * Codex's client retries 5xx but never 429. The default stays 429 because the request
+ * may already have run upstream; an operator who accepts that duplicate-inference risk
+ * can make the refusal retryable. The proxy's own send/replay guards are unchanged.
+ */
+export function setReplayRefusalRetryable(value: boolean): void {
+  replayRefusalRetryable = value === true;
+}
+
+export function replayRefusedStatus(): number {
+  return replayRefusalRetryable ? REPLAY_REFUSED_STATUS_RETRYABLE : REPLAY_REFUSED_STATUS;
+}
 
 /**
  * The header every surface attaches to a replay refusal, and its only accepted value.
@@ -128,10 +147,14 @@ export const REPLAY_REFUSED_STATUS = 429;
 export const REPLAY_REFUSAL_NO_RETRY_HEADER = "x-should-retry";
 export const REPLAY_REFUSAL_NO_RETRY_VALUE = "false";
 
+export function replayRefusalNoRetryValue(): string {
+  return replayRefusalRetryable ? "true" : REPLAY_REFUSAL_NO_RETRY_VALUE;
+}
+
 /** Spreadable form for the surfaces that build their headers as an object literal. */
-export const REPLAY_REFUSAL_CLIENT_HEADERS: Readonly<Record<string, string>> = Object.freeze({
-  [REPLAY_REFUSAL_NO_RETRY_HEADER]: REPLAY_REFUSAL_NO_RETRY_VALUE,
-});
+export function replayRefusalClientHeaders(): Readonly<Record<string, string>> {
+  return { [REPLAY_REFUSAL_NO_RETRY_HEADER]: replayRefusalNoRetryValue() };
+}
 
 /**
  * Apply the one client-facing retry policy a refusal carries: no wait, and no automatic resend.
@@ -141,6 +164,18 @@ export const REPLAY_REFUSAL_CLIENT_HEADERS: Readonly<Record<string, string>> = O
  * hands a retrying client a turn it may already have run.
  */
 export function applyReplayRefusalClientHeaders(headers: Headers): void {
+  headers.delete("retry-after");
+  headers.set(REPLAY_REFUSAL_NO_RETRY_HEADER, replayRefusalNoRetryValue());
+}
+
+/**
+ * Headers for a deterministic contract error that must never be retried.
+ *
+ * Unlike a replay refusal, this is not an ambiguous transport outcome: another send
+ * cannot change the answer, and must not repeat a hosted effect. It therefore keeps
+ * the terminal x-should-retry value even when replayRefusalRetryable is enabled.
+ */
+export function applyTerminalRefusalClientHeaders(headers: Headers): void {
   headers.delete("retry-after");
   headers.set(REPLAY_REFUSAL_NO_RETRY_HEADER, REPLAY_REFUSAL_NO_RETRY_VALUE);
 }
@@ -249,6 +284,8 @@ export interface RetryBackoffOptions {
   baseDelayMs: number;
   maxDelayMs: number;
   headers?: Headers;
+  /** Delay already validated by the caller, including an explicit zero. */
+  retryAfterMs?: number;
   /**
    * Treat a provider's `Retry-After` as the earliest legal send rather than something the
    * local maximum may shorten. Opt-in per caller so the change lands on the transient path
@@ -404,11 +441,14 @@ export function isConnectionResetError(err: unknown): boolean {
   const code = (err as { code?: unknown }).code;
   if (code === "ECONNRESET" || code === "EPIPE") return true;
   const msg = err.message.toLowerCase();
+  // Bun reports a retired pooled socket as "The connection was closed."
+  // Callers still decide whether that reset may be replayed.
   return msg.includes("socket connection was closed unexpectedly")
-    || msg.includes("connection reset by peer");
+    || msg.includes("connection reset by peer")
+    || msg.includes("the connection was closed.");
 }
 
-function retryAfterDelayMs(headers: Headers): number | undefined {
+export function retryAfterDelayMs(headers: Headers): number | undefined {
   const raw = headers.get("retry-after")?.trim();
   if (!raw) return undefined;
   const seconds = Number(raw);
@@ -419,7 +459,7 @@ function retryAfterDelayMs(headers: Headers): number | undefined {
 }
 
 export function retryBackoffDelayMs(attempt: number, opts: RetryBackoffOptions): number {
-  const retryAfter = opts.headers ? retryAfterDelayMs(opts.headers) : undefined;
+  const retryAfter = opts.retryAfterMs ?? (opts.headers ? retryAfterDelayMs(opts.headers) : undefined);
   const exp = Math.min(opts.baseDelayMs * (2 ** attempt), opts.maxDelayMs);
   const jittered = Math.floor(exp * (0.8 + Math.random() * 0.4));
   if (retryAfter === undefined) return jittered;
@@ -523,6 +563,8 @@ export interface ResetRetryOptions {
   destination?: ErrorDestinationLabel;
   /** Total upstream sends allowed, including the first one. Not a per-layer retry count. */
   attempts?: number;
+  /** Live shared allowance, also forwarded to nested reset retries. */
+  remainingSends?: () => number;
   /**
    * Reports how many upstream sends this call actually consumed, so a caller that spans
    * several legs of one request (initial send, then a 429/account-recovery refetch) can
@@ -534,9 +576,10 @@ export interface ResetRetryOptions {
    * uncounted but UNCOUNTABLE: the callback existed on a type those call sites never reach.
    */
   onSendsConsumed?: ((sends: number) => void) & {
-    beforeSend?: () => boolean;
+    remaining?: () => number;
+    beforeSend?: (reserveRetrySpend?: boolean) => boolean;
     close?: () => void;
-    execute?: <T>(run: () => Promise<T>) => Promise<T>;
+    execute?: <T>(run: () => Promise<T>, recoveryAdmission?: RetryRecoveryAdmission) => Promise<T>;
   };
   /**
    * Spend one operator-granted replacement for a pre-header reset this helper would otherwise
@@ -561,6 +604,12 @@ export interface ResetRetryOptions {
 }
 
 export interface TransientRetryOptions extends ResetRetryOptions {
+  /** Require a fresh spend reservation for replacement sends when this ladder is enforcing spend. */
+  reserveRetrySpend?: () => boolean;
+  /** Read the preceding paced response under the receiving path's body policy. */
+  readRetryResponseBody?: PacedRetryBodyReader;
+  /** This leg starts with a recovery send. Keep the preceding response until admission. */
+  retryFrom?: Response;
   /** Test seam: per-attempt slow budget override (defaults to TRANSIENT_RETRY_SLOW_ATTEMPT_MS). */
   slowAttemptMs?: number;
   /**
@@ -574,9 +623,41 @@ export interface TransientRetryOptions extends ResetRetryOptions {
   retryAfterCeilingMs?: number;
 }
 
+export type PacedRetryBodyReader = (response: Response, signal?: AbortSignal) => Promise<Uint8Array<ArrayBuffer>>;
+
+type PacedRetryRetention = (signal?: AbortSignal, readBody?: PacedRetryBodyReader) => Promise<Response>;
+const pacedRetryResponses = new WeakMap<Response, PacedRetryRetention>();
+
+/** The pacing owner can materialize its response and return its body lease before a retry. */
+export function registerPacedRetryResponse(response: Response, retain: PacedRetryRetention): void {
+  pacedRetryResponses.set(response, retain);
+}
+
+export function retainPacedRetryResponse(
+  response: Response,
+  signal?: AbortSignal,
+  readBody?: PacedRetryBodyReader,
+): Response | Promise<Response> {
+  return pacedRetryResponses.get(response)?.(signal, readBody) ?? response;
+}
+
 /** `offline-resend` is the single send after an offline wait (#7958), never a reset retry. */
 export type UpstreamSendRecovery = "connection-reset" | "transient-5xx" | "offline-resend";
 type ReplayableFetch = (recovery?: UpstreamSendRecovery) => Promise<Response>;
+
+/** A nested transport recovery must spend a slot in the retry helper that owns the send. */
+export type RetryRecoveryAdmission = {
+  canSend: () => boolean;
+  claim: (admit: () => boolean) => boolean;
+};
+
+function retryRecoveryAdmission(canSend: () => boolean, debit: () => void): RetryRecoveryAdmission {
+  return { canSend, claim(admit) {
+    if (!canSend() || !admit()) return false;
+    debit();
+    return true;
+  } };
+}
 
 /**
  * Rejection thrown by the upstream retry helpers when the terminal attempt
@@ -648,8 +729,8 @@ export function replayRefusalResponse(): Response {
     code: UPSTREAM_RESET_REPLAY_REFUSED_CODE,
     message: "The upstream exchange did not complete reliably. The request may already have been processed; automatic replay was stopped.",
   } }), {
-    status: REPLAY_REFUSED_STATUS,
-    headers: { "content-type": "application/json", ...REPLAY_REFUSAL_CLIENT_HEADERS },
+    status: replayRefusedStatus(),
+    headers: { "content-type": "application/json", ...replayRefusalClientHeaders() },
   });
   return retainReplayRefusal(response);
 }
@@ -665,6 +746,7 @@ export async function fetchWithResetRetry(
   firstRecovery?: UpstreamSendRecovery,
 ): Promise<Response> {
   const attempts = normalizeSendAttempts(opts.attempts, RESET_RETRY_MAX_ATTEMPTS);
+  const remainingSends = opts.remainingSends ?? opts.onSendsConsumed?.remaining;
   // Zero is zero. The old Math.max(1, ...) floor meant an exhausted budget still bought one
   // more send on every recovery leg, which is most of what made a bounded per-layer retry
   // compose into an unbounded per-request count.
@@ -678,34 +760,45 @@ export async function fetchWithResetRetry(
   let spentOperatorReplacement = false;
   // The recovery the next send reports: the caller's for the first, then whichever path resent it.
   let recovery = firstRecovery;
+  let offlineFailure: { error: unknown } | undefined;
+  const budgetRefusal = () => recovery === "offline-resend" && offlineFailure
+    ? offlineFailure.error
+    : new SendBudgetExhaustedError(opts.destination ?? (opts.label ? errorDestinationLabel(opts.label) : undefined));
   for (let attempt = 0; attempt < attempts; attempt++) {
     if (opts.abortSignal?.aborted) throw abortError(opts.abortSignal);
+    if (remainingSends && remainingSends() <= 0) throw budgetRefusal();
     // Reported before the await, one physical send at a time: a send that rejects has still
     // been made, and this helper leaves through four exits (return, reset give-up, non-reset
     // rethrow, abort), so a per-send report is the only shape that is correct on all of them.
-    if (opts.onSendsConsumed?.beforeSend && !opts.onSendsConsumed.beforeSend()) throw new SendBudgetExhaustedError(opts.destination ?? (opts.label ? errorDestinationLabel(opts.label) : undefined));
+    if (opts.onSendsConsumed?.beforeSend && !opts.onSendsConsumed.beforeSend()) throw budgetRefusal();
     if (!opts.onSendsConsumed?.beforeSend) opts.onSendsConsumed?.(1);
     try {
       let response: Response;
       try { const sendRecovery = recovery; const run = () => doFetch(sendRecovery);
-        response = await (opts.onSendsConsumed?.execute ? opts.onSendsConsumed.execute(run) : run()); }
+        response = await (opts.onSendsConsumed?.execute
+          ? opts.onSendsConsumed.execute(run, retryRecoveryAdmission(() => attempt + 1 < attempts, () => { attempt++; }))
+          : run()); }
       finally { if (opts.onSendsConsumed?.beforeSend) opts.onSendsConsumed(1); }
       return spentOperatorReplacement ? settleOperatorReplacement(response) : response;
     } catch (err) {
+      if (offlineFailure && recovery === "offline-resend" && err instanceof SendBudgetExhaustedError) throw offlineFailure.error;
       if (opts.abortSignal?.aborted) throw err;
       if (!isConnectionResetError(err)) {
         // Whatever ended the leg, an operator replacement already went out, so the first send
         // may have run the turn. Settle it as the refusal instead of throwing into a caller
         // whose transport-failure path answers with a client-retryable 502.
         if (spentOperatorReplacement) return replayRefusalResponse();
+        if (err instanceof SendBudgetExhaustedError) throw err;
         // A reset that already reached the origin is credential-visible
         // evidence: keep it attached so the terminal rejection cannot be
         // downgraded to the pre-connection neutral class (#914 review).
         if (sawReset) throw new UpstreamRetryEvidenceError([], err, true);
         // Nothing reached the origin, so one resend after reachability returns cannot repeat an effect.
         // A client that left during the wait gets this failure back, never the abort reason.
-        if (attempt + 1 < attempts && opts.offlineWait && await opts.offlineWait(err, opts.abortSignal)
+        if (attempt + 1 < attempts && (!remainingSends || remainingSends() > 0)
+          && opts.offlineWait && await opts.offlineWait(err, opts.abortSignal)
           && !opts.abortSignal?.aborted) {
+          offlineFailure = { error: err };
           recovery = "offline-resend";
           continue;
         }
@@ -714,14 +807,14 @@ export async function fetchWithResetRetry(
       if (opts.replaySafe === true) {
         // Repeating this operation cannot duplicate anything, so an exhausted budget rethrows
         // and the caller's own error path takes over.
-        if (attempt === attempts - 1) throw err;
+        if (attempt === attempts - 1 || (remainingSends && remainingSends() <= 0)) throw err;
       } else {
         // The stage table refuses an ambiguous pre-header reset. The only thing that overrides
         // it is an operator allowance, and claiming it here is what keeps the grant single --
         // the post-header protocol gate spends the same counter for the same logical request.
         // Return evidence rather than throwing a generic transport error: outer catches
         // otherwise turn it into a replayable 502 and a combo/account recovery resends it.
-        if (attempt + 1 >= attempts || opts.claimAmbiguousResend?.() !== true) {
+        if (attempt + 1 >= attempts || (remainingSends && remainingSends() <= 0) || opts.claimAmbiguousResend?.() !== true) {
           return replayRefusalResponse();
         }
         spentOperatorReplacement = true;
@@ -846,18 +939,29 @@ export async function fetchWithTransientRetry(
   // `transientRetryOn5xx` policy is the first one that does, and multiplying load against an
   // already-failing provider is worse than not retrying at all.
   let sent = 0;
+  let retainedResponse = opts.retryFrom;
+  const adoptReplacement = (response: Response): Response => {
+    if (retainedResponse && retainedResponse !== response) cancelResponseBodyBestEffort(retainedResponse);
+    retainedResponse = undefined;
+    return response;
+  };
+  let recovered = 0;
+  const remainingLocal = () => budget - sent - recovered;
+  const recoveryAdmission = retryRecoveryAdmission(() => remainingLocal() > 0, () => { recovered++; });
   const countedFetch: ReplayableFetch = (recovery) => {
     // Incremented BEFORE the await so a rejected send still consumes budget; counting only
     // successes would let a reset storm loop without bound.
-    if (opts.onSendsConsumed?.beforeSend && !opts.onSendsConsumed.beforeSend()) throw new SendBudgetExhaustedError(opts.destination ?? (opts.label ? errorDestinationLabel(opts.label) : undefined));
+    const reserveRetrySpend = retainedResponse !== undefined || sent > 0 && opts.reserveRetrySpend?.() === true;
+    if (remaining() <= 0 || opts.onSendsConsumed?.beforeSend?.(reserveRetrySpend) === false) throw new SendBudgetExhaustedError(opts.destination ?? (opts.label ? errorDestinationLabel(opts.label) : undefined));
     sent += 1;
     const run = () => doFetch(recovery);
-    return opts.onSendsConsumed?.execute ? opts.onSendsConsumed.execute(run) : run();
+    return opts.onSendsConsumed?.execute ? opts.onSendsConsumed.execute(run, recoveryAdmission) : run();
   };
   // No floor. A spent budget hands the inner helper 0, which refuses rather than buying one
   // more send -- the loop condition alone was never enough, because every later recovery leg
   // called this helper again and the floor funded each of them.
-  const remaining = () => Math.max(0, budget - sent);
+  const remaining = () => Math.max(0, Math.min(remainingLocal(),
+    opts.remainingSends?.() ?? Infinity, opts.onSendsConsumed?.remaining?.() ?? Infinity));
   // The inner reset layer now has its own `onSendsConsumed`, and these are the same physical
   // sends `countedFetch` already counts. Forwarding the reporter down the `remaining()` path
   // would report each of them twice, which is how a four-send cap becomes a two-send cap. One
@@ -865,6 +969,7 @@ export async function fetchWithTransientRetry(
   const innerResetOptions = (): ResetRetryOptions => ({
     ...opts,
     attempts: remaining(),
+    remainingSends: remaining,
     onSendsConsumed: undefined,
     // The offline wait belongs to the request's first send only (see below); later legs never wait.
     offlineWait: undefined,
@@ -877,15 +982,15 @@ export async function fetchWithTransientRetry(
   let attemptStart = Date.now();
   // Time spent waiting for the network to return is not part of the resend's own attempt.
   const offlineWait = opts.offlineWait;
-  let res = await fetchWithResetRetry(countedFetch, {
+  let res = adoptReplacement(await fetchWithResetRetry(countedFetch, {
     ...innerResetOptions(),
     ...(offlineWait ? { offlineWait: async (error: unknown, signal?: AbortSignal) => {
       const resumed = await offlineWait(error, signal);
       if (resumed) attemptStart = Date.now();
       return resumed;
     } } : {}),
-  });
-  for (let attempt = 0; sent < budget; attempt++) {
+  }));
+  for (let attempt = 0; remaining() > 0; attempt++) {
     // A non-replayable gateway status was settled after the request body had already left
     // for the origin; retrying it here is the automatic resend the marker exists to forbid.
     // An upstream that answers with the exact `x-should-retry: false` verdict has said the same
@@ -913,7 +1018,7 @@ export async function fetchWithTransientRetry(
       return res;
     }
     console.warn(
-      `[upstream-retry] transient ${res.status}${opts.label ? ` (${opts.label})` : ""} — retrying (${sent + 1}/${budget})`,
+      `[upstream-retry] transient ${res.status}${opts.label ? ` (${opts.label})` : ""} — retrying (${sent + recovered + 1}/${budget})`,
     );
     const delay = retryBackoffDelayMs(attempt, {
       baseDelayMs: TRANSIENT_RETRY_BASE_DELAY_MS,
@@ -921,14 +1026,16 @@ export async function fetchWithTransientRetry(
       headers: res.headers,
       retryAfterIsLowerBound: true,
     });
-    cancelResponseBodyBestEffort(res);
-    // Throws on abort (see sleepWithAbort): the rejection propagates, and the body we just
-    // cancelled belonged to a response we were discarding anyway.
+    // Funded retries can lose spend admission during backoff. Keep the upstream refusal
+    // readable until the replacement is admitted.
+    if (opts.reserveRetrySpend?.()) {
+      retainedResponse = await retainPacedRetryResponse(res, opts.abortSignal, opts.readRetryResponseBody);
+    } else cancelResponseBodyBestEffort(res);
     await sleepWithAbort(delay, opts.abortSignal);
     attemptStart = Date.now();
     transientStatuses.push(res.status);
     try {
-      res = await fetchWithResetRetry(countedFetch, innerResetOptions(), "transient-5xx");
+      res = adoptReplacement(await fetchWithResetRetry(countedFetch, innerResetOptions(), "transient-5xx"));
     } catch (err) {
       // Keep the prior 5xx evidence attached: the origin already responded, so
       // this rejection is not pre-connection and must not classify as neutral.
@@ -939,7 +1046,13 @@ export async function fetchWithTransientRetry(
   }
   // Budget exhausted: the last response is returned with its body intact.
   return res;
+  } catch (err) {
+    if (!(err instanceof SendBudgetExhaustedError) || !retainedResponse) throw err;
+    const preceding = retainedResponse;
+    retainedResponse = undefined;
+    return preceding;
   } finally {
+    if (retainedResponse) cancelResponseBodyBestEffort(retainedResponse);
     try { opts.onSendsConsumed?.(sent); } finally { opts.onSendsConsumed?.close?.(); }
   }
 }

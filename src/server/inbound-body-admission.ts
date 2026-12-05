@@ -10,6 +10,7 @@ import { codexCompatibleUrl } from "../codex/context-compat";
 import { addFinalRequestLog, markLocalRequestLogRefusal } from "./request-log";
 import type { WorkflowRefusalLog } from "./workflow-refusal";
 import { inboundBodyBudget, bindInboundBodyLease, type InboundBodyBudget } from "./inbound-body-budget";
+import { isGeminiBodyPath } from "./gemini-native-paths";
 import { OLLAMA_JSON_BODY_ROUTES } from "./ollama-native-paths";
 
 export { configureInboundBodyBudget, MAX_CONCURRENT_INBOUND_BODY_BYTES } from "./inbound-body-budget";
@@ -28,6 +29,7 @@ export const CONFIGURABLE_JSON_BODY_ROUTES: ReadonlySet<string> = new Set([
   "/v1/messages/count_tokens",
   "/v1/images/generations",
   "/v1/images/edits",
+  "/v1/videos",
   "/v1/alpha/search",
 ]);
 
@@ -43,6 +45,7 @@ export const UNGATED_LOOPBACK_ROUTES: ReadonlySet<string> = new Set([
   "/v1/realtime",
   "/v1/realtime/calls",
   "/v1/live",
+  "/v1/live/sessions",
 ]);
 
 export class InboundBodyCapacityError extends Error {
@@ -165,7 +168,7 @@ export async function withRaisedInboundBodyAdmission(
   // Native Ollama generation routes are served only on the authenticated listener, so they sit in
   // their own set: the loopback oracle checks CONFIGURABLE_JSON_BODY_ROUTES against that allowlist.
   const raised = maxBytes > MAX_DECOMPRESSED_BODY_BYTES;
-  if (req.method !== "POST" || !(CONFIGURABLE_JSON_BODY_ROUTES.has(pathname) || OLLAMA_JSON_BODY_ROUTES.has(pathname))
+  if (req.method !== "POST" || !(CONFIGURABLE_JSON_BODY_ROUTES.has(pathname) || OLLAMA_JSON_BODY_ROUTES.has(pathname) || isGeminiBodyPath(pathname))
     || !(raised || encodedBody(req)) || req.signal.aborted) {
     return work();
   }
