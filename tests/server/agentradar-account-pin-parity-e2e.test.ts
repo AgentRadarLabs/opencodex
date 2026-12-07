@@ -225,7 +225,7 @@ test("an AgentRadar account pin serves exactly its own stored account (pin.check
     assert.deepEqual([...new Set(tokens(r, "/v1/messages"))], ["Bearer atA"], JSON.stringify(r.upstream));
     // Grok and Codex have no helper that can run on their pin: still refused.
     r = await call(ocx, "/v1/chat/completions", { model: "xai/grok-stub", messages: [{ role: "user", content: "hi" }], tools: [{ type: "web_search" }] }, pin("grok", "gA"));
-    assert.equal(r.status, 400, r.text); assert.match(r.text, /cannot use helper models/); assert.deepEqual(inference(r), []);
+    assert.equal(r.status, 400, r.text); assert.match(r.text, /cannot use helper models/); assert.match(r.text, /Now: for a web search, open the page in your own browser/); assert.deepEqual(inference(r), []);
     assert.equal((await accounts(ocx, "anthropic")).activeAccountId, "B", "pins never move the active account");
 
     // Claude 429 on the pinned account: returned as is, cooldown recorded, no switch to B.
