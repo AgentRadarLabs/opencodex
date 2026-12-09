@@ -6,49 +6,49 @@
       "file": "readme/README.fr.md",
       "label": "Français",
       "docsPath": "fr",
-      "sourceSha256": "f7584f54895e02ef55bfcfc66e2c372a5dde88682d6517248e09eda2584762aa"
+      "sourceSha256": "ad347a64890414706276765c9dbc28f079a16b778f2bafa9f230be5ede768d1a"
     },
     "ko": {
       "file": "readme/README.ko.md",
       "label": "한국어",
       "docsPath": "ko",
-      "sourceSha256": "f7584f54895e02ef55bfcfc66e2c372a5dde88682d6517248e09eda2584762aa"
+      "sourceSha256": "ad347a64890414706276765c9dbc28f079a16b778f2bafa9f230be5ede768d1a"
     },
     "zh-CN": {
       "file": "readme/README.zh-CN.md",
       "label": "简体中文",
       "docsPath": "zh-cn",
-      "sourceSha256": "f7584f54895e02ef55bfcfc66e2c372a5dde88682d6517248e09eda2584762aa"
+      "sourceSha256": "ad347a64890414706276765c9dbc28f079a16b778f2bafa9f230be5ede768d1a"
     },
     "zh-TW": {
       "file": "readme/README.zh-TW.md",
       "label": "繁體中文",
       "docsPath": "zh-tw",
-      "sourceSha256": "f7584f54895e02ef55bfcfc66e2c372a5dde88682d6517248e09eda2584762aa"
+      "sourceSha256": "ad347a64890414706276765c9dbc28f079a16b778f2bafa9f230be5ede768d1a"
     },
     "ru": {
       "file": "readme/README.ru.md",
       "label": "Русский",
       "docsPath": "ru",
-      "sourceSha256": "f7584f54895e02ef55bfcfc66e2c372a5dde88682d6517248e09eda2584762aa"
+      "sourceSha256": "ad347a64890414706276765c9dbc28f079a16b778f2bafa9f230be5ede768d1a"
     },
     "ja": {
       "file": "readme/README.ja.md",
       "label": "日本語",
       "docsPath": "ja",
-      "sourceSha256": "f7584f54895e02ef55bfcfc66e2c372a5dde88682d6517248e09eda2584762aa"
+      "sourceSha256": "ad347a64890414706276765c9dbc28f079a16b778f2bafa9f230be5ede768d1a"
     },
     "tr": {
       "file": "readme/README.tr.md",
       "label": "Türkçe",
       "docsPath": "tr",
-      "sourceSha256": "f7584f54895e02ef55bfcfc66e2c372a5dde88682d6517248e09eda2584762aa"
+      "sourceSha256": "ad347a64890414706276765c9dbc28f079a16b778f2bafa9f230be5ede768d1a"
     },
     "es": {
       "file": "readme/README.es.md",
       "label": "Español",
       "docsPath": "es",
-      "sourceSha256": "f7584f54895e02ef55bfcfc66e2c372a5dde88682d6517248e09eda2584762aa"
+      "sourceSha256": "ad347a64890414706276765c9dbc28f079a16b778f2bafa9f230be5ede768d1a"
     }
   }
 }

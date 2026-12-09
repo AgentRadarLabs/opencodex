@@ -585,8 +585,8 @@ describe("update stops the running proxy before replacing files", () => {
   });
 
   test("npm launcher update path stops via its own launcher path before npm install", () => {
-    expect(launcherSource).toContain('guardedSpawnSync(homePolicy.authorizeMutation, serviceWasInstalled ? "service" : "runtime", process.execPath, [launcher, "stop"]');
-    const stopAt = launcherSource.indexOf('[launcher, "stop"]');
+    expect(launcherSource).toContain('const stopArgs = dashboardStopToken ? [launcher, "stop", "--json"] : [launcher, "stop"]');
+    const stopAt = launcherSource.indexOf('guardedSpawnSync(homePolicy.authorizeMutation, serviceWasInstalled ? "service" : "runtime", process.execPath, stopArgs');
     // #1942: the destructive step is now the transactional staged update, not a direct
     // global npm install. The stop must still precede it.
     const installAt = launcherSource.indexOf("transactionalNpmUpdate({");
@@ -850,9 +850,10 @@ esac
     expect(stopAt).toBeGreaterThan(lockedPlanAt);
     expect(replacementAt).toBeGreaterThan(stopAt);
     expect(releaseAt).toBeGreaterThan(replacementAt);
-    const stopEnvAt = launcherSource.indexOf("env: mutationChildEnvironment()", stopAt);
+    const stopEnvAt = launcherSource.indexOf("const stopEnv = mutationChildEnvironment()", stopAt);
     expect(stopEnvAt).toBeGreaterThan(stopAt);
     expect(stopEnvAt).toBeLessThan(replacementAt);
+    expect(launcherSource.slice(stopEnvAt, replacementAt)).toContain("env: stopEnv");
     expect(launcherSource.slice(lockedPlanAt, stopAt)).toContain("!runtimePlan.mayStopRuntime");
     const packageReplacement = launcherSource.slice(stopAt, launcherSource.indexOf("const postInstallPlan", stopAt));
     expect(packageReplacement.match(/unprivilegedOwnershipMutationEnvironment/g)).toHaveLength(5); // Windows npm, both POSIX npm paths, both pnpm paths.

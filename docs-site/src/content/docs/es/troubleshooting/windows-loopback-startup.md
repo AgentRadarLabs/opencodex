@@ -20,6 +20,11 @@ familia, pues pueden coincidir con un socket de bucle local en Windows. El inici
 solo continúa si las comprobaciones de titularidad lo permiten. Un puerto
 ocupado, una comprobación inconclusa o indicios de que otro proceso controla el
 puerto aún pueden impedir el inicio.
+`ocx resolve` usa esta misma prueba de socket de bucle local en Windows cuando
+la aplicación de escritorio comprueba si ya hay un proxy en ejecución; si aun así
+no se puede demostrar que no hay ninguno, el rechazo `liveness_unknown` indica
+los puntos de conexión que no se pudieron verificar y sugiere iniciar el proxy
+manualmente con `ocx start`.
 
 Un cliente conectado puede iniciarse con otro `--port` explícito si su propio
 `OPENCODEX_HOME` no tiene registros de PID ni de ejecución y OpenCodex verifica
@@ -29,6 +34,20 @@ Usa `ocx service status` y `ocx status` para comprobar el servicio registrado y
 el proxy. Si persiste el conflicto, comprueba qué proceso controla el puerto
 indicado y vuelve a intentarlo cuando se haya detenido o recuperado. Conserva
 el registro del PID y el diario de recuperación para la próxima comprobación.
+
+Si al ejecutar `ocx service install --scheduler` se agota el plazo para
+consultar la lista de procesos o finalizar la tarea, el mensaje indica cuánto
+tiempo se concedió a la operación. Esto puede ocurrir mientras se inicia
+Windows PowerShell o mientras Windows comprueba a quién pertenecen los procesos.
+Si Windows deniega el acceso, OpenCodex muestra un mensaje distinto. Antes de
+cambiar los permisos, comprueba qué operación falló y qué cuenta de Windows
+ejecutó el instalador.
+
+Algunas imágenes de Windows omiten el componente opcional VBScript. En esas
+imágenes, una instalación nueva del servicio con el Programador de tareas usa
+un lanzador JScript para ejecutar el mismo script del servicio con la ventana
+oculta. El servicio se ejecuta con los permisos del usuario que ha iniciado
+sesión. Se necesitan Windows Script Host y el motor JScript.
 
 Si el error incluye `pid-probe-failed`, Windows puede haber reutilizado el
 PID registrado para un proceso que OpenCodex no puede consultar. Un puerto

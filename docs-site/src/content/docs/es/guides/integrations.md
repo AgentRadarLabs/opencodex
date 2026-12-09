@@ -250,6 +250,16 @@ Para una integración administrada existente, abra **Conectar → Hermes**, revi
 
 Si ya agregó exactamente `session_affinity_header: session-id` dentro del bloque administrado, Apply puede adoptarlo cuando todas las demás configuraciones administradas aún coincidan con el registro de propiedad. Esta es la estrecha excepción a la regla de conflicto anterior: otras ediciones, un nombre de encabezado diferente o un bloque sin un registro de propiedad coincidente aún requieren resolución de conflictos. La configuración y los comentarios YAML no relacionados permanecen intactos, y el flujo de trabajo de instantánea y restauración existente se aplica a la actualización.
 
+<a id="hermes-usage-attribution"></a>
+
+## Atribución del uso de Hermes
+
+El proveedor de Hermes exportado envía `extra_headers.originator: hermes` a OpenCodex.
+Si ya tienes una integración con el perfil predeterminado, revisa y aplica la actualización
+en **Conectar → Hermes**. Si usas un perfil con nombre, aplica el cambio en la página de ese perfil.
+Las solicitudes identificadas como **Hermes Agent** aparecen en el filtro y el desglose por aplicación
+de **Uso**, así como en los registros de solicitudes.
+
 <a id="hermes-profiles"></a>
 
 ## Perfiles de Hermes
@@ -302,6 +312,8 @@ Si una ruta administrada generada no puede representarse de forma segura, ese cl
 Realice una copia de seguridad de la configuración del cliente usted mismo, luego elimine las entradas innecesarias o reduzca la lista de modelos exportados antes de volver a intentar. **Sustituir** no pasa el límite. Si la configuración debe permanecer más grande, adminístrela manualmente en lugar de usar el interruptor Conectar.
 
 **El formato generalmente no se conserva.** La aplicación analiza una configuración y la vuelve a escribir, por lo que JSON y JSON5 pueden reformatearse y los comentarios en JSON5 se pierden. OMP, DSH, Hermes y Kimi Code son las excepciones: OMP y Hermes parche sólo `providers.opencodex`. DSH corrige solo `[id=llm-pi-ai].config.providers.opencodex` en el parche de perfil de escritorio, o `llm-pi-ai.providers.opencodex` en `settings.yaml` cuando no hay perfil de escritorio. Sus redactores de YAML conservan comentarios de proveedores no relacionados y formatean byte por byte. Si ese rango de fuente exacto no se puede identificar de manera segura, la operación se niega. El escritor de Kimi Code reemplaza solo sus propias tablas `[providers.opencodex]` y `[models."opencodex/…"]` en `config.toml`, conserva los comentarios y las tablas `[[hooks]]`, y se niega si esas tablas están escritas de otra forma. Para otros clientes, utilice Restaurar cuando necesite los bytes de archivo anteriores: la instantánea es una copia literal.
+
+Si actualizar o desactivar la integración eliminaría un comentario de una tabla administrada de Kimi, el archivo queda intacto. Esto incluye los comentarios que siguen a las comillas de cierre de una cadena multilínea. Mueve la nota fuera de la tabla administrada antes de volver a intentarlo.
 
 **Si un valor no puede ser reescrito fielmente, el interruptor se niega.** El viaje de ida y vuelta cubre los tipos de valor que estos formatos usan en la práctica, y donde no lo hace - un archivo TOML usando `inf` o `nan`, por ejemplo, que el analizador sintáctico disponible para nosotros no puede leer con precisión - aplicando paradas y lo dice en lugar de escribir un valor cambiado y llamarlo éxito. Verá el archivo con nombre y nada en el disco se habrá movido. La edición de ese archivo a mano todavía funciona; es solo nuestra reescritura automática la que disminuye.
 
@@ -746,13 +758,30 @@ La app de escritorio Antigravity de Google (2.15 y posteriores) y la CLI `agy` (
 funcionar a través del gateway de OpenCodex. Conéctalas desde el panel o desde una terminal:
 
 ```bash
-ocx connect antigravity --model <id>   # desktop app: ~/.antigravity/settings.json
+ocx connect antigravity --model <id>   # configure both desktop app settings files
 ocx connect agy                        # agy CLI: a marked shell function in your profiles
 ocx connect antigravity status         # or: ocx connect agy status
 ocx disconnect antigravity             # or: ocx disconnect agy
 ```
 
 Usa `--model` solo con `ocx connect antigravity` para fijar el modelo predeterminado de la app de escritorio.
+
+Antigravity 2.15–2.29 lee únicamente `~/.antigravity/settings.json`. La versión 2.30 y las posteriores
+leen únicamente `~/.gemini/config/config.json`. Las actualizaciones de la app dejan la configuración
+del gateway en su ruta existente. OpenCodex escribe ambos archivos para instalaciones nuevas,
+actualizaciones y cambios a versiones anteriores sin detectar la versión de la app. Comprueba ambos
+archivos antes de escribir en cualquiera de ellos.
+
+El estado muestra primero `~/.gemini/config/config.json` y después `~/.antigravity/settings.json`.
+Indica `connected` solo cuando ambos coinciden con el gateway de OpenCodex. Una configuración
+incompleta se indica como `drifted`.
+
+OpenCodex acepta los registros de restauración antiguos de Antigravity de un solo archivo. Al
+reconectar, conserva los datos originales de restauración del archivo heredado y añade un registro
+para el archivo moderno.
+La desconexión comprueba y restaura únicamente los archivos registrados, cada uno de forma independiente.
+Los fallos parciales de escritura o restauración conservan los datos de recuperación necesarios para
+volver a intentarlo.
 
 Conectar registra lo que reemplazó. Desconectar restaura los bytes originales cuando el archivo no ha
 cambiado y, en caso contrario, revierte solo las entradas propias de OpenCodex y conserva tus otras
@@ -764,8 +793,10 @@ Recupera de una copia el bloque completo de `agy`, incluidas las dos líneas de 
 entre ellas, y vuelve a intentar la desconexión o la desinstalación. OpenCodex elimina el bloque entero
 y conserva los cambios que quedan fuera. También puedes restaurar el perfil original guardado, lo que
 reemplaza las ediciones posteriores. Un enlace simbólico de un perfil de `agy` debe apuntar a otro perfil compatible
-de la misma familia de shells dentro de tu directorio personal. El archivo de configuración de
-Antigravity debe resolverse a la ruta exacta `~/.antigravity/settings.json`. Reinicia Antigravity, o
+de la misma familia de shells dentro de tu directorio personal. Cada archivo de configuración de
+Antigravity debe resolverse a su propia ruta exacta dentro de tu directorio personal canónico. Los
+directorios superiores deben resolverse a `.gemini/config` para el archivo moderno y a `.antigravity`
+para el archivo heredado. Reinicia Antigravity, o
 abre una terminal nueva para `agy`, para aplicar un cambio. Al desconectar, `agy` omite los perfiles
 sin registro de restauración si no se pueden resolver o leer.
 `ocx uninstall` desconecta los clientes con registros de restauración guardados antes de eliminar la

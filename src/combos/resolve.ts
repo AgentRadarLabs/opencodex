@@ -929,12 +929,27 @@ export function tryPickComboModel(
   quotaExhausted?: (target: OcxComboTarget, now: number) => boolean,
   eligible?: (target: NormalizedComboTarget) => boolean,
   randomSeed?: string,
+  /**
+   * Members the caller refuses to pick, e.g. ones the operator's `deniedModels` policy denies.
+   * A refused member is passed over like a disabled provider, so an eligible sibling is picked
+   * instead; only when no other member is pickable does the unfiltered pick stand, leaving the
+   * caller to report the refusal it owns.
+   */
+  pickable?: (target: OcxComboTarget) => boolean,
 ): ComboPick | null {
   const comboId = resolveComboId(config, modelId);
   if (!comboId) return null;
   if (!getCombo(config, comboId)) throw new UnknownComboError(comboId);
   const now = Date.now();
-  const picked = pickComboTarget(config, comboId, { preview, allowCooldownReprobe: false, eligible, randomSeed, quotaExhausted, now });
+  // AgentRadar: `eligible` is a hard filter and `randomSeed` fixes a random combo's pick; both apply to the filtered and the
+  // unfiltered pick, so upstream's soft `pickable` filter only ever narrows within the eligible members.
+  const filtered = pickable
+    ? pickComboTarget(config, comboId, {
+      preview, allowCooldownReprobe: false, randomSeed, quotaExhausted, now,
+      eligible: eligible ? (target: NormalizedComboTarget) => eligible(target) && pickable(target) : pickable,
+    })
+    : null;
+  const picked = filtered ?? pickComboTarget(config, comboId, { preview, allowCooldownReprobe: false, eligible, randomSeed, quotaExhausted, now });
   if (!picked) throw new NoAvailableComboTargetsError(comboId, comboExclusion(config, comboId, undefined, now, quotaExhausted));
   return picked;
 }

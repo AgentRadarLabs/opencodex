@@ -6,6 +6,7 @@ import {
   type ServeOptionsContext,
 } from "./serve-contract";
 import { modelAliasIdPromoter } from "./model-alias-id";
+import { localShadowFollowScope } from "../responses/shadow-follow-conversation";
 import { isLinkManagementPath } from "../../link/management-routes";
 import { takeRouteProof } from "../../link/route-proof";
 import {
@@ -210,7 +211,7 @@ import {
   catalogFastRowEligible,
   expandFastRow,
 } from "../fast-row";
-import { classifyUsageClient } from "../../usage/client";
+import { classifyUsageClient, usageClientLogContext } from "../../usage/client";
 import { isOllamaNativePath } from "../ollama-native-paths";
 import { ollamaError } from "../ollama-inbound";
 import { dispatchOllamaRoute } from "./ollama-routes";
@@ -227,7 +228,8 @@ import { withGrokSessionIdentity } from "../../grok/session-identity";
 import { withCallerSessionIdentity } from "../caller-session-identity";
 import { agentAssertionUnsupportedResponse, hasAgentAssertionAuthorization } from "../../lib/authorization-scheme";
 import { runTurnStateCallerScope } from "../turn-state-handles";
-import { classifyRequestPeer, runWithRequestPeer } from "../../lib/request-peer-scope";
+import { classifyRequestPeer, currentRequestIsLocal, runWithRequestPeer } from "../../lib/request-peer-scope";
+import { interceptedRequestPeerAddress } from "../../claude/intercept/listener";
 
 export {
   claudeInterceptRouteAllowed,
@@ -591,9 +593,9 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         const replayPrincipal = resolveFilteredReplayPrincipal(req, config, admission, forwardHeaders);
         // An unidentified loopback caller gets a server-minted replay scope bound to this
         // socket and its handshake thread; a keyed caller keeps the durable principal path.
-        const replayScope = admission.kind === "loopback" && resolveContextPrincipal(req, config, admission) === undefined
-          ? mintConnectionReplayScope(req.headers.get("thread-id") ?? undefined)
-          : undefined;
+        const unidentifiedLoopback = admission.kind === "loopback" && resolveContextPrincipal(req, config, admission) === undefined;
+        const replayScope = unidentifiedLoopback ? mintConnectionReplayScope(req.headers.get("thread-id") ?? undefined) : undefined;
+        const shadowFollowLocalScope = unidentifiedLoopback ? localShadowFollowScope(req.headers) : undefined;
         // Upgrade on the server that RECEIVED this request, not the captured `server`
         // binding. They are the same object for the public listener, but the
         // unauthenticated loopback listener (#1102) is a second Bun.serve, and handing its
@@ -605,7 +607,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
             websocketLease,
             sessionLaneIdFromRequest(req.headers),
             classifyUsageClient(req.headers), replayPrincipal, replayScope,
-          ), peerLocal: classifyRequestPeer(ingress, requestServer.requestIP?.(req)?.address, config.dashboardTrustedProxy, req.headers).local },
+          ), shadowFollowLocalScope, peerLocal: currentRequestIsLocal() },
         })) return undefined as unknown as Response;
         releaseConnectionReplayScope(replayScope);
         websocketLease.release();
@@ -718,7 +720,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
             return withManagementCors(Response.json({ error: "hub relay enrollment required" }, { status: 401 }), req, config);
           }
           const enrollment = keyId ? { keyId, stillAdmitted: () => managementPrincipal(req, managementAuth, config) === "hub-relay-read" } : undefined;
-          const response = await dispatchPassiveManagementRead(req.method, target, config, requestManagementApiDeps, undefined, { enrollment });
+          const response = await dispatchPassiveManagementRead(req.method, target, config, requestManagementApiDeps, undefined, { enrollment }, req.headers.get("accept"));
           return withManagementCors(response, req, config);
         }
         if (url.pathname === GUI_PAIR_PATH || url.pathname === DESKTOP_GUI_PAIR_PATH) {
@@ -1065,9 +1067,8 @@ export function createServeOptions(ctx: ServeOptionsContext) {
          *
          * A combo is its own namespace with no `config.providers` entry — declaring a
          * provider named `combo` is rejected (combos/types.ts:191) — so provider lookup
-         * cannot classify it. Its aggregated `supportsServiceTier` is already true only
-         * when EVERY member supports the tier (aggregation.ts:201), which is the right
-         * rule for a row that fans out to all of them.
+         * cannot classify it. Its aggregated `supportsServiceTier` describes the Fast picker
+         * choice under the Combo's current policy, independently of Ultrafast.
          */
         const catalogRowFastEligible = (m: { provider: string; id: string; supportsServiceTier?: boolean }): boolean =>
           catalogFastRowEligible(config, m);
@@ -1279,7 +1280,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         const logCtx: RequestLogContext = {
           model: "unknown",
           provider: "unknown",
-          ...requestMetricsLogContext, client: classifyUsageClient(req.headers),
+          ...requestMetricsLogContext, ...usageClientLogContext(req.headers),
           ...admissionFields(admission),
           inboundProtocol: "responses",
         };
@@ -1319,7 +1320,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         const logCtx: RequestLogContext = {
           model: "image_gen",
           provider: "unknown",
-          ...requestMetricsLogContext, client: classifyUsageClient(req.headers),
+          ...requestMetricsLogContext, ...usageClientLogContext(req.headers),
           ...admissionFields(admission),
         };
         const endpoint = url.pathname.endsWith("/edits") ? "edits" as const : "generations" as const;
@@ -1345,7 +1346,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         const requestId = nextRequestLogId(start);
         const logCtx: RequestLogContext = {
           model: "video", provider: "unknown",
-          ...requestMetricsLogContext, client: classifyUsageClient(req.headers),
+          ...requestMetricsLogContext, ...usageClientLogContext(req.headers),
           ...admissionFields(admission),
         };
         const run = async (lease: import("../../lib/admission").AdmissionLease): Promise<Response> => {
@@ -1405,7 +1406,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         const logCtx: RequestLogContext = {
           model: "context_history",
           provider: "unknown",
-          ...requestMetricsLogContext, client: classifyUsageClient(req.headers),
+          ...requestMetricsLogContext, ...usageClientLogContext(req.headers),
           ...admissionFields(admission),
         };
         return runAdmittedHttpTurn(req, policy, async turnAdmissionLease => {
@@ -1432,7 +1433,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         const logCtx: RequestLogContext = {
           model: "web_search",
           provider: "unknown",
-          ...requestMetricsLogContext, client: classifyUsageClient(req.headers),
+          ...requestMetricsLogContext, ...usageClientLogContext(req.headers),
           ...admissionFields(admission),
         };
         return runAdmittedHttpTurn(req, policy, async turnAdmissionLease => {
@@ -1457,7 +1458,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         const logCtx: RequestLogContext = {
           model: "unknown",
           provider: "unknown",
-          ...requestMetricsLogContext, client: classifyUsageClient(req.headers),
+          ...requestMetricsLogContext, ...usageClientLogContext(req.headers),
           ...admissionFields(admission),
           inboundProtocol: "responses",
         };
@@ -1553,7 +1554,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         const logCtx: RequestLogContext = {
           model: "unknown",
           provider: "unknown",
-          ...requestMetricsLogContext, client: classifyUsageClient(req.headers),
+          ...requestMetricsLogContext, ...usageClientLogContext(req.headers),
           ...admissionFields(admission),
           inboundProtocol: "messages",
         };
@@ -1591,7 +1592,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         const logCtx: RequestLogContext = {
           model: "unknown",
           provider: "unknown",
-          ...requestMetricsLogContext, client: classifyUsageClient(req.headers),
+          ...requestMetricsLogContext, ...usageClientLogContext(req.headers),
           ...admissionFields(admission),
           inboundProtocol: "chat",
         };
@@ -1629,7 +1630,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         const logCtx: RequestLogContext = {
           model: TRANSCRIPTION_MODEL,
           provider: "unknown",
-          ...requestMetricsLogContext, client: classifyUsageClient(req.headers),
+          ...requestMetricsLogContext, ...usageClientLogContext(req.headers),
           ...admissionFields(admission),
         };
         return runAdmittedHttpTurn(req, policy, async lease => {
@@ -1656,7 +1657,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         const logCtx: RequestLogContext = {
           model: "gpt-live",
           provider: "unknown",
-          ...requestMetricsLogContext, client: classifyUsageClient(req.headers),
+          ...requestMetricsLogContext, ...usageClientLogContext(req.headers),
           ...admissionFields(audioClient.admission),
         };
         return runAdmittedHttpTurn(req, policy, async turnAdmissionLease => {
@@ -1688,7 +1689,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         const logCtx: RequestLogContext = {
           model: "gpt-live",
           provider: "unknown",
-          ...requestMetricsLogContext, client: classifyUsageClient(req.headers),
+          ...requestMetricsLogContext, ...usageClientLogContext(req.headers),
           ...admissionFields(admission),
         };
         return runAdmittedHttpTurn(req, policy, async turnAdmissionLease => {
@@ -1739,7 +1740,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         const logCtx: RequestLogContext = {
           model: "gpt-live",
           provider: "unknown",
-          ...requestMetricsLogContext, client: classifyUsageClient(req.headers),
+          ...requestMetricsLogContext, ...usageClientLogContext(req.headers),
           ...admissionFields(admission),
         };
         let liveRequestFinalized = false;
@@ -1992,6 +1993,6 @@ export function createServeOptions(ctx: ServeOptionsContext) {
   // Each request runs with its own caller slot, which admission fills for turn-state handle binding.
   // Each request also carries its peer snapshot (listener + kernel-observed address), read by local-only providers.
   return { ...serveOptions, fetch: (req: Request, requestServer: Server<WsData>): Promise<Response> => runWithRequestPeer(
-    classifyRequestPeer(ingressForServer(requestServer), requestServer.requestIP?.(req)?.address, config.dashboardTrustedProxy, req.headers), () => runTurnStateCallerScope(async () =>
+    classifyRequestPeer(ingressForServer(requestServer), requestServer.requestIP?.(req)?.address ?? interceptedRequestPeerAddress(req), config.dashboardTrustedProxy, req.headers), () => runTurnStateCallerScope(async () =>
       stampServedBy(req.method, codexCompatibleUrl(req.url).pathname, await routeFetch(req, requestServer)))) } as const;
 }
