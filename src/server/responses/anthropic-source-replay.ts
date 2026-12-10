@@ -14,6 +14,7 @@ import {
   ANTHROPIC_POOL_MAX_FAILOVERS_PER_REQUEST,
   stampAnthropicAccountForLog,
   getAnthropicPoolAccessSnapshot,
+  markAnthropicAccountRevoked,
   rotateAnthropicAccountOnCredentialDenial,
 } from "../../oauth/anthropic-routing";
 import { bindRouteReasoningReplayScope } from "./core-replay";
@@ -92,6 +93,33 @@ export async function isAnthropicOAuthSubscriptionDenied(
 }
 
 /**
+ * AgentRadar image patch (AGE-7221): Anthropic's whole answer for a revoked OAuth access token. 2.65 never refreshes or marks an
+ * Anthropic account on a 401 (isOAuth401ReplayProvider leaves it out), so the pool kept sending a revoked login until its token
+ * expired: hours of 401s while other accounts worked. Upstream 2.100 marks on this same envelope (oauth/anthropic-account-refusal.ts).
+ * The whole envelope must match, so a client's own text cannot trip it. Recorded sample: fixtures/external/anthropic/oauth-token-revoked-401.json.
+ */
+export async function isAnthropicOAuthTokenRevoked(
+  response: Response,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (response.status !== 401) return false;
+  try {
+    const body = await readBoundedResponseBody(response.clone(), { signal, fatalUtf8: true });
+    if (!body.displaySafe || body.truncated || body.timedOut) return false;
+    const payload = JSON.parse(body.text) as unknown;
+    if (!payload || typeof payload !== "object" || Array.isArray(payload) || (payload as { type?: unknown }).type !== "error") return false;
+    const error = (payload as { error?: unknown }).error;
+    if (!error || typeof error !== "object" || Array.isArray(error)) return false;
+    const fields = error as Record<string, unknown>;
+    return fields.type === "authentication_error"
+      && fields.message === "OAuth access token has been revoked."
+      && fields.code == null;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Rotate the Anthropic OAuth account after a credential DENIAL (403 oauth_org_not_allowed).
  *
  * The sibling 429 arms cool a quota window; this one says the credential itself is refused, so
@@ -121,6 +149,12 @@ export async function rotateAnthropicProviderOnCredentialDenial(args: {
   const { config, route, inboundWire, logCtx, transportState, parsed, response, signal } = args;
   const retryParsed = args.retryParsed ?? parsed;
   const rejected = transportState.replayOAuthCredentialSnapshot;
+  // AGE-7221: a revoked login is marked so no pool pick sends it another request; this request keeps its 401 (no resend elsewhere).
+  if (route.providerName === "anthropic" && route.provider.authMode === "oauth" && rejected
+    && await isAnthropicOAuthTokenRevoked(response, signal)) {
+    await markAnthropicAccountRevoked(rejected).catch(() => {});
+    return null;
+  }
   if (
     route.providerName !== "anthropic"
     || route.provider.authMode !== "oauth"

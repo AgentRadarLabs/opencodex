@@ -1117,6 +1117,20 @@ export function anthropicSessionKeyFromParts(input: {
 }
 
 /**
+ * AgentRadar image patch (AGE-7221): a revoked access token takes its account out of every pool pick (eligible, hash, affinity,
+ * active) until it signs in again. No account switch here (Vadym 23379): the request that met the revocation is answered as it is.
+ */
+export async function markAnthropicAccountRevoked(
+  rejected: Pick<OAuthAccessSnapshot, "accountId" | "generation">,
+): Promise<void> {
+  // A stale generation (the login was replaced meanwhile) is not marked: the new credential has not been refused.
+  if (!await markAccountNeedsReauthIfGeneration(PROVIDER, rejected.accountId, rejected.generation)) return;
+  clearAnthropicSessionAffinityForAccount(rejected.accountId);
+  quorumCache = null;
+  console.warn(`[anthropic-pool] revoked access token on ${formatAnthropicAccountOrdinal(rejected.accountId)}; marked for sign-in, no failover`);
+}
+
+/**
  * A 401/403 is a verdict about the CREDENTIAL, not the account's quota: mark the rejected
  * generation as needing reauth and move the session to another account. When the generation was
  * already replaced underneath us the same account is retried with its refreshed credential
