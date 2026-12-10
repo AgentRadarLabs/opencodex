@@ -15,6 +15,7 @@ export { getShellEnvFilePath, installShellHook, uninstallShellHook, claudeCodeCl
 export type { SystemEnvDeps } from "./system-env-shell";
 import { systemEnvMarkerMode, writeShellEnvFile, removeShellEnvFile } from "./system-env-shell";
 import type { SystemEnvDeps } from "./system-env-shell";
+import { selfFetch } from "./index/unix-socket-only";
 
 const SYSTEM_ENV_NAMES = [
   "ANTHROPIC_BASE_URL",
@@ -415,7 +416,7 @@ export async function cleanStaleSystemEnv(): Promise<CleanupResult> {
     // hub has no loopback socket at all, and probing one there failed every single time, which
     // reverted the record on every start and made the "another instance owns env" guard above
     // unreachable.
-    const response = await fetch(`${trackedHealthzOrigin(tracking)}/healthz`, {
+    const response = await selfFetch(`${trackedHealthzOrigin(tracking)}/healthz`, {
       signal: AbortSignal.timeout(1_000),
     });
     if (response.ok) return { cleaned: false, reason: "proxy still alive" };

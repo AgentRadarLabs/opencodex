@@ -26,6 +26,7 @@ import {
 import type { ProxyRestartRequestOutcome } from "./tray-proxy";
 import { packageVersion } from "./help";
 import { computeVersionSkew } from "./version-skew";
+import { selfFetch } from "../server/index/unix-socket-only";
 
 export const SYSTEM_RESTART_REQUEST_TIMEOUT_MS = 5_000;
 export const SYSTEM_RESTART_ATTESTATION_TIMEOUT_MS = 4_000;
@@ -93,7 +94,7 @@ export async function requestBoundSystemRestart(
   const attestationBudget = remaining(deadlineAt, now, SYSTEM_RESTART_ATTESTATION_TIMEOUT_MS);
   if (attestationBudget <= 0) return rejected("restart_deadline_expired");
 
-  const fetchImpl = deps.fetchImpl ?? fetch;
+  const fetchImpl = deps.fetchImpl ?? selfFetch; // AGE-6145: admin token goes over the unix socket in unix-socket-only mode
   const challenge = (deps.createChallenge ?? createLocalAttestationChallenge)();
   const baseUrl = `http://${probeHostname(target.hostname)}:${target.port}`;
   let proofResponse: Response;

@@ -1498,6 +1498,7 @@
   "ultrafast-tier-honesty.test.ts": "codex-integration",
   "umans-provider.test.ts": "providers",
   "uninstall.test.ts": "cli",
+  "unix-socket-only.test.ts": "server",
   "update-async-routes.test.ts": "server",
   "update-badge.test.ts": "update",
   "update-bun-ownership-lease.test.ts": "update",

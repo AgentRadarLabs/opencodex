@@ -148,7 +148,7 @@ describe("cli wiring", () => {
   test("update prompt runs before the server binds a port", async () => {
     const cli = await readText("src/cli/index.ts");
     const promptIndex = cli.indexOf("await maybeShowUpdatePrompt()");
-    const portIndex = cli.indexOf("let port = await chooseListenPort");
+    const portIndex = cli.search(/\blet port = [^\n]*\bawait chooseListenPort\(/); // unix-socket mode skips the TCP pick on the same line
     const serverIndex = cli.search(/\bstartServer\s*\(\s*port\b/);
     // A -1 from `search` would compare "before" every real index and turn the
     // ordering assertion below into a silent pass.

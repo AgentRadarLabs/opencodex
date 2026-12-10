@@ -142,7 +142,8 @@ export function namesLabDirectly(source: string): boolean {
 // at the moment it is created. It is still the same statement and still the start of the same
 // window; what changed is the expression the listener is assigned from. An anchor that no
 // longer matches makes every scan below measure an empty string, which is why they assert on it.
-const SERVE_ANCHOR = "server = spendLedgerLifecycle.track(Bun.serve<WsData>({ ...serveOptions, port: listenPort, hostname: bindHost }));";
+// With OPENCODEX_UNIX_SOCKET the same statement binds the unix socket instead (serveOnUnixSocket, same window).
+const SERVE_ANCHOR = "server = spendLedgerLifecycle.track(unixSocketPath !== undefined ? serveOnUnixSocket(unixSocketPath, unix => Bun.serve<WsData>(unixServeOptions<WsData>(serveOptions, unix))) : Bun.serve<WsData>({ ...serveOptions, port: listenPort, hostname: bindHost }));";
 const ACTIVATION_ANCHOR = "if (labActivationRequired(config, labConfigDir)) {";
 /**
  * The window ends at the RETURN, not at the activation check.
