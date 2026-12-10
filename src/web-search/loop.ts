@@ -579,7 +579,8 @@ export async function runWithWebSearch(deps: WebSearchLoopDeps): Promise<Respons
       };
 
       let prepared = await fetchOnce(adapter);
-      while (prepared.response.status === 403 && deps.onCredentialError) {
+      // AGE-7221: a 401 reaches the hook too, so a revoked Anthropic login is marked there (it never rotates: the hook returns null).
+      while ((prepared.response.status === 403 || prepared.response.status === 401) && deps.onCredentialError) {
         const rotated = await deps.onCredentialError(prepared.response, signal);
         if (!rotated) break;
         try { void prepared.response.body?.cancel().catch(() => {}); } catch { /* already closed */ }
