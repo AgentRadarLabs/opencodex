@@ -5399,6 +5399,55 @@ describe("codex-auth API", () => {
     expect(isCodexAccountUsable(config, accountId)).toBe(false);
   });
 
+  test.each([[0, 1, false], [100, 0, true]] as const)("admin token validates only the account it names, once its quota reads used %d%%", async (used, expectedWarmups, stillPending) => {
+    // AgentRadar AGE-6985: a ChatGPT account connected at its limit is validated by the admin token only when named,
+    // and only after a fresh read shows its quota recovered; another pending account stays observational.
+    const named = "admin-named-validation";
+    const other = "admin-other-pending";
+    const config = makeConfig({ codexAccounts: [{ id: named, plan: "pro", isMain: false }, { id: other, plan: "pro", isMain: false }] });
+    saveConfig(config);
+    setLiveStateStoreConfig(config);
+    for (const id of [named, other]) saveCodexAccountCredential(id, { accessToken: `${id}-access`, refreshToken: `${id}-refresh`,
+      expiresAt: Date.now() + 3600_000, chatgptAccountId: `${id}-account` }, { validationPending: true });
+    let warmups = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      if (String(input).endsWith("/wham/usage")) return Response.json({ plan_type: "pro",
+        rate_limit: { secondary_window: { used_percent: used, limit_window_seconds: 604800 } } });
+      if (String(input).endsWith("/codex/responses")) {
+        warmups++;
+        return new Response('data: {"type":"response.completed"}\n\n');
+      }
+      throw new Error("unexpected request");
+    }) as typeof fetch;
+    const req = new Request(`http://localhost/api/codex-auth/accounts/refresh?validateAccount=${named}`, { method: "POST" });
+    expect((await handleCodexAuthAPI(req, new URL(req.url), config, undefined, "admin-token"))?.status).toBe(200);
+    expect(warmups).toBe(expectedWarmups);
+    expect(readCodexAccountRecord(named)?.codexValidationPending).toBe(stillPending ? true : undefined);
+    expect(isCodexAccountUsable(config, named)).toBe(!stillPending);
+    expect(readCodexAccountRecord(other)?.codexValidationPending).toBe(true);
+    expect(isCodexAccountUsable(config, other)).toBe(false);
+  });
+
+  test("a non-admin principal cannot name an account to validate", async () => {
+    const accountId = "named-by-read-capability";
+    const config = makeConfig({ codexAccounts: [{ id: accountId, plan: "pro", isMain: false }] });
+    saveConfig(config);
+    setLiveStateStoreConfig(config);
+    saveCodexAccountCredential(accountId, { accessToken: "read-access", refreshToken: "read-refresh",
+      expiresAt: Date.now() + 3600_000, chatgptAccountId: "read-account" }, { validationPending: true });
+    let warmups = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      if (String(input).endsWith("/wham/usage")) return Response.json({ plan_type: "pro",
+        rate_limit: { secondary_window: { used_percent: 0, limit_window_seconds: 604800 } } });
+      warmups++;
+      return new Response('data: {"type":"response.completed"}\n\n');
+    }) as typeof fetch;
+    const req = new Request(`http://localhost/api/codex-auth/accounts/refresh?validateAccount=${accountId}`, { method: "POST" });
+    expect((await handleCodexAuthAPI(req, new URL(req.url), config, undefined, "local-read-capability"))?.status).toBe(200);
+    expect(warmups).toBe(0);
+    expect(readCodexAccountRecord(accountId)?.codexValidationPending).toBe(true);
+  });
+
   test("explicit validation preserves an account's pause and selection state", async () => {
     const accountId = "paused-validation";
     const config = makeConfig({ codexAccounts: [{ id: accountId, plan: "pro", isMain: false }], pausedCodexAccountIds: [accountId] });

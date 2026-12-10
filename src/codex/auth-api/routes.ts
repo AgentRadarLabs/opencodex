@@ -39,8 +39,13 @@ export async function handleCodexAuthAPI(
   if (url.pathname === "/api/codex-auth/accounts/refresh" && req.method === "POST") {
     // Inference spends quota: only a dashboard session carries the consent
     // required by AGENTS_INSTALL.md. Raw-admin/CLI refreshes remain observational.
+    // AgentRadar AGE-6985: the admin token may name ONE account whose deferred validation it consents to (a used-up
+    // ChatGPT account connected at its limit). Its one warm-up call still runs only once a fresh quota read shows that
+    // account recovered (pool-quota-probe), so it spends that account's own refilled quota once and nothing else.
+    const validateAccount = url.searchParams.get("validateAccount");
     return jsonResponse({ accounts: await listCodexAuthAccounts(config, true, {
       validatePending: principal === "gui-session",
+      ...(principal === "admin-token" && validateAccount ? { validateAccountId: validateAccount } : {}),
     }) });
   }
 
