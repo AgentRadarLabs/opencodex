@@ -32,6 +32,7 @@ import { redactSecretString } from "../lib/redact";
 import { sidecarEnter } from "../lib/sidecar-tracker";
 import { configuredPort } from "../server/auth-cors";
 import type { DescribeOutcome, VisionSettings } from "./describe";
+import { selfFetch } from "../server/index/unix-socket-only";
 
 export const VISION_DESCRIBE_TERMINAL_HEADER = "x-opencodex-vision-describe";
 
@@ -149,7 +150,7 @@ export async function describeImageRouted(
   const sidecarExit = sidecarEnter("vision");
   const t0 = Date.now();
   try {
-    const res = await fetch(`${baseUrlOverride ?? routedDescribeBaseUrl(config)}/v1/chat/completions`, {
+    const res = await selfFetch(`${baseUrlOverride ?? routedDescribeBaseUrl(config)}/v1/chat/completions`, {
       method: "POST",
       headers,
       body: JSON.stringify(requestBody),

@@ -1,3 +1,4 @@
+import { selfFetch } from "../server/index/unix-socket-only";
 import { parseQuotaFailureCode, type QuotaFailureCode } from "../providers/quota-types";
 /**
  * Data-access layer for `ocx account` (issue #180) — live-proxy HTTP client and
@@ -122,7 +123,7 @@ export async function apiJson(
   body?: unknown,
   options: { signal?: AbortSignal } = {},
 ): Promise<ApiResult> {
-  const fetchImpl = deps.fetchImpl ?? fetch;
+  const fetchImpl = deps.fetchImpl ?? selfFetch; // AGE-6145: admin token goes over the unix socket in unix-socket-only mode
   try {
     const res = await fetchImpl(`${baseUrl}${path}`, {
       method,
