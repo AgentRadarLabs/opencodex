@@ -688,7 +688,6 @@ function startServerWithSpendLedgerOwner(port: number | undefined, deps: StartSe
       get boundPort() { return boundPort; },
       get remoteWorkspaceStopping() { return remoteWorkspaceStopping; },
     });
-
     server = spendLedgerLifecycle.track(unixSocketPath !== undefined ? serveOnUnixSocket(unixSocketPath, unix => Bun.serve<WsData>(unixServeOptions<WsData>(serveOptions, unix))) : Bun.serve<WsData>({ ...serveOptions, port: listenPort, hostname: bindHost }));
 
     // Both binds are one startup transaction (#1102). If the loopback bind fails after the
