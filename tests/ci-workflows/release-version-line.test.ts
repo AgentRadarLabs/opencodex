@@ -60,6 +60,17 @@ function inTreeVersion(): string {
   return version;
 }
 
+/**
+ * The tags a tree is compared with. A maintained fork release line (X.Y.Z-vadymhimself.N, e.g. the live 2.65 gateway line)
+ * is compared only with its own line's tags: a newer line's tag (v2.100.12-vadymhimself.2) would make every commit on the
+ * older line "behind" for good, while a duplicate or older .N on its own line is still refused below. Any other version
+ * keeps the whole tag set.
+ */
+function comparableReleaseTags(version: string, tags: string[]): string[] {
+  const line = /^(\d+\.\d+\.\d+-vadymhimself)\.\d+$/.exec(version)?.[1];
+  return line ? tags.filter((tag) => tag.startsWith(`v${line}.`)) : tags;
+}
+
 /** Newest tag by SemVer precedence, or null when the set is empty. */
 function highestReleaseTag(tags: string[]): string | null {
   if (tags.length === 0) return null;
@@ -88,13 +99,13 @@ describe("release version line", () => {
   });
 
   test("the in-tree version is never behind a released one", () => {
-    const tags = localReleaseTags();
+    const version = inTreeVersion();
+    const tags = comparableReleaseTags(version, localReleaseTags());
     // A checkout with no tags cannot answer the question. CI fetches tags explicitly for
      // the jobs that run this suite (see .github/workflows/ci.yml), so an empty set here
     // means a tarball or a hand-made shallow clone, not a silently unprotected pipeline.
     if (tags.length === 0) return;
 
-    const version = inTreeVersion();
     const highest = highestReleaseTag(tags);
     expect(highest).not.toBeNull();
 
@@ -132,5 +143,10 @@ describe("release version line", () => {
     expect(compareReleaseTags("v2.35.0-preview.1", "v2.34.0")).toBeGreaterThan(0);
     // ...but a prerelease of the SAME core is behind its own stable release.
     expect(compareReleaseTags("v2.34.0-preview.1", "v2.34.0")).toBeLessThan(0);
+    // A fork release line keeps only its own tags, so a duplicate or older .N on that line is still caught.
+    const forkTags = ["v2.65.0-vadymhimself.26", "v2.65.0-vadymhimself.27", "v2.100.12-vadymhimself.2", "v2.65.0"];
+    expect(comparableReleaseTags("2.65.0-vadymhimself.30", forkTags)).toEqual(["v2.65.0-vadymhimself.26", "v2.65.0-vadymhimself.27"]);
+    expect(compareReleaseTags("v2.65.0-vadymhimself.26", highestReleaseTag(comparableReleaseTags("2.65.0-vadymhimself.26", forkTags))!)).toBeLessThan(0);
+    expect(comparableReleaseTags("2.33.0", forkTags)).toEqual(forkTags);
   });
 });
