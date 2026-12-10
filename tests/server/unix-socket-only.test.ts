@@ -7,7 +7,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { connect } from "node:net";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { saveConfig } from "../../src/config";
@@ -38,7 +38,7 @@ beforeEach(() => {
   priorHome = process.env.OPENCODEX_HOME;
   priorSocket = process.env[UNIX_SOCKET_ENV];
   home = mkdtempSync(join(tmpdir(), "ocx-unix-only-"));
-  dir = mkdtempSync(join(tmpdir(), "ocx-sock-"));
+  dir = mkdtempSync(join(process.platform === "darwin" ? realpathSync("/tmp") : tmpdir(), "ocx-sock-")); // macOS: 104-byte socket paths, long tmpdir
   codex = installIsolatedCodexHome("ocx-unix-only-client-");
   process.env.OPENCODEX_HOME = home;
 });
