@@ -100,6 +100,14 @@ export function assertPrivateSocketParent(
 }
 
 /**
+ * The server's options with `unix` set, typed for Bun.serve. Bun 1.4's types allow `idleTimeout` only next to hostname/port, and the
+ * shared options carry idleTimeout 255; the cast is type-only, so Bun receives the same object as before (no behaviour change).
+ */
+export function unixServeOptions<W>(options: object, unix: string): Bun.Serve.Options<W, never> {
+  return { ...options, unix } as unknown as Bun.Serve.Options<W, never>;
+}
+
+/**
  * Bind `path` as the only listener: check the parent directory, replace a stale socket, serve with `unix`
  * (no port, no hostname) under umask 0177 so the socket is created 0600, then chmod 0600 as well. A chmod
  * failure stops the server before rethrowing so nothing is left bound.
