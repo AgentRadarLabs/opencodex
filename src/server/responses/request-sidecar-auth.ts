@@ -38,6 +38,10 @@ import {
   CodexMainProfileDrainingError,
 } from "../../codex/auth-context";
 
+/** AGE-6533: a pinned request that needs a helper model is refused before any upstream call; the text names a route that works. */
+export const AGENTRADAR_PINNED_HELPER_REFUSAL =
+  "AgentRadar pinned requests cannot use helper models: this agent is pinned to one account, and this request needs a helper model (web search, reading or making an image or video, or the advisor), so it was not sent to the model. Now: for a web search, open the page in your own browser; for anything else, ask a teammate who is not pinned to do this step for you.";
+
 type SidecarRequestContext = Pick<ResponsesRequestContext, "options" | "config" | "req">;
 
 /** The config vision planning reads: a combo request plans with its request-start sidecar settings. */
@@ -187,7 +191,7 @@ export async function prepareResponsesSidecarAuth(
       ? shouldResolveOpenAiWebSearchSidecar(config, parsed, isPassthrough)
       : (shouldResolveOpenAiWebSearchSidecar(config, parsed, isPassthrough)
         || shouldResolveOpenAiPassthroughWebSearchBridge(route.provider, parsed, isPassthrough)));
-  if (options.agentRadarAccount && (needsOpenAiVision || needsOpenAiSearch)) return formatErrorResponse(400, "invalid_request_error", "AgentRadar pinned requests cannot use helper models");
+  if (options.agentRadarAccount && (needsOpenAiVision || needsOpenAiSearch)) return formatErrorResponse(400, "invalid_request_error", AGENTRADAR_PINNED_HELPER_REFUSAL);
   if (needsOpenAiVision || needsOpenAiSearch) {
     openAiSidecar = await resolveResponsesOpenAiSidecar(requestContext, route);
   }
@@ -202,7 +206,7 @@ export async function prepareResponsesSidecarAuth(
   const visionPlan = skipVision
     ? undefined
     : responsesVisionPlan(requestContext, route, parsed, openAiSidecar);
-  if (options.agentRadarAccount && visionPlan) return formatErrorResponse(400, "invalid_request_error", "AgentRadar pinned requests cannot use helper models");
+  if (options.agentRadarAccount && visionPlan) return formatErrorResponse(400, "invalid_request_error", AGENTRADAR_PINNED_HELPER_REFUSAL);
   const recordSidecarOutcome = openAiSidecar?.recordOutcome;
   if (visionPlan && (!options.comboRequiresVisionPlan || visionPlan.maxDescriptionsPerTurn > 0)) {
     try {

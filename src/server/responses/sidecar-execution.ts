@@ -9,6 +9,7 @@ import type { ResponsesSidecarAuth } from "./request-sidecar-auth";
 import type { ResponsesEffects } from "./response-effects";
 import type { ResponsesSendBudget } from "./request-send-budget";
 import { formatErrorResponse } from "../../bridge";
+import { AGENTRADAR_PINNED_HELPER_REFUSAL } from "./request-sidecar-auth";
 import { planWebSearch, buildWebSearchTool, runWithWebSearch } from "../../web-search";
 import { createRegisteredAdvisorPlan } from "./advisor-plan-slot";
 import { ADVISOR_TOOL_NAME, advisorToolAllowed, createAdvisorSidecarStep, withoutAdvisorChoice } from "./advisor-slot";
@@ -268,7 +269,7 @@ export async function executeResponsesSidecars(
   // request-scoped state only; preflight keeps fixed policy separate from user-role advice
   // before the worker is dispatched. Registration seam: the core path sees only
   // `parsed._advisorGuard`; only an activated factory can load the optional implementation.
-  if (options.agentRadarAccount && config.advisor?.enabled) return formatErrorResponse(400, "invalid_request_error", "AgentRadar pinned requests cannot use helper models");
+  if (options.agentRadarAccount && config.advisor?.enabled) return formatErrorResponse(400, "invalid_request_error", AGENTRADAR_PINNED_HELPER_REFUSAL);
   const advisorPlan = options.advisorInternal === true
     ? null
     : await createRegisteredAdvisorPlan({
@@ -353,7 +354,7 @@ export async function executeResponsesSidecars(
   if (!wsPlan && !summaryWsPlan) stripReplayedSearchPairs(parsed);
   const vidPlan = !routedCompaction ? await planVideoBridge(config, parsed, route.provider) : undefined;
   if (options.agentRadarAccount && ((wsPlan && !(options.agentRadarAccount.provider === "claude" && wsPlan.backend === "anthropic")) || imgPlan || vidPlan)) {
-    return formatErrorResponse(400, "invalid_request_error", "AgentRadar pinned requests cannot use helper models");
+    return formatErrorResponse(400, "invalid_request_error", AGENTRADAR_PINNED_HELPER_REFUSAL);
   }
   // Hosted loops rebuild per iteration from spread copies; they share one per-message effort turn (#6895).
   if (wsPlan || imgPlan || vidPlan) shareAnthropicPerMessageEffortTurn(parsed);
