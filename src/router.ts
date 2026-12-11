@@ -38,6 +38,7 @@ import {
 import { decodeRoutedModelId, decodeRoutedModelIdOrThrow, encodeRoutedModelId } from "./providers/slug-codec";
 import { effectiveProviderAliasDecision, resolveModelAlias } from "./providers/default-aliases";
 import { resolveBlockedModelRedirect } from "./lib/shadow-call";
+import { matchingDeniedModel, ModelDeniedError } from "./lib/denied-models";
 import { workBuddyCatalogIdentity } from "./providers/workbuddy";
 import { agyCatalogSelection } from "./adapters/agy-acp/profiles";
 import { getRoutingCached } from "./codex/model-cache";
@@ -52,6 +53,7 @@ import { getRoutingProfile, resolvePolicyProfileId, POLICY_NAMESPACE } from "./r
 import { evaluatePolicyProfile, type PolicyRequestEvidence } from "./routing/evaluator";
 import { assemblePolicyCandidateEvidence } from "./routing/compatibility/assemble";
 import { resolveModelPolicy, type ResolvedModelPolicy } from "./providers/resolved-model-policy";
+import { registerConcreteRouteResolver } from "./codex/catalog/concrete-route";
 
 /** Explicit Pool 2 admission refusal; ingress must not recover it through default routing. */
 export class AnthropicSecondaryInstanceUnavailableError extends Error {
@@ -308,6 +310,13 @@ const MAX_BLOCKED_MODEL_REDIRECT_EDGES = 5;
 interface BlockedModelRedirectState {
   visited: Set<string>;
   edges: number;
+  /**
+   * The selector the CLIENT sent, carried unchanged through alias, combo, policy and
+   * redirect recursion. A nested call receives a concrete `provider/model` string, so
+   * without this the denylist refusal would name an internal destination the caller never
+   * wrote. Initialized from the model id of the outermost `routeModelInternal` call.
+   */
+  requestedModel?: string;
 }
 
 function crossProviderRedirectTarget(config: OcxConfig, providerName: string, value: string | undefined): string | undefined {
@@ -384,6 +393,20 @@ function routeResult(
   const redirected = bare;
   const effectiveModelId = redirected ?? modelId;
   const effectiveRouteReason = redirected ? "blocked-model-redirect" : routeReason;
+  // Hard denylist, last: it sees the destination this route will ACTUALLY bill, after
+  // alias/combo/policy resolution and after any `blockedModelRedirects` substitution. A
+  // denied model fails closed here rather than being rewritten, so an operator's refusal
+  // cannot be silently turned into a request to a model they did not name.
+  const deniedEntry = config
+    ? matchingDeniedModel(config.deniedModels, { providerName, modelId: effectiveModelId })
+    : undefined;
+  if (deniedEntry !== undefined) {
+    throw new ModelDeniedError(
+      redirectState.requestedModel ?? `${providerName}/${effectiveModelId}`,
+      { providerName, modelId: effectiveModelId },
+      deniedEntry,
+    );
+  }
   const codexAccountMode = providerCodexAccountMode(providerName, provider);
   const routedProvider = routedProviderConfig(providerName, provider);
   const effectiveAlias = config
@@ -450,7 +473,7 @@ function routeModelInternal(
   policyEvidence?: PolicyRequestEvidence,
   allowCompactionNativeFallback = false,
   preview = false,
-  redirectState: BlockedModelRedirectState = { visited: new Set<string>(), edges: 0 },
+  redirectState: BlockedModelRedirectState = { visited: new Set<string>(), edges: 0, requestedModel: modelId },
   comboPick: RouteModelOptions = {},
 ): RouteResult {
   const slash = modelId.indexOf("/");
@@ -539,10 +562,16 @@ function routeModelInternal(
   }
 
   if (!bypassCombos && !preservesPhysicalComboProvider(config)) {
+    // A denied member is passed over here exactly as the Responses ladder passes it over, so every
+    // wire that resolves a combo through this router picks a permitted sibling first. When every
+    // member is denied the unfiltered pick stands and routes into the denial below.
     const combo = tryPickComboModel(
       config, modelId, preview,
       (target, now) => comboDestinationQuotaExhausted(config, target, now),
       comboPick.comboEligible, comboPick.comboRandomSeed,
+      Array.isArray(config.deniedModels) && config.deniedModels.length > 0
+        ? target => !comboMemberDenied(config, target)
+        : undefined,
     );
     if (combo) {
       const concrete = `${combo.target.provider}/${combo.target.model}`;
@@ -782,6 +811,18 @@ export function routeCompactionModel(
 /** Resolve a combo-selected provider/model target without consulting public combo aliases again. */
 export function routeConcreteModel(config: OcxConfig, modelId: string): RouteResult {
   return routeModelInternal(config, modelId, true, undefined);
+}
+registerConcreteRouteResolver(routeConcreteModel);
+
+/** True when this combo member's RESOLVED destination is denied by the operator policy. */
+function comboMemberDenied(config: OcxConfig, target: { provider: string; model: string }): boolean {
+  try {
+    routeConcreteModel(config, `${target.provider}/${target.model}`);
+    return false;
+  } catch (error) {
+    // Any other routing failure keeps its existing surface at dispatch.
+    return error instanceof ModelDeniedError;
+  }
 }
 
 /**

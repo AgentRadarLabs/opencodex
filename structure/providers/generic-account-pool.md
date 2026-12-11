@@ -51,6 +51,10 @@ account's cooldown but passes `commit: false`, so it only peeks at a round-robin
 sibling does not consume a sticky turn. Dispatching callers retain the default committed pick.
 `tests/oauth/generic-oauth-combo-account-cooldown.test.ts` covers this distinction.
 
+## Spent siblings
+
+Reactive rotation (`rotateGenericOAuthAccountOnRefusal`) and `hasEligibleGenericOAuthFailoverTarget` drop a sibling that `isAccountSpentForRotation` in `src/oauth/account-quota-rank.ts` reports as spent before any strategy picks, so a refused request returns the limit instead of retrying on an account already at 100%. A spent window with a future reset is authoritative until that reset; a spent reading without a reset time counts only while it is at most 30 minutes old, and an unmeasured account stays a target. Ranking and exhaustion checks ignore every window whose reset time has passed. First-attempt round-robin and fill-first prefer an unspent account and fall back to a spent one only when nothing else is eligible. `tests/oauth/generic-oauth-exhausted-sibling.test.ts` covers every strategy.
+
 ## Account diagnostics
 
 `GET /api/oauth/accounts/diagnostics?provider=<id>` (`src/server/management/account-diagnostics-routes.ts`, loaded on demand by `src/server/management-api.ts`) explains why each account of one OAuth login can or cannot serve now. It runs inside `runPassiveReadSync`, so the credential-store read neither hardens, publishes nor backs up anything. Each row carries the account id, `active`, `paused`, `needsReauth`, `eligible`, `eligibleModels`, `lastRefresh`, `cooldownUntil`, `inFlight` and, for Kiro with `maxConcurrentPerAccount`, `atCapacity`; never an email, label, organization or credential field.
@@ -62,3 +66,8 @@ Eligibility reuses the selection readers, once per quota family a known model ha
 ## AgentRadar hosted account contract
 
 `src/lib/agentradar-account-pin.ts` is active only with `OPENCODEX_AGENTRADAR=1`. Its pin headers are accepted only on `/v1/messages`, `/v1/messages/count_tokens` and `/v1/chat/completions`; anywhere else, malformed, or with the flag off they are refused before dispatch. A pin uses only its own provider's stored account, never commits the operator selection and never selects another account on refusal; the served-account header and hashed `[ar-acct]` line are written only after a physical dispatch. Keyed AgentRadar Anthropic sessions pick by rendezvous hash under round-robin, fail over to the hash runner-up, and may rotate on a refused (429/403) account in a terminal-guard re-ask; a cached seven-day reading at 100% is a hard hold. `/v1/messages/count_tokens` for a canonical Anthropic target returns Anthropic's exact count (`src/server/agentradar-count-tokens.ts`), billed and logged nowhere. Covered by `tests/server/agentradar-account-pin-e2e.test.ts`, `tests/adapters/anthropic/anthropic-agentradar-pool-parity.test.ts`, `tests/adapters/anthropic/anthropic-agentradar-429.test.ts`, `tests/adapters/anthropic/anthropic-weekly-spent-gate.test.ts`, `tests/server/terminal-guard-agentradar-rotation.test.ts` and `tests/claude-integration/agentradar-count-tokens.test.ts`.
+
+On an AgentRadar gateway (`OPENCODEX_AGENTRADAR=1`) `oauthMaxAccountsPerRequest()` in
+`src/oauth/generic-account-failover.ts` raises that account cap to sixteen (48 default sends), so a
+pooled request with no combo behind it reaches a healthy account after up to fifteen refusals; explicit
+ceilings still intersect it (`tests/adapters/anthropic/anthropic-funded-roster.test.ts`).

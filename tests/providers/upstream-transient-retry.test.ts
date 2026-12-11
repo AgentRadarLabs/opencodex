@@ -5,6 +5,7 @@ import {
   isNonReplayableUpstreamCode,
   isTransientUpstreamStatus,
   markResponseNonReplayable,
+  markAuthoritativePreOutputRefusal,
 } from "../../src/lib/upstream-retry";
 import { transientRetryPolicyFor } from "../../src/providers/key-failover";
 import { handleChatCompletions } from "../../src/server/chat-completions";
@@ -37,8 +38,10 @@ describe("transientRetryPolicyFor", () => {
   });
 
   test("a bare object opts in with defaults", () => {
-    expect(transientRetryPolicyFor({ ...base, transientRetryOn5xx: {} })).toEqual({ enabled: true, attempts: 3 });
-    expect(transientRetryPolicyFor({ ...base, transientRetryOn5xx: { attempts: 5 } })).toEqual({ enabled: true, attempts: 5 });
+    expect(transientRetryPolicyFor({ ...base, transientRetryOn5xx: {} })).toEqual({ enabled: true, attempts: 3, holdMaxMs: 10_000 });
+    expect(transientRetryPolicyFor({ ...base, transientRetryOn5xx: { attempts: 5 } })).toEqual({ enabled: true, attempts: 5, holdMaxMs: 10_000 });
+    expect(transientRetryPolicyFor({ ...base, transientRetryOn5xx: { attempts: 5, holdMaxMs: 90_000 } }))
+      .toEqual({ enabled: true, attempts: 5, holdMaxMs: 90_000 });
   });
 
   test("key-auth adapters and canonical ChatGPT forward qualify", () => {
@@ -50,7 +53,7 @@ describe("transientRetryPolicyFor", () => {
       ...base,
       adapter: "openai-responses",
       transientRetryOn5xx: { attempts: 1 },
-    } as unknown as OcxProviderConfig)).toEqual({ enabled: true, attempts: 1 });
+    } as unknown as OcxProviderConfig)).toEqual({ enabled: true, attempts: 1, holdMaxMs: 10_000 });
     // The adapter gate is the accepted scope, not an incidental detail: without it any
     // generic key-auth provider would inherit the policy.
     for (const adapter of ["anthropic", "google"]) {
@@ -59,7 +62,7 @@ describe("transientRetryPolicyFor", () => {
     expect(transientRetryPolicyFor({
       ...base, adapter: "openai-responses", authMode: "forward", baseUrl: "https://chatgpt.com/backend-api/codex",
       transientRetryOn5xx: { attempts: 6 },
-    })).toEqual({ enabled: true, attempts: 6 });
+    })).toEqual({ enabled: true, attempts: 6, holdMaxMs: 10_000 });
     expect(transientRetryPolicyFor({
       ...base, adapter: "openai-responses", authMode: "forward", baseUrl: "https://chatgpt.com/backend-api/codex",
       transientRetryOn5xx: { enabled: true },
@@ -74,7 +77,17 @@ describe("transientRetryPolicyFor", () => {
     }
     // An omitted authMode is the documented key-auth default for custom providers.
     expect(transientRetryPolicyFor({ adapter: "openai-chat", transientRetryOn5xx: {} } as unknown as OcxProviderConfig))
-      .toEqual({ enabled: true, attempts: 3 });
+      .toEqual({ enabled: true, attempts: 3, holdMaxMs: 10_000 });
+  });
+
+  test("extended overload waits require an enabled, explicitly budgeted canonical subscription", () => {
+    const canonical = { ...base, adapter: "openai-responses", authMode: "forward",
+      baseUrl: "https://chatgpt.com/backend-api/codex" } as const;
+    const policy = { attempts: 3, overloadBackoff: "extended" } as const;
+    expect(transientRetryPolicyFor({ ...canonical, transientRetryOn5xx: policy })).toEqual({ ...policy, enabled: true, holdMaxMs: 10_000 });
+    expect(transientRetryPolicyFor({ ...canonical, transientRetryOn5xx: { overloadBackoff: "extended" } })).toBeNull();
+    expect(transientRetryPolicyFor({ ...canonical, transientRetryOn5xx: { ...policy, enabled: false } })).toBeNull();
+    expect(transientRetryPolicyFor({ ...base, transientRetryOn5xx: policy })).toEqual({ enabled: true, attempts: 3, holdMaxMs: 10_000 });
   });
 });
 
@@ -214,6 +227,25 @@ describe("fetchWithTransientRetry", () => {
     expect(calls).toBe(2);
     expect(res.status).toBe(200);
     expect(first.__wasCancelled()).toBe(true);
+  });
+
+  test("a slow attempt is returned, unless it is an authoritative pre-output refusal", async () => {
+    const slow = async () => { await new Promise(resolve => setTimeout(resolve, 150)); return bodyResponse(503); };
+    let calls = 0;
+    const slowSend = async () => { calls++; return slow(); };
+    const returned = await fetchWithTransientRetry(slowSend, { attempts: 5, slowAttemptMs: 50 });
+    expect(returned.status).toBe(503);
+    expect(calls).toBe(1);
+
+    calls = 0;
+    const retried = await fetchWithTransientRetry(async () => {
+      calls++;
+      const response = await slow();
+      if (calls === 1) markAuthoritativePreOutputRefusal(response);
+      return response;
+    }, { attempts: 5, slowAttemptMs: 50 });
+    expect(retried.status).toBe(503);
+    expect(calls).toBe(2);
   });
 
   test("exhausts attempts on persistent 502 and returns the final 502 with body intact", async () => {

@@ -1,4 +1,5 @@
 {
+  "shadow-follow-conversation.test.ts": "responses",
   "chat-video-input-refusal.test.ts": "responses",
   "responses-combo-video-hop.test.ts": "responses",
   "provider-upstream-deadlines.test.ts": "responses",
@@ -45,5 +46,6 @@
   "responses-native-compact-ocx-envelope.test.ts": "responses",
   "responses-reset-replay-chained.test.ts": "responses",
   "responses-offline-resend.test.ts": "responses",
-  "stalled-reader-memory.test.ts": "responses"
+  "stalled-reader-memory.test.ts": "responses",
+  "responses-chatgpt-model-switch.test.ts": "responses"
 }

@@ -15,7 +15,7 @@ import {
   type WindowsWinswScmState,
 } from "../../src/service/windows-checked-stop";
 import type { WindowsProcessWatch, WindowsTerminateResult } from "../../src/service/windows-process-native";
-import { parseWindowsProcessSnapshot, type WindowsStopProcessEntry } from "../../src/service/windows-process-evidence";
+import { parseWindowsProcessSnapshot, WindowsSnapshotReadError, type WindowsStopProcessEntry } from "../../src/service/windows-process-evidence";
 import {
   DEFAULT_WINSW_STOP_TIMEOUT_MS,
   windowsPartBWindowMs,
@@ -124,7 +124,7 @@ describe("checked Windows stop, part A", () => {
     h.deps.endTask = windowsCheckedStopLiveDeps({
       taskEngineIdentity: () => null,
       run: async (_program, _args, timeoutMs, authorizeProof) => {
-        expect(timeoutMs).toBe(4_000);
+        expect(timeoutMs).toBe(10_000);
         h.clock.advance(2_928);
         expect(await authorizeProof?.(proof)).toBe(true);
         return { status: 0, stdout: "not-running", stderr: "", timedOut: false };
@@ -137,8 +137,8 @@ describe("checked Windows stop, part A", () => {
   });
 
   test.each([
-    { install: true, bindMs: 4_400, reused: false, capMs: 2_600, outcome: "unknown" },
-    { install: true, bindMs: 5_000, reused: false, capMs: 2_000, outcome: "unknown" },
+    { install: true, bindMs: 4_400, reused: false, capMs: 9_100, outcome: "stopped" },
+    { install: true, bindMs: 7_000, reused: false, capMs: 6_500, outcome: "stopped" },
     { install: true, bindMs: 0, reused: true, capMs: 2_000, outcome: "unknown" },
     { install: false, bindMs: 400, reused: false, capMs: 2_000, outcome: "unknown" },
   ])("cold Scheduler proof: install=$install bind=$bindMs reused=$reused", async ({ install, bindMs, reused, capMs, outcome }) => {
@@ -167,8 +167,87 @@ describe("checked Windows stop, part A", () => {
       admission: { deadlineAt: h.clock.now + 60_000, budget: { orphanDiscovery: true }, schedulerInstall: true },
       authorize: () => { h.clock.advance(1_500); },
     });
-    expect(observedCap).toBe(2_500);
+    expect(observedCap).toBe(7_500);
     expect(result.outcome).toBe("denied");
+  });
+
+  test("the cold install cannot spend the termination window while a bound target remains", async () => {
+    const h = harness();
+    h.deps.enumerate = cap => { expect(cap).toBe(8_500); h.clock.advance(8_000); return supervisedTree(); };
+    h.deps.endTask = cap => { expect(cap).toBe(2_500); h.clock.advance(2_501); return "ended"; };
+    const result = await stopWindowsServiceChecked(h.deps, {
+      admission: { deadlineAt: h.clock.now + 60_000, budget: { orphanDiscovery: true }, schedulerInstall: true },
+    });
+    expect(result.detail).toContain("timed out (2500 ms budget)");
+    expect(h.calls.some(call => call.startsWith("terminate:"))).toBe(false);
+  });
+
+  test.each([
+    { preUpdate: true, deadlineMs: 60_000, reads: [7_500], outcome: "stopped" },
+    { preUpdate: true, deadlineMs: 75_000, reads: [10_000], outcome: "stopped" },
+    { preUpdate: true, deadlineMs: 57_500, reads: [5_000], outcome: "unknown" },
+    { preUpdate: true, deadlineMs: 57_499, reads: [], outcome: "unverified-budget" },
+    { preUpdate: false, deadlineMs: 60_000, reads: [5_000], outcome: "unknown" },
+  ])("first Scheduler snapshot: preUpdate=$preUpdate deadline=$deadlineMs", async ({ preUpdate, deadlineMs, reads, outcome }) => {
+    const h = harness({}, []);
+    const readCaps: number[] = [];
+    const endCaps: number[] = [];
+    // The Schedule PID lookup spends 1 s before admission. The inherited endpoint still needs its 3 s probe.
+    h.deps.scheduleServicePid = () => { h.clock.advance(1_000); return SCHEDULE_PID; };
+    h.deps.enumerate = cap => { readCaps.push(cap); h.clock.advance(6_500); return []; };
+    h.deps.endTask = cap => { endCaps.push(cap); return "not-running"; };
+    const result = await stopWindowsServiceChecked(h.deps, {
+      admission: { deadlineAt: h.clock.now + deadlineMs, budget: { orphanDiscovery: false, inheritedReceipts: 1 }, preUpdate },
+    });
+    expect(result).toMatchObject({ outcome, changed: false });
+    expect(readCaps).toEqual(reads);
+    expect(endCaps).toEqual(outcome === "stopped" ? [2_000] : []);
+  });
+
+  test.each([
+    { scheduler: "absent", winsw: "nonexistent", reused: false, reads: [5_000] },
+    { scheduler: "absent", winsw: "started", reused: false, reads: [5_000] },
+    { scheduler: "present", winsw: "nonexistent", reused: true, reads: [] },
+  ] as const)("pre-update snapshot selection: scheduler=$scheduler winsw=$winsw reused=$reused", async ({ scheduler, winsw, reused, reads }) => {
+    const readCaps: number[] = [];
+    const h = harness({
+      probeScheduler: () => ({ status: scheduler }),
+      probeWinsw: () => winsw,
+      enumerate: cap => { readCaps.push(cap); return []; },
+    }, []);
+    await stopWindowsServiceChecked(h.deps, {
+      admission: { deadlineAt: h.clock.now + 90_000, budget: { orphanDiscovery: false }, preUpdate: true },
+      ...(reused ? { bindSnapshot: [] } : {}),
+    });
+    expect(readCaps).toEqual([...reads]);
+  });
+
+  test("pre-update process-list access denial is final before any mutation", async () => {
+    const readCaps: number[] = [];
+    const h = harness({ enumerate: cap => { readCaps.push(cap); throw new WindowsSnapshotReadError("denied"); } });
+    const result = await stopWindowsServiceChecked(h.deps, {
+      admission: { deadlineAt: h.clock.now + 90_000, budget: { orphanDiscovery: false }, preUpdate: true },
+    });
+    expect(result).toMatchObject({ outcome: "denied", reason: "access-denied", changed: false });
+    expect(readCaps).toEqual([10_000]);
+    expect(mutations(h.calls)).toEqual([]);
+  });
+
+  test.each([
+    [new WindowsSnapshotReadError("denied"), "denied", "denied access"],
+    [new WindowsSnapshotReadError("timeout"), "unknown", "timed out"],
+    [new Error("unreadable"), "unknown", "could not be read"],
+  ] as const)("preserves the process table error %s before any stop", async (failure, outcome, detail) => {
+    const h = harness({ enumerate: () => { throw failure; } });
+    const result = await stopWindowsServiceChecked(h.deps);
+    expect(result.outcome).toBe(outcome);
+    expect(result.detail).toContain(detail);
+    expect(mutations(h.calls)).toEqual([]);
+  });
+
+  test("a task helper exception within its cap is a command failure", async () => {
+    const h = harness({ endTask: () => { throw new Error("spawn"); } });
+    expect((await stopWindowsServiceChecked(h.deps)).detail).toBe("the task end command failed");
   });
 
   test.each([false, true])("another user's path-only wrapper cannot veto the stop (registered=%s)", async registered => {

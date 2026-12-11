@@ -9,6 +9,12 @@ import {
   type ClaudeInterceptLifecycle,
 } from "./claude-intercept-lifecycle";
 import {
+  createClaudeRemoteTunnelSupervisor,
+  getClaudeRemoteTunnelSupervisor,
+  setClaudeRemoteTunnelSupervisor,
+  type ClaudeRemoteTunnelSupervisor,
+} from "../../claude/remote-tunnel";
+import {
   createLinkListenerLifecycle,
   linkListenerOwnsTarget,
   linkRouteAllowed,
@@ -33,11 +39,15 @@ export { LINK_INGRESS_HOSTNAME } from "./link-listener";
 import type { ServerIngress } from "./serve-options";
 import { linkHomeFeatures } from "../../remote/features";
 
+export { serveOnUnixSocket, unixServeOptions, unixSocketOnlyPathFor } from "./unix-socket-only";
+
 export interface OptionalListenerStartContext<T> {
   startProxy?: typeof import("../../claude/intercept/connect-proxy").startConnectProxy;
   config: OcxConfig;
   publicPort: number;
   requestedPort?: number;
+  /** Unix-socket-only serving: the hub link listener binds TCP, so it is never started. */
+  skipLinkListener?: boolean;
   maxRequestBodySize: number;
   dispatch: (req: Request, server: Server<T>) => Promise<Response>;
   /** The shared Responses WebSocket handler and the hub-link policy, for the link WebSocket. */
@@ -99,6 +109,7 @@ const loadChildOpsHost: ChildOpsHostLoader = async () => {
 export function createOptionalListenerSet<T>(linkDeps: LinkListenerDeps = {},
   childOps: { load?: ChildOpsHostLoader } = {}): OptionalListenerSet<T> {
   const claudeIntercept: ClaudeInterceptLifecycle<T> = createClaudeInterceptLifecycle<T>();
+  let remoteTunnelSupervisor: ClaudeRemoteTunnelSupervisor | null = null;
   const linkListener: LinkListenerLifecycle<T> = createLinkListenerLifecycle<T>(linkDeps);
   const localControl = createLocalControlListener<T>();
   let activeConfig: OcxConfig | undefined;
@@ -198,7 +209,7 @@ export function createOptionalListenerSet<T>(linkDeps: LinkListenerDeps = {},
     start(ctx) {
       activeConfig = ctx.config;
       localControl.start({ config: ctx.config, publicPort: ctx.publicPort, dispatch: ctx.dispatch });
-      linkListener.start({ dispatch: ctx.dispatch, maxRequestBodySize: ctx.maxRequestBodySize,
+      if (ctx.skipLinkListener !== true) linkListener.start({ dispatch: ctx.dispatch, maxRequestBodySize: ctx.maxRequestBodySize,
         connectionGeneration: linkId => supervisor.connectionGeneration?.(linkId),
         homeFeatures: () => linkHomeFeatures(activeConfig),
         ...(ctx.websocket && ctx.linkPolicy ? { responsesWebsocket: {
@@ -235,6 +246,17 @@ export function createOptionalListenerSet<T>(linkDeps: LinkListenerDeps = {},
         maxRequestBodySize: ctx.maxRequestBodySize,
         dispatch: ctx.dispatch,
       });
+      // Reverse SSH tunnels for host-less remote Claude 1P hosts: reap orphans and sync once
+      // the local intercept pair binds so remote forwards target the actual bound proxy port.
+      const supervisorRemote = createClaudeRemoteTunnelSupervisor({ reapOrphansOnCreate: true });
+      remoteTunnelSupervisor = supervisorRemote;
+      setClaudeRemoteTunnelSupervisor(supervisorRemote);
+      void claudeIntercept.ensure().then(outcome => {
+        if (outcome.ok && remoteTunnelSupervisor === supervisorRemote) {
+          const hosts = ctx.config.claudeCode?.remoteHosts ?? [];
+          if (hosts.length > 0) supervisorRemote.syncHosts(hosts, outcome.state.proxyPort);
+        }
+      }).catch(() => { /* degraded optional integration */ });
       // Last, after every listener started: JEV advisory quota follows the live config while serving.
       stopJevQuotaActivation = startJevQuotaActivation(ctx.config);
     },
@@ -266,6 +288,12 @@ export function createOptionalListenerSet<T>(linkDeps: LinkListenerDeps = {},
         try { await supervisorStop(); } catch (error) { failure ??= error; }
       }
       try { await linkListener.stop(); } catch (error) { failure ??= error; }
+      if (remoteTunnelSupervisor) {
+        const currentRemote = remoteTunnelSupervisor;
+        remoteTunnelSupervisor = null;
+        if (getClaudeRemoteTunnelSupervisor() === currentRemote) setClaudeRemoteTunnelSupervisor(null);
+        try { await currentRemote.stop(); } catch (error) { failure ??= error; }
+      }
       try { await claudeIntercept.stop(); } catch (error) { failure ??= error; }
       unregisterSupervisorAdmission?.();
       unregisterSupervisorAdmission = undefined;

@@ -32,6 +32,7 @@ const USAGE = `Usage:
       (quota-only mode requires consent for any paid target, including the first target)
       [--description <text|->]
       [--image-input <auto|disabled>] [--reasoning-effort-mode <strict|adaptive>]
+      [--context-window-policy <min|max|->]
       [--jev-effort-mode <decide|client>]
       [--decision-provider <provider|-> | --decision-model <route|->] [--decision-timeout <ms|->]
       [--decision-quota-signals <on|off|->] [--decision-quota-tiers <JSON|->]
@@ -46,7 +47,7 @@ const USAGE = `Usage:
       (one synthetic decision probe through the decision method; may spend a decision call)
   ocx combo discover [--query <text>] [--json]`;
 
-type ComboRow = Record<string, unknown> & { id?: string; model?: string; strategy?: string };
+type ComboRow = Record<string, unknown> & { id?: string; model?: string; strategy?: string; revision?: string };
 const STRATEGIES = ["failover", "round-robin", "random", "least-used", "reset-window", "jev"] as const;
 const isComboStrategy = (value: string): value is typeof STRATEGIES[number] => (STRATEGIES as readonly string[]).includes(value);
 // Combo writes print fixed messages instead of server text. When --targets kept a stored JEV
@@ -54,6 +55,7 @@ const isComboStrategy = (value: string): value is typeof STRATEGIES[number] => (
 const KEPT_JEV_REJECTED = "combo_targets_rejected_by_kept_jev";
 const KEPT_JEV_FIELDS = new Set(["targets", "decisionProvider", "decisionModel", "decisionTimeoutMs", "decisionQuotaSignals", "decisionQuotaTiers", "sessionPin"]);
 const SET_ERRORS = {
+  combo_revision_conflict: "The combo changed or the destination ID is already in use. Review the current combos with ocx combo list --json before retrying.",
   [KEPT_JEV_REJECTED]: "The selected target rejected the new targets or the kept jev settings. Without --strategy, --targets keeps the stored jev strategy with its decision method, quota policy and session pin, and the save checks the new targets together with them. Inspect the combo with ocx combo show <id> --json, then fix the targets or those settings, or pass --strategy to change the strategy.",
 };
 
@@ -109,7 +111,8 @@ async function set(argv: string[], deps: RuntimeApiDeps): Promise<number> {
   const additional = await prepareComboInput(args, deps);
   const targetsRaw = takeOption(args, "--targets");
   const parsedTargets = targetsRaw === undefined ? undefined : parseTargets(targetsRaw);
-  const renameFrom = takeOption(args, "--rename-from");
+  const renameFrom = takeOption(args, "--rename-from")?.trim();
+  if (renameFrom === "") throw new CliUsageError("--rename-from requires a nonblank combo ID", USAGE);
   const replacingTargets = parsedTargets !== undefined || additional.targets !== undefined;
   const strategyRaw = takeOption(args, "--strategy");
   if (strategyRaw !== undefined && !isComboStrategy(strategyRaw)) throw new CliUsageError("--strategy must be failover, round-robin, random, least-used, reset-window, or jev", USAGE);
@@ -197,6 +200,10 @@ async function set(argv: string[], deps: RuntimeApiDeps): Promise<number> {
   if (!replacingTargets && !existing) {
     throw new CliUsageError("--targets is required when creating a combo", USAGE);
   }
+  const ifRevision = existing?.revision;
+  if (ifRevision !== undefined && (typeof ifRevision !== "string" || !ifRevision)) {
+    throw new Error("Invalid combo revision");
+  }
   const strategy = strategyRaw ?? existing?.strategy ?? "failover";
   if (!isComboStrategy(strategy)) throw new CliUsageError(`combo ${renameFrom ?? id} has an unsupported stored strategy; pass --strategy`, USAGE);
   if (strategyRaw === undefined) requireStrategyFlags(strategy);
@@ -228,6 +235,7 @@ async function set(argv: string[], deps: RuntimeApiDeps): Promise<number> {
   }
   if (additional.imageInput !== undefined) combo.imageInput = additional.imageInput;
   if (additional.reasoningEffortMode !== undefined) combo.reasoningEffortMode = additional.reasoningEffortMode;
+  if (additional.contextWindowPolicy !== undefined) combo.contextWindowPolicy = additional.contextWindowPolicy;
   if (additional.jevEffortMode !== undefined) combo.jevEffortMode = additional.jevEffortMode;
   if (displayName !== undefined) combo.displayName = displayName === "-" ? "" : displayName;
   if (description !== undefined) combo.description = description === "-" ? "" : description;
@@ -266,7 +274,7 @@ async function set(argv: string[], deps: RuntimeApiDeps): Promise<number> {
   try {
     result = await runtimeRequest("/api/combos", {
       method: "PUT", redirect: "error",
-      body: serializeManagementJson({ id, combo, ...(renameFrom ? { renameFrom } : {}) }),
+      body: serializeManagementJson({ id, combo, ...(renameFrom ? { renameFrom } : {}), ifRevision }),
     }, deps);
   } catch (error) {
     const field = error instanceof RuntimeApiError && error.body !== null && typeof error.body === "object"

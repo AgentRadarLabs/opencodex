@@ -53,6 +53,10 @@ const originalResolve = resolver.resolveAdapter;
 const originalResolverModule = { ...resolver };
 let sentKeys: string[] = [];
 let rateLimited = false;
+// AGE-2689 N5: the adapter reports a failure that states no status, only message words.
+// "limited-first" fails whichever key is sent first (the active account) with 429-like words.
+let statuslessFailure: "unauthenticated" | "rate-limited-first" | undefined;
+let explicitRateLimitFirst = false;
 let holdDeadSend: (() => Promise<void>) | undefined;
 mock.module("../../src/server/adapter-resolve", () => ({ ...resolver,
   resolveAdapter(provider: OcxProviderConfig, cache?: "none" | "short" | "long") {
@@ -76,6 +80,19 @@ mock.module("../../src/server/adapter-resolve", () => ({ ...resolver,
           }
         } else {
           sentKeys.push(key);
+        }
+        if (statuslessFailure === "unauthenticated" && key === DEAD) {
+          emit({ type: "error", retryable: false, message: "Devin cloud error unauthenticated: invalid api key" });
+          return;
+        }
+        if (statuslessFailure === "rate-limited-first" && sentKeys.length === 1) {
+          emit({ type: "error", retryable: true, message: "Cognition chat failed: resource exhausted, rate limit exceeded, too many requests" });
+          return;
+        }
+        if (explicitRateLimitFirst && sentKeys.length === 1) {
+          emit({ type: "error", status: 429, errorType: "rate_limit_error", code: "resource_exhausted",
+            retryable: true, message: "Cognition chat failed (resource_exhausted)" });
+          return;
         }
         if (rateLimited) {
           emit({ type: "error", status: 429, errorType: "rate_limit_error", code: "resource_exhausted",
@@ -107,6 +124,8 @@ beforeEach(() => {
   clearGenericFailoverHealth();
   sentKeys = [];
   rateLimited = false;
+  statuslessFailure = undefined;
+  explicitRateLimitFirst = false;
   holdDeadSend = undefined;
   mintedIdentity = { [ROTATED]: { auth_uid: "uid-rotated", email: "rotated@example.com" } };
   mintCalls = 0;
@@ -553,6 +572,42 @@ test("a turn whose 401 lands after another turn already failed the account over 
   expect(secondBody).toContain("served by live");
   expect(account("revoked")?.needsReauth).toBe(true);
   expect(getAccountSet("devin")?.activeAccountId).toBe(account("spare")?.id);
+});
+
+test("AGE-2689 N5: unauthenticated words with no status do not refresh or fail over", async () => {
+  await saveDevin(LIVE, "spare");
+  await saveDevin(DEAD, "revoked");
+  statuslessFailure = "unauthenticated";
+
+  await (await run()).text();
+
+  // The same words with an explicit status 401 refresh and fail over (see the revoked-key test above).
+  expect(sentKeys).toEqual([DEAD]);
+  expect(account("revoked")?.needsReauth).not.toBe(true);
+  expect(getAccountSet("devin")?.activeAccountId).toBe(account("revoked")?.id);
+});
+
+test("AGE-2689 N5: rate-limit words with no status do not rotate to another account", async () => {
+  await saveDevin(DEAD, "spare");
+  await saveDevin(LIVE, "limited");
+  expect(getAccountSet("devin")?.activeAccountId).toBe(account("limited")?.id);
+  statuslessFailure = "rate-limited-first";
+
+  await (await run()).text();
+
+  expect(sentKeys).toEqual([LIVE]);
+});
+
+test("AGE-2689 N5: an explicit status 429 still rotates to the next account", async () => {
+  await saveDevin(DEAD, "spare");
+  await saveDevin(LIVE, "limited");
+  expect(getAccountSet("devin")?.activeAccountId).toBe(account("limited")?.id);
+  explicitRateLimitFirst = true;
+
+  await (await run()).text();
+
+  expect(sentKeys).toHaveLength(2);
+  expect(sentKeys[0]).toBe(LIVE);
 });
 
 test("a 429 is not treated as an authentication failure", async () => {

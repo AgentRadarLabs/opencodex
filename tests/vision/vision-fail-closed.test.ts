@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  IMAGE_NOT_SHOWN,
   describeImagesInPlace,
   setVisionDescriptionCache,
   stripImagesInPlace,
@@ -85,6 +86,42 @@ describe("vision fail-closed strip", () => {
     expect(rendered).toContain("could not be processed");
     expect(rendered).toContain("before terminal event");
     expect(rendered).not.toContain("partial caption");
+    expect(writes).toEqual([]);
+  });
+
+  test("an empty describe answers that the image could not be shown, with one sidecar call and nothing cached", async () => {
+    const writes: Array<[string, string]> = [];
+    setVisionDescriptionCache({ get: () => undefined, set: (key, value) => { writes.push([key, value]); }, clear: () => undefined });
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls += 1;
+      return new Response(
+        `data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", output: [] } })}\n\n`,
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    }) as typeof fetch;
+    const parsed = parsedWithImage();
+    const plan: VisionPlan = {
+      backend: "openai",
+      forwardSidecar: {
+        providerName: "openai",
+        provider: { adapter: "openai-responses", authMode: "forward", baseUrl: "https://vision.test/v1" },
+        accountMode: "direct",
+        authContext: { kind: "main", accountId: null },
+        headers: new Headers({ Authorization: "Bearer test" }),
+      },
+      settings: { model: "vision-model", reasoning: "low", timeoutMs: 5_000 },
+      maxDescriptionsPerTurn: 8,
+    };
+
+    await describeImagesInPlace(parsed, plan, new Headers({ Authorization: "Bearer test" }));
+
+    const user = parsed.context.messages.find(message => message.role === "user");
+    const parts = user?.content as { type: string; text?: string }[];
+    expect(parts.some(part => part.type === "image")).toBe(false);
+    expect(parts.some(part => part.type === "text" && part.text === IMAGE_NOT_SHOWN)).toBe(true);
+    expect(parts.some(part => part.type === "text" && part.text?.includes("Image content"))).toBe(false);
+    expect(calls).toBe(1);
     expect(writes).toEqual([]);
   });
 });

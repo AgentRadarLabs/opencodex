@@ -7,6 +7,7 @@ import { createAdapterTierMetadata, type AdapterTierMetadata } from "../provider
 import { ANTHROPIC_FAST_MODE_BETA, mergeAnthropicBetaHeader } from "../providers/anthropic-fast";
 import { createToolCallIdAllocator, type ToolCallIdAllocator } from "./tool-call-id";
 import { debugDroppedFrame } from "../lib/debug";
+import { reportResponseServedModel } from "../lib/response-served-model";
 import type {
   AdapterEvent,
   OcxAssistantMessage,
@@ -1077,10 +1078,11 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
       await normalizeAnthropicImages(messages, {
         tierBias: incoming?.imageTierBias ?? 0,
         abortSignal: incoming?.abortSignal,
+        stableHistory: provider.anthropicStableImageHistory === true,
       });
       // Anthropic rejects many-image requests (>20 images) carrying any image over
       // 2000px per side; see anthropic-image-guard.ts for the full limit policy.
-      enforceAnthropicImageLimits(messages);
+      enforceAnthropicImageLimits(messages, { stableHistory: provider.anthropicStableImageHistory === true });
       const converted = toolsToAnthropicFormat(parsed, toolNames);
       // A third-party Anthropic-compatible endpoint may not implement Anthropic's server tools.
       const tools = withAnthropicServerTools(converted, parsed, serverToolPlan.declared);
@@ -1366,6 +1368,9 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
           fastSpeed?.value ?? null,
         ),
       };
+      if (request.tierLog && fastSpeed?.value === "fast" && new URL(url).href === "https://api.anthropic.com/v1/messages") {
+        request.tierLog.outcome.firstPartyAnthropicFast = true;
+      }
       captureAnthropicRejectionPayloads(request, body, incoming?.translatorBudget);
       if (advisorCredential) hostedAdvisorCredentials.set(request, advisorCredential);
       return request;
@@ -1459,7 +1464,9 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
 
         switch (record.event || data.type) {
               case "message_start": {
-                const message = data.message as { usage?: unknown } | undefined;
+                const message = data.message as { usage?: unknown; model?: unknown } | undefined;
+                // The upstream's own model, for the request log. The log filters echoes and unknown ids.
+                reportResponseServedModel(response, message?.model);
                 pendingUsage = mergeAnthropicUsage(pendingUsage, message?.usage);
                 // Fast mode reports the speed actually served here (`usage.speed`).
                 observeAnthropicSpeed(message?.usage, tierMetadata);
@@ -1724,6 +1731,7 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
         }];
       }
       const json = parsed;
+      reportResponseServedModel(response, json.model);
       const responseBytes = Buffer.byteLength(JSON.stringify(json), "utf8");
       budget.chargeRetained(responseBytes, { kind: "retained_collectors" });
       try {

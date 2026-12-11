@@ -1062,7 +1062,7 @@
       "scripts/ci/docker-smoke.ts": "4eea7637d8658156feeaa356c0c3086c00d75fa5",
       "scripts/ci/test-durations.tsv": "a07f90e6098082e1452ea5cc075c801271321eca",
       "scripts/ci/test-durations.windows.tsv": "523cef871c3e17fc0344c98fb15eef79feb04c84",
-      "scripts/test.ts": "04dd7889cf820008f11550c410bb21a1ab19396d",
+      "scripts/test.ts": "710cdf29b045870680aef535d9a086869eac590e",
       "scripts/lib/test-runner-bun.ts": "8763806104a851dbdefeea8cffe8d7dd8d1c8da1",
       "scripts/test-temp-lock.ts": "ee83fb254b728de119028f52b9894bf52d7aea15",
       "scripts/git-repository-env.ts": "267950490fffb4c48d9adb90bdcf5a873733b324",

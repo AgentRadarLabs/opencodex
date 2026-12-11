@@ -9,6 +9,7 @@
  * - 다른 대안 대신 이 방식을 선택한 이유: GUI/CLI의 검증 규칙이 갈라지지 않고 fallback port도 안전하게 찾는다.
  * - 장점, 단점 및 영향: 동작 일관성이 높아지는 대신 live 관리 명령은 실행 중인 proxy가 필요하다.
  */
+import { selfFetch } from "../server/index/unix-socket-only";
 import { findLiveProxy, probeHostname, type LivenessIo, type LiveProxy } from "../server/proxy-liveness";
 import { runningProxyUpdateHeaders } from "../oauth/login-cli";
 import { terminalSafeText } from "../lib/terminal-safe-text";
@@ -191,7 +192,9 @@ export async function runtimeRequest<T = unknown>(
   path: string,
   init: RequestInit = {},
   deps: RuntimeApiDeps = {},
+  options: { readTimeoutMs?: number } = {},
 ): Promise<T> {
+  if (options.readTimeoutMs !== undefined && (init.method ?? "GET").toUpperCase() !== "GET") throw new Error("A read deadline requires GET");
   let baseUrl: string;
   try {
     baseUrl = await runtimeBaseUrl(deps);
@@ -213,18 +216,28 @@ export async function runtimeRequest<T = unknown>(
   }
   const headers = runningProxyUpdateHeaders();
   for (const [key, value] of new Headers(init.headers).entries()) headers.set(key, value);
-  const fetchImpl = deps.fetchImpl ?? fetch;
+  const fetchImpl = deps.fetchImpl ?? selfFetch; // AGE-6145: admin token goes over the unix socket in unix-socket-only mode
+  const deadline = options.readTimeoutMs === undefined ? undefined : AbortSignal.timeout(options.readTimeoutMs);
+  const signal = deadline && init.signal ? AbortSignal.any([init.signal, deadline]) : deadline ?? init.signal;
   let response: Response;
+  let text: string;
+  let receivedHeaders = false;
   try {
-    response = await fetchImpl(`${baseUrl}${path.startsWith("/") ? path : `/${path}`}`, { ...init, headers });
+    response = await fetchImpl(`${baseUrl}${path.startsWith("/") ? path : `/${path}`}`, { ...init, headers, signal });
+    receivedHeaders = true;
+    text = await response.text();
   } catch (error) {
+    if (init.signal?.aborted && signal?.reason === init.signal.reason) throw init.signal.reason;
+    if (deadline?.aborted && signal?.reason === deadline.reason) {
+      throw new RuntimeApiError(`Management read timed out after ${options.readTimeoutMs} ms. Check \`ocx status\`.`, 503, null);
+    }
+    if (receivedHeaders) throw error;
     throw new RuntimeApiError(
       `Management API is unreachable: ${error instanceof Error ? error.message : String(error)}`,
       503,
       null,
     );
   }
-  const text = await response.text();
   let body: unknown = null;
   if (text) {
     try { body = JSON.parse(text); }

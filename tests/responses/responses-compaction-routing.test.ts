@@ -64,6 +64,22 @@ afterEach(async () => {
   }
 });
 
+test.each([undefined, { sourceModel: "gw/original" }])("compact preserves the selector on a model denial (%j)", async (compactionRoutingOverride) => {
+  const log: RequestLogContext = { model: "", provider: "" };
+  const response = await handleResponsesCompact(
+    compactionRequest({ model: "gw/some-model", input: [] }),
+    { ...keyProviderConfig(), deniedModels: ["gw/some-model"] },
+    log,
+    undefined,
+    undefined,
+    { compactionRoutingOverride },
+  );
+  const model = compactionRoutingOverride?.sourceModel ?? "gw/some-model";
+  expect(response.status).toBe(403);
+  expect(await response.json()).toMatchObject({ error: { type: "model_denied", code: "model_denied", model } });
+  expect(log.requestedModel).toBe(model);
+});
+
 describe("supportsNativeResponsesCompactEndpoint (#422)", () => {
   const canonicalForward = {
     adapter: "openai-responses",
@@ -599,9 +615,12 @@ describe("routed compaction for key-mode openai-responses (#422)", () => {
       });
     }) as typeof fetch;
 
+    const config = keyProviderConfig({ adapter: "openai-chat" });
+    const marker = "extra chat summary instructions";
+    config.compactionAdditionalInstructions = marker;
     const res = await handleResponses(
       compactionRequest(baseCompactionBody({ text: { format: { type: "json_object" } } })),
-      keyProviderConfig({ adapter: "openai-chat" }),
+      config,
       { model: "", provider: "" },
     );
 
@@ -609,6 +628,7 @@ describe("routed compaction for key-mode openai-responses (#422)", () => {
     // The compaction turn is a prose summary; the caller's structured-output request must not
     // constrain it (core.ts routedCompaction deletes options.textFormat).
     expect(bodies[0]!.response_format).toBeUndefined();
+    expect(JSON.stringify(bodies[0]!.messages).split(marker)).toHaveLength(2);
     const json = await res.json() as { output?: Array<{ type?: string }> };
     expect((json.output ?? []).filter(item => item.type === "compaction").length).toBe(1);
   });

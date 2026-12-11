@@ -203,7 +203,7 @@ import {
 } from "../lib/local-management-attestation";
 import { createReadinessGate, type ReadinessGate } from "./readiness";
 import { createServeOptions, type ServerIngress } from "./index/serve-options";
-import { createOptionalListenerSet, LINK_INGRESS_HOSTNAME } from "./index/optional-listeners";
+import { createOptionalListenerSet, LINK_INGRESS_HOSTNAME, serveOnUnixSocket, unixServeOptions, unixSocketOnlyPathFor } from "./index/optional-listeners";
 import { matchVideoRoute } from "../lib/video-routes";
 import { createPackageTreeIntegrityGuardForServer } from "./index/package-tree-guard";
 import { inspectStartupOwnership, logProxyEndpoints, resolveInboundBodyLimitWithWarning, setStartupCacheInvalidationWrite, warnAgentTaskRecoveryStartup, warnPlaintextV2AgentMessagesStartup, type StartServerDeps } from "./index/startup-warnings";
@@ -350,7 +350,7 @@ function startServerWithSpendLedgerOwner(port: number | undefined, deps: StartSe
   // fixed: the kernel loopback bind is the trust boundary that permits Tailscale identity headers.
   const managementIngress = config.runtimeRole === "hub" ? config.hub?.managementIngress : undefined;
   const managementIngressPort = managementIngress?.enabled ? managementIngress.port : null;
-
+  const unixSocketPath = unixSocketOnlyPathFor(config); // AGE-6145: validated before any bind; serves only on the socket
   /**
    * Which listener a request arrived on, expressed as the only thing that differs: the bind
    * address the auth and CORS decisions should see.
@@ -688,7 +688,7 @@ function startServerWithSpendLedgerOwner(port: number | undefined, deps: StartSe
       get remoteWorkspaceStopping() { return remoteWorkspaceStopping; },
     });
 
-    server = spendLedgerLifecycle.track(Bun.serve<WsData>({ ...serveOptions, port: listenPort, hostname: bindHost }));
+    if (unixSocketPath !== undefined) server = spendLedgerLifecycle.track(serveOnUnixSocket(unixSocketPath, unix => Bun.serve<WsData>(unixServeOptions<WsData>(serveOptions, unix)))); else server = spendLedgerLifecycle.track(Bun.serve<WsData>({ ...serveOptions, port: listenPort, hostname: bindHost }));
     // Both binds are one startup transaction (#1102). If the loopback bind fails after the
     // public one succeeded, leaving the public listener up would strand it: the CLI's port
     // retry would read the failure as a public-port conflict and pick a different port,
@@ -731,7 +731,7 @@ function startServerWithSpendLedgerOwner(port: number | undefined, deps: StartSe
       }
     }
     configureInboundBodyBudget(config.maxConcurrentInboundBodyBytes);
-    optionalListeners.start({ config, publicPort: server.port ?? listenPort, requestedPort: listenPort, startProxy: deps.startClaudeInterceptProxy,
+    optionalListeners.start({ config, publicPort: server.port ?? listenPort, requestedPort: unixSocketPath !== undefined ? 0 : listenPort, skipLinkListener: unixSocketPath !== undefined, startProxy: deps.startClaudeInterceptProxy,
       maxRequestBodySize: inboundBodyLimitBytes, dispatch: (req, requestServer) => serveOptions.fetch(req, requestServer), websocket: serveOptions.websocket, linkPolicy });
   } catch (error) {
     unregisterQuotaAutoRefresh?.();

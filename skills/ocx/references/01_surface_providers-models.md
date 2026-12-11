@@ -8,7 +8,7 @@
 Use these declarations to choose a task, then check its flags and authority before execution.
 Non-mutating probes may still contact providers, consume quota or refresh caches.
 
-Declared capabilities: 54.
+Declared capabilities: 55.
 
 ### `ocx models price`
 
@@ -302,6 +302,22 @@ State-changing: no. JSON mode: `payload`.
 | `--json` | boolean | Emit the quota report. |
 
 - Reads quota observations without changing operator settings. Cache misses may probe upstream even without --refresh; --refresh bypasses the cache and updates observations. This GET is not the POST account-refresh operation.
+
+### `ocx provider daybreak-models`
+
+Usage: `ocx provider daybreak-models [--json]`
+
+List concrete models confirmed for Daybreak Blue by eligible Codex login accounts.
+
+State-changing: no. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| GET | `/api/providers/daybreak-models` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit the confirmed model IDs as JSON. |
 
 ### `ocx provider presets`
 
@@ -756,7 +772,7 @@ State-changing: no. JSON mode: `payload`.
 
 ### `ocx models shadow set`
 
-Usage: `ocx models shadow set [model|-] [--enabled <on|off>] [--json]`
+Usage: `ocx models shadow set [model|-] [--enabled <on|off>] [--follow-conversation <provider=model,...|off>] [--json]`
 
 Set the shadow-call model or enabled state.
 
@@ -769,9 +785,11 @@ State-changing: yes. JSON mode: `payload`.
 | Flag | Value | Meaning |
 |---|---|---|
 | `--enabled` | string | on or off; takes a value. |
+| `--follow-conversation` | string | provider=model pairs, or off; takes a value. |
 | `--json` | boolean | Emit the settings receipt. |
 
-- At least a model or --enabled is required; - clears the model with an empty string. Enabling shadow calls can cause subsequent inference calls.
+- At least a model, --enabled or --follow-conversation is required; - clears the model with an empty string. Enabling shadow calls can cause subsequent inference calls.
+- --follow-conversation sends a helper call to the model mapped to the provider of its conversation's last ordinary turn; unknown conversations keep the fixed model.
 
 ### `ocx models auto-review status`
 

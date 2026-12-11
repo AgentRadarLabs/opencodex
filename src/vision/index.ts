@@ -184,8 +184,12 @@ interface ImageJob {
   contextText: string;
 }
 
+/** What the main model reads for an image whose describe answered no text: never an empty description block. */
+export const IMAGE_NOT_SHOWN = "This image could not be shown.";
+
 /** Render one describe outcome as the replacement text part (clamped to the per-image budget). */
 function renderDescription(out: { text: string; error?: string }): OcxTextContent {
+  if (!out.error && !out.text.trim()) return { type: "text", text: IMAGE_NOT_SHOWN };
   return {
     type: "text",
     text: out.error

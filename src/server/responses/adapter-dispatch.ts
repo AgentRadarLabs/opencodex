@@ -107,12 +107,12 @@ import {
 import { createAnthropicThinkingRecovery } from "./anthropic-thinking-recovery";
 import { shouldAttemptImageTierRetry } from "../image-retry";
 import { isTransientConsoleGoUploadRejection } from "../../providers/opencode-zen-rate-limit";
-import { formatAdapterUpstreamFailure } from "./adapter-failure-message";
+import { formatAdapterUpstreamFailure, openRouterFreeEndpointUnavailable } from "./adapter-failure-message";
 import { consumeComboFailure, readQuotaRefusal, recordGenericAccountRefusal } from "./core-combo-failure";
 import { streamingContextOverflowResponse, jsonContextOverflowResponse, lateAttributionLimitResponse } from "./context-overflow";
 import { OllamaLateAttributionBudgetError } from "../../adapters/ollama-native";
 import { isFixedCodexAccount } from "./core-codex-account";
-import { recordSubagentQuotaFailureForThreadSpawn } from "../../codex/subagent-model-fallback";
+import { recordSubagentQuotaFailureForThreadSpawn, subagentQuotaFailureEvidence } from "../../codex/subagent-model-fallback";
 import { CYBER_POLICY_ERROR_CODE } from "../../lib/errors";
 import { resolveClientRetryAfter } from "../../lib/retry-after";
 import { cancelBodyOnAbort } from "../../lib/abort";
@@ -1927,9 +1927,7 @@ export async function prepareAdapterExchange(
         recordSubagentQuotaFailureForThreadSpawn(
           req.headers,
           subagentQuotaFailureModel,
-          upstreamResponse.status === 429 || upstreamResponse.status === 402
-            ? upstreamResponse.status
-            : `Provider error ${upstreamResponse.status}: ${redactSecretString(errorText.slice(0, 500))}`,
+          subagentQuotaFailureEvidence(upstreamResponse.status, redactSecretString(errorText.slice(0, 500))),
           config,
           requestState.subagentFallbackAccountId,
         );
@@ -1963,7 +1961,7 @@ export async function prepareAdapterExchange(
           includeDefault: !(transportState.anthropicPoolAccountId && classifyAnthropic429(upstreamResponse.headers) === "request-scoped-unknown"),
         });
       return carryPolicyCandidateRefusal(upstreamResponse, formatUpstreamFailureResponse(upstreamResponse, normalized.code,
-        upstreamResponse.status,
+        openRouterFreeEndpointUnavailable(upstreamResponse.status, errorText, inboundWire, route) ? 529 : upstreamResponse.status,
         normalized.cyberPolicy ? (normalized.type ?? CYBER_POLICY_ERROR_CODE) : "upstream_error",
         message,
         {

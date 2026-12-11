@@ -70,7 +70,6 @@ import { effectiveModelAliases } from "../../providers/default-aliases";
 import { routedSlug, slugEquals, slugEquivalenceKey, slugsEquivalent } from "../../providers/slug-codec";
 import { CODEX_GPT5_IDENTITY_LINE } from "../../adapters/identity";
 import { filterCursorConfiguredModelsByLiveDiscovery } from "../../adapters/cursor/discovery";
-import { fetchCursorUsableModels } from "../../adapters/cursor/live-models";
 import { cursorLiveRosterScope, recordLiveCursorClaudeModels, recordLiveCursorMaxModeModels } from "../../adapters/cursor/catalog";
 import { discoverQoderModels, markQoderDiscoveryCommitted, qoderDiscoveryJoinable, uncommittedQoderDiscovery } from "../../adapters/qoder/live-models";
 import { resolveQoderProfile } from "../../adapters/qoder/profiles";
@@ -121,7 +120,7 @@ import {
 import { applyConfiguredHeadersLast, fetchOllamaShowEnrichment, ollamaShowEnrichable } from "../../providers/ollama-show";
 import upstreamModelsSnapshot from "../data/upstream-models.json";
 import { createAdmissionGate, ResourceAdmissionError, type AdmissionMetrics } from "../../lib/admission";
-import { CODEX_CUSTOM_MODEL_CATALOG_KIND, JAWCODE_CATALOG_AUGMENT_PROVIDERS, catalogModelSlug, shouldExposeRoutedModel } from "./parsing";
+import { CODEX_CUSTOM_MODEL_CATALOG_KIND, JAWCODE_CATALOG_AUGMENT_PROVIDERS, catalogModelSlug, isOpenAiResponsesCatalogModel, shouldExposeRoutedModel } from "./parsing";
 import type { CatalogModel } from "./parsing";
 import { disabledNativeSlugs, hasComboTargets, hasNativeOpenAiCapabilityMetadata, NATIVE_GPT56_MAX_INPUT_TOKENS, nativeContextLimits, nativeOpenAiCapabilityDisplayName, nativeDefaultReasoningEffort, nativeInputModalities, nativeOpenAiAutoCompactTokenLimit, nativeOpenAiContextWindow, nativeOpenAiMaxInputTokens, nativeOpenAiMaxOutputTokens, nativeOpenAiSlugs, nativeParallelToolCalls, nativeReasoningEfforts } from "./metadata";
 import { deriveComboCatalogModel, normalizedOpenAiApiSignature, openAiApiCollisionWarnings, replaceLastComboCatalogOmissions, warnUncataloguedComboOnce } from "./aggregation";
@@ -347,17 +346,20 @@ async function fetchProviderModelsUncached(
     if (fresh) return observed(project(fresh), "authoritative");
     if (!isModelsFetchCoolingDown(name, undefined, undefined, authority)) {
       const { discoverAgyModels } = await import("../../adapters/agy-acp/live-models");
-      const discovered = await discoverAgyModels(metadataConfigDir, selection);
+      const live = await discoverAgyModels(metadataConfigDir, selection, {
+        proxy: prov.proxy,
+        noProxy: prov.noProxy,
+      });
       if (agyCatalogSelection(metadataConfigDir)?.authority !== authority) return observed(configured, "degraded", false);
-      if (discovered.length) {
-        const rows = discovered.map(model => ({ ...model, provider: name }));
+      if (live.ok) {
+        const rows = live.models.map(model => ({ ...model, provider: name }));
         if (!publishCache(rows, authority)) return supersededSuccess(project(rows));
         markProviderDiscoveryOk(name, rows.length);
         return observed(project(rows), "authoritative");
       }
       if (claimPublication()) {
         markModelsFetchFailure(name, undefined, authority);
-        markProviderDiscoveryFailed(name, { reason: "invalid_response" });
+        markProviderDiscoveryFailed(name, { reason: live.reason });
       }
     }
     return observed(project(getStaleCached(name, authority) ?? configured), "degraded");
@@ -710,6 +712,7 @@ async function fetchProviderModelsUncached(
       );
     }
     const cursorFetch = (prov as OcxProviderConfig & { fetch?: typeof globalThis.fetch }).fetch;
+    const { fetchCursorUsableModels } = await import("../../adapters/cursor/live-models");
     const liveResult = await fetchCursorUsableModels({
       apiKey,
       baseUrl: prov.baseUrl,
@@ -1006,7 +1009,10 @@ async function fetchProviderModelsUncached(
         `[opencodex] Provider model discovery for "${name}" skipped ${skippedInvalidRows} invalid of ${extracted.rawCount} rows (modelDiscovery.skipInvalidRows) [status=${res.status}, urlClass=${urlClass}].`,
       );
     }
-    const items = extracted.items;
+    // Registry membership limits live rows only (read here, so static and forward gathers never
+    // touch it); an explicit models or retainModels id still reaches the retained-row merge.
+    const apiRegistryIds = captured.policy.trustedOpenAiApi.models;
+    const items = apiRegistryIds ? extracted.items.filter(item => isOpenAiResponsesCatalogModel(item.id)) : extracted.items;
     // Ollama Cloud enrichment: /v1/models carries no per-model context or capability metadata,
     // so a newly announced id would otherwise publish generic defaults. /api/show fills that
     // per model, fail-soft, bounded, and cached with this gather's result. Explicit configured

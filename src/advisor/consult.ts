@@ -19,6 +19,8 @@
  */
 import type { OcxConfig } from "../types";
 import { localInferenceDestination, selfFetchAdmissionToken, type LocalInferenceDestination } from "../lib/local-destinations";
+import { selfFetch } from "../server/index/unix-socket-only";
+
 import { cancelBodyOnAbort } from "../lib/abort";
 import { advisorBackoffMs } from "./failure-backoff";
 import { sidecarEnter } from "../lib/sidecar-tracker";
@@ -299,7 +301,7 @@ export async function consultAdvisor(
   try {
     policyRegistration = registerAdvisorAdmissionPolicy(admissionPolicy ?? captureAdmissionPolicy(config, undefined, admissionScope), linkedSignal.signal);
     headers[ADVISOR_ADMISSION_POLICY_HEADER] = policyRegistration.token;
-    const res = await fetch(`${baseUrlOverride ?? advisorBaseUrl(config)}/v1/chat/completions`, {
+    const res = await selfFetch(`${baseUrlOverride ?? advisorBaseUrl(config)}/v1/chat/completions`, {
       method: "POST",
       headers,
       body: JSON.stringify(requestBody),

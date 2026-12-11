@@ -153,6 +153,22 @@ import {
 
 export const PROVIDER_REGISTRY_EXTENDED: readonly ProviderRegistryEntry[] = [
   {
+    id: "opendesign-go",
+    label: "OpenDesign Go",
+    adapter: "openai-chat",
+    baseUrl: "https://amr-link.open-design.ai/v1",
+    authKind: "key",
+    dashboardUrl: "https://go.open-design.ai/",
+    liveModels: true,
+    preserveCustomDestination: true,
+    defaultModel: "deepseek-v4.1-flash",
+    // Catalog access is workspace-scoped; do not seed models absent from the supplied key.
+    // No provider-wide reasoning effort contract is assumed from model names alone.
+    reasoningEfforts: [],
+    modelDiscovery: { path: "models", maxResponseBytes: 256 * 1024, maxModels: 256 },
+    note: "OpenDesign Go subscription with a workspace API key. Models and usage limits depend on the workspace plan. Setup: https://open-design.ai/help/cloud-api/.",
+  },
+  {
     // Verified 2026-09-21: docs.typesafe.ai/introduction/quickstart and /api document the fixed
     // endpoint, Bearer auth, jev-latest, and TYPESAFE_API_KEY; typesafe.ai/legal/mca permits API integration.
     id: "jev",
@@ -1114,6 +1130,9 @@ export const PROVIDER_REGISTRY_EXTENDED: readonly ProviderRegistryEntry[] = [
   {
     id: "mistral", label: "Mistral", baseUrl: "https://api.mistral.ai/v1", adapter: "openai-chat", authKind: "key",
     dashboardUrl: "https://console.mistral.ai/api-keys", defaultModel: "codestral-latest", promptCacheKey: true,
+    // Static seed only (liveModels is left unset, so live discovery still runs): the four vendor
+    // aliases the product lists, all present in the vendored model metadata. defaultModel is unchanged.
+    models: ["codestral-latest", "mistral-large-latest", "mistral-medium-latest", "mistral-small-latest"],
     foldDeveloperRoleToSystem: true,
     // Native text-only input enrolls this model in the existing vision sidecar.
     modelInputModalities: { "zai-glm-5-3": ["text"] },
@@ -1972,9 +1991,9 @@ export const PROVIDER_REGISTRY_EXTENDED: readonly ProviderRegistryEntry[] = [
       "claude-opus-5-5": 1_000_000,
       "claude-sonnet-5-5": 1_000_000,
     },
-    // ACP prompts carry text only; client function tools are not offered to the model.
-    inputModalities: ["text"],
+    // ACP prompts carry inline image blocks when the session advertises promptCapabilities.image.
+    inputModalities: ["text", "image"],
     reasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
-    note: "Drives the official Antigravity CLI (`agy acp`, 1.5.3 or newer) as a local child process over the Agent Client Protocol. The CLI owns its Google sign-in (`agy acp --login`); OpenCodex never reads or stores it, so no key or account belongs on this row. Google permits this only for interactive, user-directed use: OpenCodex refuses subagent, spawned-thread and Codex memory turns, combo members and decision calls, subagent-fallback routing and requests classified as remote from the observed connection. An undeclared loopback relay that forwards no recognized forwarding headers can appear local. On the public listener, declare a reverse proxy in dashboardTrustedProxy or keep this port out of the relay. OpenCodex serves Gemini and Claude models only. Use a Gemini API key or Vertex AI for programmatic or shared workloads. Each turn runs in an empty private workspace with `--sandbox`, every permission request is refused, and client tools are not offered; allow rules in your own agy settings still apply.",
+    note: "Drives the official Antigravity CLI (`agy acp`, 1.5.3 or newer) as a local child process over the Agent Client Protocol. The CLI owns its Google sign-in (`agy acp --login`); OpenCodex never reads or stores it, so no key or account belongs on this row. Google permits this only for interactive, user-directed use: OpenCodex refuses subagent, spawned-thread and Codex memory turns, combo members and decision calls, subagent-fallback routing and requests classified as remote from the observed connection. An undeclared loopback relay that forwards no recognized forwarding headers can appear local. On the public listener, declare a reverse proxy in dashboardTrustedProxy or keep this port out of the relay. OpenCodex serves Gemini and Claude models only. Use a Gemini API key or Vertex AI for programmatic or shared workloads. Each turn runs in an empty private workspace with `--sandbox` and refuses every CLI permission request; host client tools are relayed through the capture-only MCP helper, inline image attachments require ACP image capability, and allow rules in your own agy settings still apply.",
   },
 ];

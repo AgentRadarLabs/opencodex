@@ -234,6 +234,7 @@ describe("start and ensure journal ownership (#1230)", () => {
           maybeShowUpdatePrompt: async () => {},
           bindAndPublishStartOwnership: async deps => deps.bind(),
           chooseListenPort: () => { throw new Error("sibling reached bind"); },
+          unixSocketOnlyPath: () => undefined,
           codexAutoStartEnabled: () => false,
         };
         const commands = new Function(...Object.keys(deps), ${JSON.stringify(executable)} + "; return { handleStart, handleEnsure };")(...Object.values(deps));

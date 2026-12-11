@@ -11,7 +11,6 @@ import { createCodeBuddyAdapter } from "./codebuddy/adapter";
 import { createQoderAdapter } from "./qoder/adapter";
 import { createStepCliAdapter } from "./step-cli/adapter";
 import { createCommandCodeAdapter } from "./command-code";
-import { createCursorAdapter } from "./cursor";
 import { createDevinAdapter } from "./devin";
 import { createGoogleAdapter } from "./google";
 import { createKiroAdapter } from "./kiro";
@@ -143,7 +142,9 @@ export const ADAPTER_REGISTRY = {
   cursor: {
     wire: "cursor",
     mutation: "codex-owned-with-gated-native-fallback",
-    create: (provider: OcxProviderConfig, _context: AdapterFactoryContext) => createCursorAdapter(provider),
+    // Loaded on first cursor use: pulls @bufbuild/protobuf and the MCP SDK, which no other adapter needs.
+    create: (provider: OcxProviderConfig, _context: AdapterFactoryContext) =>
+      (require("./cursor") as typeof import("./cursor")).createCursorAdapter(provider),
   },
   devin: {
     wire: "devin",
