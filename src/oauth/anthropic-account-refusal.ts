@@ -163,6 +163,9 @@ export async function rotateAnthropicAccountOnResponseForInstance(
     if (!marked || configuredAnthropicInstance(options.config, instance) !== instance
       || !anthropicPhysicalSendOwnershipIsCurrent(sent)) return null;
     routing.clearAnthropicSessionAffinityForAccount(sent.accountId);
+    // AgentRadar (.31 on 2.65): a revoked token marks its account for sign-in, and the request keeps its 401;
+    // it is never resent on another account (no account switch: that burns the prompt cache and quota).
+    if (process.env.OPENCODEX_AGENTRADAR === "1") return null;
     if (!options.canRetry || options.signal?.aborted) return null;
     const decision = options.currentDecision ? options.currentDecision() : options.decision ?? null;
     return pickAlternateAnthropicAccount(options.config, sent.accountId, Date.now(), decision, options.model, options.excludedAccountIds);
