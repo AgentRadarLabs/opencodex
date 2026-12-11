@@ -1,4 +1,5 @@
 # ============================================================================
+# probe: run the full lanes on main code (AGE-6533, do not merge)
 # CI POLICY (maintainer decision — do not change in a contributor PR)
 #  * Pull requests run ONLY the fast Ubuntu subset (default: gates + `test changed`).
 #  * Full cross-platform (macOS/Windows) CI runs ONLY via manual
