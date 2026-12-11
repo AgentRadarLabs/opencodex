@@ -90,6 +90,14 @@ const GEMINI_37_FLASH: Cost4 = { input: 0.75, output: 3.75, cacheRead: 0.075, ca
 // rising to $1.50 / $7.50 on 2027-01-01. A SEPARATE constant on purpose: equal today, but
 // aliasing them would silently drag 3.8 along if 3.7's row is ever re-verified differently.
 const GEMINI_38_FLASH: Cost4 = { input: 0.75, output: 3.75, cacheRead: 0.075, cacheWrite: 0 };
+// Gemini 4 Hydrogen and Neon standard paid Gemini API rates; Carbon list rate $4 in / $20 out /
+// $0.20 cached per 1M from 2026-12-01 (the $2 / $10 introductory rate through 2026-11-30 is a
+// time-boxed promo and is not baked in). Implicit caching only, so no cache-write price.
+// Separate constants on purpose: one model's re-verification must not drag the others.
+const GEMINI_4_HYDROGEN: Cost4 = { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0 };
+const GEMINI_4_NEON: Cost4 = { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 0 };
+const GEMINI_4_CARBON: Cost4 = { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0 };
+const GEMINI_4_CARBON_PRICING = "https://ai.google.dev/gemini-api/docs/pricing#gemini-4-carbon (2026-11-26); list rate 4/20 (0.20 cached) from 2026-12-01; the 2/10 (0.10 cached) introductory rate through 2026-11-30 is a time-boxed promo, not baked in; cacheWrite=0: implicit caching only";
 const MINIMAX_M21_HIGHSPEED: Cost4 = { input: 0.6, output: 2.4, cacheRead: 0.03, cacheWrite: 0.375 };
 const KIMI_K3: Cost4 = { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3 };
 const KIMI_K27_CODE: Cost4 = { input: 0.95, output: 4, cacheRead: 0.19, cacheWrite: 0.95 };
@@ -371,6 +379,9 @@ export const EXPECTED_PRICE_OVERLAYS: readonly ExpectedPriceOverlay[] = [
   // Developer API row: the price IS published for this surface, so `verified`.
   { provider: "google", modelId: "gemini-3.7-flash", cost4: GEMINI_37_FLASH, source: GEMINI_37_PRICING, verifiedAt: "2026-08-14", status: "verified" },
   { provider: "google", modelId: "gemini-3.8-flash", cost4: GEMINI_38_FLASH, source: GEMINI_38_PRICING, verifiedAt: "2026-09-03", status: "verified" },
+  { provider: "google", modelId: "gemini-4-hydrogen", cost4: GEMINI_4_HYDROGEN, source: "https://ai.google.dev/gemini-api/docs/pricing#gemini-4-hydrogen (Standard paid tier)", verifiedAt: "2026-11-19", status: "verified" },
+  { provider: "google", modelId: "gemini-4-neon", cost4: GEMINI_4_NEON, source: "https://ai.google.dev/gemini-api/docs/pricing#gemini-4-neon (Standard paid tier)", verifiedAt: "2026-11-19", status: "verified" },
+  { provider: "google", modelId: "gemini-4-carbon", cost4: GEMINI_4_CARBON, source: GEMINI_4_CARBON_PRICING, verifiedAt: "2026-11-26", status: "verified" },
   { provider: "google-antigravity", modelId: "gemini-3.1-pro-preview", cost4: GEMINI_31_PRO, source: GEMINI_PRICING, verifiedAt: "2026-07-20", status: "verified" },
   // Antigravity-bundled third-party models — derived from the underlying vendor's
   // official API price (Antigravity itself bills via subscription quota).

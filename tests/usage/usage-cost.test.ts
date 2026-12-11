@@ -418,8 +418,8 @@ describe("resolveMatchedPrice", () => {
     }
   });
 
-  test("16. shipped overlay membership: 151 keys, including canonical Fable 5.1, Opus 5, Opus 5.5, OpenCode Go and compatibility prices", () => {
-    expect(EXPECTED_PRICE_OVERLAYS.length).toBe(151);
+  test("16. shipped overlay membership: 154 keys, including canonical Fable 5.1, Opus 5, Opus 5.5, OpenCode Go and compatibility prices", () => {
+    expect(EXPECTED_PRICE_OVERLAYS.length).toBe(154);
     expect(EXPECTED_PRICE_OVERLAYS.some(row => row.status === "unverified")).toBe(false);
     const keys = new Set(EXPECTED_PRICE_OVERLAYS.map(row => `${row.provider}/${row.modelId}`));
     for (const expected of [
@@ -462,6 +462,9 @@ describe("resolveMatchedPrice", () => {
       "meta-muse/muse-spark-1.3-contributor",
       "google-antigravity/gemini-3.8-flash-high",
       "google/gemini-3.8-flash",
+      "google/gemini-4-hydrogen",
+      "google/gemini-4-neon",
+      "google/gemini-4-carbon",
       "google-antigravity/gemini-3.1-pro-low",
       "google-antigravity/gemini-3.1-pro-high",
       "google-antigravity/gemini-pro-agent",
@@ -587,6 +590,13 @@ describe("resolveMatchedPrice", () => {
       cost4: { input: 1.5, output: 7.5, cacheRead: 0.15, cacheWrite: 0 },
       status: "verified",
     });
+    for (const [modelId, cost4] of [
+      ["gemini-4-hydrogen", { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0 }],
+      ["gemini-4-neon", { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 0 }],
+      ["gemini-4-carbon", { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0 }],
+    ] as const) {
+      expect(findExpectedPriceOverlay("google", modelId)).toMatchObject({ cost4, status: "verified" });
+    }
     // GLM overlays: every surface resolves the verified z.ai list price as a
     // derived estimate, including the bracket-alias and the native-VLM Flash row.
     for (const [provider, modelId, cost4] of [

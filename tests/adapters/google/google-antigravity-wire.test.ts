@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createGoogleAdapter as createGoogleAdapterProduction } from "../../../src/adapters/google";
-import { antigravitySessionId, isLikelyRealThoughtSignature } from "../../../src/adapters/google-antigravity-wire";
+import { ANTIGRAVITY_CLI_REQUEST_UA, ANTIGRAVITY_REQUEST_UA, antigravitySessionId, antigravityUserAgentForWireModel, isLikelyRealThoughtSignature } from "../../../src/adapters/google-antigravity-wire";
 import { ANTIGRAVITY_MODELS, ANTIGRAVITY_MODEL_EFFORTS, canonicalAntigravityUsageModel, parseAntigravityAvailableModels, registerAntigravityDiscoveredWireModels, resolveAntigravityEffortWireModel, resolveAntigravityWireModelId } from "../../../src/providers/antigravity-models";
 import { MODEL_DISCOVERY_MAX_MODEL_ID_LENGTH, MODEL_DISCOVERY_MAX_MODELS } from "../../../src/providers/model-discovery";
 import type { AdapterEvent, OcxParsedRequest, OcxProviderConfig } from "../../../src/types";
@@ -765,6 +765,32 @@ function sseResponse(chunks: unknown[]): Response {
   const body = chunks.map(c => `data: ${JSON.stringify(c)}\n`).join("\n") + "\n";
   return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
 }
+
+describe("antigravity per-request User-Agent by wire model", () => {
+  const IDE_UA = "antigravity/ide/2.5.5 (os_type=windows; arch=amd64; aidev_client; auth_method=oauth)";
+  const CLI_UA = "antigravity/cli/1.3.4 (os_type=darwin; arch=arm64; aidev_client; auth_method=oauth)";
+
+  test("gemini-4 wire ids select the CLI UA, bare or with a tier suffix", () => {
+    expect(ANTIGRAVITY_CLI_REQUEST_UA).toBe(CLI_UA);
+    for (const id of ["gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-hydrogen-low", "gemini-4-hydrogen-xhigh", "gemini-4-neon-high"]) {
+      expect(antigravityUserAgentForWireModel(id)).toBe(CLI_UA);
+    }
+  });
+
+  test("every other wire id keeps the exact old IDE UA bytes", () => {
+    expect(ANTIGRAVITY_REQUEST_UA).toBe(IDE_UA);
+    for (const id of ["gemini-3-pro", "gemini-3.8-flash", "gemini-3.7-flash-tiered", "gemini-3.1-pro-low", "gemini-2.5-flash", "claude-sonnet-4-6", "gemini-4", "gemini-4-neon-max", "gemini-40-neon"]) {
+      expect(antigravityUserAgentForWireModel(id)).toBe(IDE_UA);
+    }
+  });
+
+  test("the adapter sends the CLI UA for a gemini-4 wire model and the old UA for gemini-3", async () => {
+    const gem4 = await createGoogleAdapter(provider).buildRequest(parsed("hi", false, "gemini-4-hydrogen-high"));
+    expect(gem4.headers["User-Agent"]).toBe(CLI_UA);
+    const gem3 = await createGoogleAdapter(provider).buildRequest(parsed("hi", false, "gemini-3-pro"));
+    expect(gem3.headers["User-Agent"]).toBe(IDE_UA);
+  });
+});
 
 describe("antigravity parseStream unwraps response", () => {
   test("reads response.candidates and response.usageMetadata", async () => {
