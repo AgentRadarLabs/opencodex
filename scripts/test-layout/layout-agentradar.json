@@ -1,6 +1,6 @@
 {
   "unix-socket-only.test.ts": "server",
-  "cursor-stated-status.test.ts": "adapters",
+  "cursor-stated-status.test.ts": "providers/cursor",
   "anthropic-revoked-token-agentradar.test.ts": "adapters/anthropic",
   "agentradar-hosted-advisor-ceiling.test.ts": "responses",
   "combo-stream-preflight-agentradar.test.ts": "routing",

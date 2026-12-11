@@ -188,7 +188,7 @@
   "anthropic-revoked-token.test.ts": "adapters/anthropic",
   "anthropic-revoked-token-agentradar.test.ts": "adapters/anthropic",
   "unix-socket-only.test.ts": "server",
-  "cursor-stated-status.test.ts": "adapters",
+  "cursor-stated-status.test.ts": "providers/cursor",
   "messages-revoked-token.test.ts": "claude-integration",
   "anthropic-revoked-token-continuation.test.ts": "adapters/anthropic",
   "anthropic-revoked-token-sidecars.test.ts": "adapters/anthropic",

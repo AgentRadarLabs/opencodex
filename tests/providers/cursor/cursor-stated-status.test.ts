@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { safeCursorErrorMessage } from "../../src/adapters/cursor/cursor-errors";
-import { cursorStatedStatus } from "../../src/adapters/cursor";
+import { safeCursorErrorMessage } from "../../../src/adapters/cursor/cursor-errors";
+import { cursorStatedStatus } from "../../../src/adapters/cursor";
 
 // AGE-2689: callers rotate accounts on 429 and replay an OAuth refresh on 401 only when the adapter
 // states the status, so Cursor states it from the label it composed itself. Inputs are the shapes

@@ -271,10 +271,10 @@ class StartCommandExit extends Error {
 
 async function chooseListenPort(
   requestedPort?: number,
-  options: { sibling?: boolean } = {},
+  options: { sibling?: boolean; unixLabel?: boolean } = {},
 ): Promise<number> {
   const config = loadConfig();
-  const preferred = requestedPort ?? config.port ?? 10100;
+  const preferred = requestedPort ?? config.port ?? 10100; if (options.unixLabel) return preferred; // AGE-6145 unix-only mode: the port is only a label
   const hardPin = requestedPort !== undefined && requestedPort > 0;
   // Only an EXPLICITLY ported listener reserves a port. The companion form (`{enabled:true}`
   // with no port) deliberately shares the public port on 127.0.0.1, so treating it as a
@@ -553,7 +553,7 @@ async function handleStart(options: { block?: boolean } = {}) {
 
         // Port selection is check-then-bind. The lease prevents every cooperating start or
         // updater from turning that check into a different ownership decision.
-        let port = unixSocketPath !== undefined ? requestedPort ?? loadConfig().port ?? 10100 : await chooseListenPort(requestedPort, { sibling: siblingStart }); // unix mode: the port is only a label
+        let port = await chooseListenPort(requestedPort, { sibling: siblingStart, unixLabel: unixSocketPath !== undefined });
         raiseWindowsProxyPriority();
         const serverModule = await import("../server");
         const readinessGate = createReadinessGate();

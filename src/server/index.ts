@@ -688,7 +688,8 @@ function startServerWithSpendLedgerOwner(port: number | undefined, deps: StartSe
       get remoteWorkspaceStopping() { return remoteWorkspaceStopping; },
     });
 
-    server = spendLedgerLifecycle.track(unixSocketPath !== undefined ? serveOnUnixSocket(unixSocketPath, unix => Bun.serve<WsData>(unixServeOptions<WsData>(serveOptions, unix))) : Bun.serve<WsData>({ ...serveOptions, port: listenPort, hostname: bindHost }));
+    if (unixSocketPath !== undefined) server = spendLedgerLifecycle.track(serveOnUnixSocket(unixSocketPath, unix => Bun.serve<WsData>(unixServeOptions<WsData>(serveOptions, unix))));
+    else server = spendLedgerLifecycle.track(Bun.serve<WsData>({ ...serveOptions, port: listenPort, hostname: bindHost }));
     // Both binds are one startup transaction (#1102). If the loopback bind fails after the
     // public one succeeded, leaving the public listener up would strand it: the CLI's port
     // retry would read the failure as a public-port conflict and pick a different port,
