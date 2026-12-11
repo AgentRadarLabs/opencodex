@@ -301,6 +301,8 @@ export interface CodexAuthAccountsListOptions {
   validatePending?: boolean;
   /** An operator's explicit refresh command, which may retry a grant already recorded as dead. */
   explicitRefresh?: boolean;
+  /** AgentRadar AGE-6985: the admin token names ONE pending account whose deferred validation it consents to. */
+  validateAccountId?: string;
 }
 
 export interface CodexAuthAccountsSnapshot {
@@ -347,7 +349,7 @@ export async function listCodexAuthAccountsSnapshot(
         const creditsIdentity = runtimeConfig.showCodexCredits === true ? poolQuotaHistoryIdentity(account.id) ?? null : null;
         const creditsUnobserved = creditsIdentity !== null && !hasCodexCreditsObservation(account.id, creditsIdentity);
         quotaResult = await fetchPoolAccountQuota(account.id, forceRefresh || creditsUnobserved, account.plan, getValidCodexToken,
-          options.validatePending === true, undefined, undefined, options.explicitRefresh === true);
+          options.validatePending === true || options.validateAccountId === account.id, undefined, undefined, options.explicitRefresh === true);
       } catch (error) {
         if (!(error instanceof PoolQuotaProbeBusyError)) throw error;
         quotaResult = {

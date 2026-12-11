@@ -2,6 +2,7 @@
   "unix-socket-only.test.ts": "server",
   "cursor-stated-status.test.ts": "providers/cursor",
   "anthropic-revoked-token-agentradar.test.ts": "adapters/anthropic",
+  "codex-auth-api-agentradar.test.ts": "codex-integration",
   "agentradar-hosted-advisor-ceiling.test.ts": "responses",
   "combo-stream-preflight-agentradar.test.ts": "routing",
   "call-usage-line-log.test.ts": "lib",

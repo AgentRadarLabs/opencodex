@@ -187,6 +187,7 @@
     "combo-undeclared-tool-guard-refusal.test.ts": "routing",
   "anthropic-revoked-token.test.ts": "adapters/anthropic",
   "anthropic-revoked-token-agentradar.test.ts": "adapters/anthropic",
+  "codex-auth-api-agentradar.test.ts": "codex-integration",
   "unix-socket-only.test.ts": "server",
   "cursor-stated-status.test.ts": "providers/cursor",
   "messages-revoked-token.test.ts": "claude-integration",
