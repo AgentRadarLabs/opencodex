@@ -31,6 +31,10 @@ import {
   CodexMainProfileDrainingError,
 } from "../../codex/auth-context";
 
+/** AGE-6533: a pinned request that needs a helper model is refused before any upstream call; the text names a route that works. */
+export const AGENTRADAR_PINNED_HELPER_REFUSAL =
+  "AgentRadar pinned requests cannot use helper models: this agent is pinned to one account, and this request needs a helper model (web search, or reading or making an image or video), so it was not sent to the model. Now: for a web search, open the page in your own browser; for anything else, ask a teammate who is not pinned to do this step for you.";
+
 /** One responsibility of the Responses request pipeline; state owners are explicit. */
 export async function prepareResponsesSidecarAuth(
   requestContext: Pick<ResponsesRequestContext, "options" | "config" | "req">,
@@ -65,7 +69,7 @@ export async function prepareResponsesSidecarAuth(
     && !exactAnthropicSourceReplay
     && (shouldResolveOpenAiWebSearchSidecar(config, parsed, isPassthrough)
       || shouldResolveOpenAiPassthroughWebSearchBridge(route.provider, parsed, isPassthrough));
-  if (options.agentRadarAccount && (needsOpenAiVision || needsOpenAiSearch)) return formatErrorResponse(400, "invalid_request_error", "AgentRadar pinned requests cannot use helper models (vision, image or video bridge, or web search outside a Claude pin)");
+  if (options.agentRadarAccount && (needsOpenAiVision || needsOpenAiSearch)) return formatErrorResponse(400, "invalid_request_error", AGENTRADAR_PINNED_HELPER_REFUSAL);
   if (needsOpenAiVision || needsOpenAiSearch) {
     try {
       const candidates = listOpenAiForwardSidecarCandidates(config);
@@ -134,7 +138,7 @@ export async function prepareResponsesSidecarAuth(
     : planVisionSidecar(config, route.provider, route.modelId, parsed, openAiSidecar, {
       admission: options.admission, codexAuthPolicy: options.codexAuthPolicy, providerName: route.providerName,
     });
-  if (options.agentRadarAccount && visionPlan) return formatErrorResponse(400, "invalid_request_error", "AgentRadar pinned requests cannot use helper models (vision, image or video bridge, or web search outside a Claude pin)");
+  if (options.agentRadarAccount && visionPlan) return formatErrorResponse(400, "invalid_request_error", AGENTRADAR_PINNED_HELPER_REFUSAL);
   const recordSidecarOutcome = openAiSidecar?.recordOutcome;
   let visionMutatedRequest = false;
   if (visionPlan) {
