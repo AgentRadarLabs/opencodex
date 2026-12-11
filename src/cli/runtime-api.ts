@@ -9,6 +9,7 @@
  * - 다른 대안 대신 이 방식을 선택한 이유: GUI/CLI의 검증 규칙이 갈라지지 않고 fallback port도 안전하게 찾는다.
  * - 장점, 단점 및 영향: 동작 일관성이 높아지는 대신 live 관리 명령은 실행 중인 proxy가 필요하다.
  */
+import { selfFetch } from "../server/index/unix-socket-only";
 import { findLiveProxy, probeHostname, type LivenessIo, type LiveProxy } from "../server/proxy-liveness";
 import { runningProxyUpdateHeaders } from "../oauth/login-cli";
 import { terminalSafeText } from "../lib/terminal-safe-text";
@@ -215,7 +216,7 @@ export async function runtimeRequest<T = unknown>(
   }
   const headers = runningProxyUpdateHeaders();
   for (const [key, value] of new Headers(init.headers).entries()) headers.set(key, value);
-  const fetchImpl = deps.fetchImpl ?? fetch;
+  const fetchImpl = deps.fetchImpl ?? selfFetch; // AGE-6145: admin token goes over the unix socket in unix-socket-only mode
   const deadline = options.readTimeoutMs === undefined ? undefined : AbortSignal.timeout(options.readTimeoutMs);
   const signal = deadline && init.signal ? AbortSignal.any([init.signal, deadline]) : deadline ?? init.signal;
   let response: Response;

@@ -1,6 +1,7 @@
 import type { Server } from "bun";
 import type { OcxConfig } from "../../types";
 import { getConfigDir } from "../../config/paths";
+import { unixSocketOnlyActive } from "./unix-socket-only";
 import { discardPickerCaKey } from "../../claude/intercept/picker-ca";
 import type { PickerRouteInput } from "../../claude/intercept/picker-models";
 import {
@@ -133,6 +134,8 @@ export function createClaudeInterceptLifecycle<T>(): ClaudeInterceptLifecycle<T>
     const run = async (): Promise<ClaudeInterceptOutcome> => {
       // Legacy key cleanup is independent of listener eligibility, including on-demand retries.
       try { discardPickerCaKey(opts.configDir ?? getConfigDir()); } catch { /* best-effort; retried on the next attempt */ }
+      // AGE-6145: the CONNECT proxy, TLS and picker listeners are TCP on a loopback shared with other companies.
+      if (unixSocketOnlyActive()) return { ok: false, reason: "unix_socket_only" };
       if (opts.config.runtimeRole === "client" && opts.config.client?.transport !== "link") return { ok: false, reason: "client_role" };
       if (!claudeInterceptEnabled(opts.config)) return { ok: false, reason: "disabled" };
       if (opts.requestedPort === 0 && typeof opts.config.claudeCode?.intercept?.port !== "number")

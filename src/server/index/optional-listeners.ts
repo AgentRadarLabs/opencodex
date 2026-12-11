@@ -39,11 +39,15 @@ export { LINK_INGRESS_HOSTNAME } from "./link-listener";
 import type { ServerIngress } from "./serve-options";
 import { linkHomeFeatures } from "../../remote/features";
 
+export { serveOnUnixSocket, unixSocketOnlyPathFor } from "./unix-socket-only";
+
 export interface OptionalListenerStartContext<T> {
   startProxy?: typeof import("../../claude/intercept/connect-proxy").startConnectProxy;
   config: OcxConfig;
   publicPort: number;
   requestedPort?: number;
+  /** Unix-socket-only serving: the hub link listener binds TCP, so it is never started. */
+  skipLinkListener?: boolean;
   maxRequestBodySize: number;
   dispatch: (req: Request, server: Server<T>) => Promise<Response>;
   /** The shared Responses WebSocket handler and the hub-link policy, for the link WebSocket. */
@@ -205,7 +209,7 @@ export function createOptionalListenerSet<T>(linkDeps: LinkListenerDeps = {},
     start(ctx) {
       activeConfig = ctx.config;
       localControl.start({ config: ctx.config, publicPort: ctx.publicPort, dispatch: ctx.dispatch });
-      linkListener.start({ dispatch: ctx.dispatch, maxRequestBodySize: ctx.maxRequestBodySize,
+      if (ctx.skipLinkListener !== true) linkListener.start({ dispatch: ctx.dispatch, maxRequestBodySize: ctx.maxRequestBodySize,
         connectionGeneration: linkId => supervisor.connectionGeneration?.(linkId),
         homeFeatures: () => linkHomeFeatures(activeConfig),
         ...(ctx.websocket && ctx.linkPolicy ? { responsesWebsocket: {

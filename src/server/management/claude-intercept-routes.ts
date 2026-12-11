@@ -1,5 +1,6 @@
 import type { ManagementContext } from "./context";
 import { jsonResponse } from "../auth-cors";
+import { unixSocketOnlyActive } from "../index/unix-socket-only";
 import { claudeInterceptEnabled, getClaudeInterceptState, type ClaudeInterceptOutcome } from "../../claude/intercept/runtime";
 
 /** Local management authority only; data-plane credentials never grant this capability. */
@@ -9,6 +10,7 @@ export function interceptStartRefusal(ctx: ManagementContext): Response | null {
 }
 
 export async function ensureManagementClaudeIntercept(ctx: ManagementContext): Promise<ClaudeInterceptOutcome> {
+  if (unixSocketOnlyActive()) return { ok: false, reason: "unix_socket_only" }; // AGE-6145: its listeners are TCP; refuse before anything opens
   if (ctx.config.runtimeRole === "client" && ctx.config.client?.transport !== "link") return { ok: false, reason: "client_role" };
   if (!claudeInterceptEnabled(ctx.config)) return { ok: false, reason: "disabled" };
   if (ctx.deps.ensureClaudeIntercept) return ctx.deps.ensureClaudeIntercept();

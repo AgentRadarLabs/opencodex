@@ -196,7 +196,7 @@ describe("#2568 adapter-event OAuth failover", () => {
     test(`${stream ? "streaming" : "non-streaming"} first-event 429 rotates and replays`, async () => {
       await seedAccounts(2);
       attempts = [
-        [{ type: "error", message: "Cursor rate limit exceeded: resource_exhausted" }],
+        [{ type: "error", message: "Cursor rate limit exceeded: resource_exhausted", status: 429 }],
         [{ type: "text_delta", text: "alternate answer" }, { type: "done" }],
       ];
 
@@ -213,7 +213,7 @@ describe("#2568 adapter-event OAuth failover", () => {
       await seedAccounts(2);
       attempts = [[
         { type: "heartbeat", replayUnsafe: true },
-        { type: "error", message: "Cursor rate limit exceeded: resource_exhausted" },
+        { type: "error", message: "Cursor rate limit exceeded: resource_exhausted", status: 429 },
       ]];
 
       const body = await (await handleResponses(request(stream), config(), { model: "", provider: "" })).text();
@@ -229,7 +229,7 @@ describe("#2568 adapter-event OAuth failover", () => {
     slowAttempt = async emit => {
       if (attemptKeys.length === 1) {
         await setActiveAccount("cursor", accounts[1]!.id);
-        emit({ type: "error", message: "Cursor rate limit exceeded: resource_exhausted" });
+        emit({ type: "error", message: "Cursor rate limit exceeded: resource_exhausted", status: 429 });
       } else {
         emit({ type: "text_delta", text: "manual choice answered" });
         emit({ type: "done" });
@@ -248,7 +248,7 @@ describe("#2568 adapter-event OAuth failover", () => {
 
   test("a single account is a strict no-op", async () => {
     await seedAccounts(1);
-    attempts = [[{ type: "error", message: "Cursor rate limit exceeded: resource_exhausted" }]];
+    attempts = [[{ type: "error", message: "Cursor rate limit exceeded: resource_exhausted", status: 429 }]];
 
     const body = await (await handleResponses(request(true), config(), { model: "", provider: "" })).text();
 
@@ -263,7 +263,7 @@ describe("#2568 adapter-event OAuth failover", () => {
     // and the operator who wants one account expresses that by storing one account.
     await seedAccounts(2);
     attempts = [
-      [{ type: "error", message: "Cursor rate limit exceeded: resource_exhausted" }],
+      [{ type: "error", message: "Cursor rate limit exceeded: resource_exhausted", status: 429 }],
       [{ type: "text", text: "ok" }],
     ];
 
@@ -312,7 +312,7 @@ describe("#2568 adapter-event OAuth failover", () => {
 
   test("Codex and Anthropic remain excluded", async () => {
     for (const providerName of ["openai", "anthropic"] as const) {
-      attempts = [[{ type: "error", message: "Cursor rate limit exceeded: resource_exhausted" }]];
+      attempts = [[{ type: "error", message: "Cursor rate limit exceeded: resource_exhausted", status: 429 }]];
       attemptKeys = [];
       const excluded = config();
       excluded.defaultProvider = providerName;
@@ -333,7 +333,7 @@ describe("#2568 adapter-event OAuth failover", () => {
     await seedAccounts(2);
     attempts = [[
       { type: "text_delta", text: "already visible" },
-      { type: "error", message: "Cursor rate limit exceeded: resource_exhausted" },
+      { type: "error", message: "Cursor rate limit exceeded: resource_exhausted", status: 429 },
     ]];
 
     const body = await (await handleResponses(request(true), config(), { model: "", provider: "" })).text();

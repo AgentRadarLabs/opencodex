@@ -745,6 +745,19 @@ export function isRateLimitOrQuotaFailureMessage(message: string): boolean {
   return normalized.toLowerCase().includes("usage limit");
 }
 
+/**
+ * Whether a buffered non-ok provider body may be read for quota evidence at all. The verdict
+ * rests on the explicit status: 5xx (a quota body can hide behind a generic gateway error) or
+ * 400/422 with a JSON object body, which classifyError reads by its code/type/message fields only.
+ * Any other status (401, 403, 404, 409, 413, 415 ...) states a verdict on the request itself, and
+ * a prose or HTML 400/422 body may echo the client's own words, so neither is read for words.
+ * 429 and 402 are decided by status before this is asked.
+ */
+export function providerBodyMayCarryQuotaEvidence(status: number, bodyText: string): boolean {
+  if (status >= 500 && status < 600) return true;
+  return (status === 400 || status === 422) && bodyText.trimStart().startsWith("{");
+}
+
 export { parseRetryAfterFromMessage };
 
 /** Infer HTTP status from adapter terminal error text (provider-agnostic keyword matching). */

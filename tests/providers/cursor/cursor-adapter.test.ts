@@ -996,6 +996,8 @@ describe("Cursor overflow conversation remint", () => {
     expect(events[0]).toMatchObject({
       type: "error",
       message: expect.stringContaining("Cursor rate limit exceeded"),
+      status: 429,
+      errorType: "rate_limit_error",
     });
   });
 

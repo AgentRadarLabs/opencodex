@@ -1,3 +1,4 @@
+import { selfFetch } from "../server/index/unix-socket-only";
 import { runningProxyUpdateHeaders } from "../oauth/login-cli";
 import { runtimeBaseUrl, RuntimeApiError } from "./runtime-api";
 import { validateStatus, type LinkStatusPayload } from "./link";
@@ -28,7 +29,7 @@ export async function readHomeLinkStatus(deadlineMs = 5000, deps: {
     if (!base) throw new LinkStatusError("home-runtime-not-running");
     let response: Response;
     // wp2: children=1 adds each row's child block (activity, active job); an older Home ignores the query.
-    try { response = await (deps.fetchImpl ?? fetch)(`${base}/api/link/status?children=1`, { headers: (deps.headers ?? runningProxyUpdateHeaders)(), signal: controller.signal }); }
+    try { response = await (deps.fetchImpl ?? selfFetch)(`${base}/api/link/status?children=1`, { headers: (deps.headers ?? runningProxyUpdateHeaders)(), signal: controller.signal }); }
     catch (cause) { throw new LinkStatusError("home-link-status-unavailable", { cause }); }
     if (response.status === 401 || response.status === 403) throw new LinkStatusError("home-link-status-unauthorized");
     if (!response.ok) throw new LinkStatusError("home-link-status-unavailable");

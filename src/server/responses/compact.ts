@@ -196,7 +196,7 @@ import { redactSecretString } from "../../lib/redact";
 import { resolveConnectTimeoutMs } from "../../stall-timeout";
 import { CompactResponseTooLargeError, readCompactResponseBytes } from "./compact-response-body";
 import { isLocalUpstream } from "../../lib/local-upstream";
-import { isRateLimitOrQuotaFailureMessage } from "../../lib/errors";
+import { isRateLimitOrQuotaFailureMessage, providerBodyMayCarryQuotaEvidence } from "../../lib/errors";
 import { isProxyError } from "../../lib/client-error-body";
 import { WORKFLOW_LOCAL_REFUSAL_HEADER } from "../../lib/workflow-budget";
 import { upstreamErrorCode } from "./context-overflow";
@@ -1650,7 +1650,7 @@ export async function handleResponsesCompact(
       && (buffered.status === 429 || buffered.status === 402);
     const bodyInferredQuota = !replayRefused
       && !buffered.ok
-      && !explicitQuotaStatus
+      && !explicitQuotaStatus && providerBodyMayCarryQuotaEvidence(buffered.status, bufferedErrorText)
       && isRateLimitOrQuotaFailureMessage(`Provider error ${buffered.status}: ${bufferedErrorText}`);
     const quotaFailure = explicitQuotaStatus || bodyInferredQuota;
     // Record pool health only after the body is fully delivered (or definitively failed).
