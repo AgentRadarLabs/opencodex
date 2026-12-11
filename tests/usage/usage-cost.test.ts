@@ -418,8 +418,8 @@ describe("resolveMatchedPrice", () => {
     }
   });
 
-  test("16. shipped overlay membership: 154 keys, including canonical Fable 5.1, Opus 5, Opus 5.5, OpenCode Go and compatibility prices", () => {
-    expect(EXPECTED_PRICE_OVERLAYS.length).toBe(154);
+  test("16. shipped overlay membership: 160 keys, including canonical Fable 5.1, Opus 5, Opus 5.5, OpenCode Go and compatibility prices", () => {
+    expect(EXPECTED_PRICE_OVERLAYS.length).toBe(160);
     expect(EXPECTED_PRICE_OVERLAYS.some(row => row.status === "unverified")).toBe(false);
     const keys = new Set(EXPECTED_PRICE_OVERLAYS.map(row => `${row.provider}/${row.modelId}`));
     for (const expected of [
@@ -487,6 +487,8 @@ describe("resolveMatchedPrice", () => {
       "kimi/k3",
       "kimi/k3[1m]",
       "kimi/k3-256k",
+      "kimi/k3.1-pro",
+      "kimi/k3.1-pro-highspeed",
       "kimi/kimi-k2.7-code",
       "kimi/kimi-k2.7-code-highspeed",
       "kimi/kimi-k2.6",
@@ -499,6 +501,8 @@ describe("resolveMatchedPrice", () => {
       "kimi-code/k3",
       "kimi-code/k3[1m]",
       "kimi-code/k3-256k",
+      "kimi-code/k3.1-pro",
+      "kimi-code/k3.1-pro-highspeed",
       "kimi-code/kimi-k2.7-code",
       "kimi-code/kimi-k2.7-code-highspeed",
       "kimi-code/kimi-k2.6",
@@ -506,6 +510,8 @@ describe("resolveMatchedPrice", () => {
       "kimi-responses/k3",
       "kimi-responses/k3[1m]",
       "kimi-responses/k3-256k",
+      "kimi-responses/k3.1-pro",
+      "kimi-responses/k3.1-pro-highspeed",
       "alibaba-token-plan/qwen3.8-max",
       "alibaba-token-plan-intl/qwen3.8-max",
       // OpenCode Go — served ids with no jawcode bundle row; each reuses the
@@ -596,6 +602,16 @@ describe("resolveMatchedPrice", () => {
       ["gemini-4-carbon", { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0 }],
     ] as const) {
       expect(findExpectedPriceOverlay("google", modelId)).toMatchObject({ cost4, status: "verified" });
+    }
+    for (const provider of ["kimi", "kimi-code", "kimi-responses"]) {
+      expect(findExpectedPriceOverlay(provider, "k3.1-pro")).toMatchObject({
+        cost4: { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2 }, status: "verified-derived",
+      });
+      expect(findExpectedPriceOverlay(provider, "k3.1-pro-highspeed")).toMatchObject({
+        cost4: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 4 }, status: "verified-derived",
+      });
+      // Existing K3 rows are unchanged.
+      expect(findExpectedPriceOverlay(provider, "k3")?.cost4).toEqual({ input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3 });
     }
     // GLM overlays: every surface resolves the verified z.ai list price as a
     // derived estimate, including the bracket-alias and the native-VLM Flash row.
