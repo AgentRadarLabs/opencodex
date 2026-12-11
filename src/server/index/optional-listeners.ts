@@ -39,7 +39,7 @@ export { LINK_INGRESS_HOSTNAME } from "./link-listener";
 import type { ServerIngress } from "./serve-options";
 import { linkHomeFeatures } from "../../remote/features";
 
-export { serveOnUnixSocket, unixSocketOnlyPathFor } from "./unix-socket-only";
+export { serveOnUnixSocket, unixServeOptions, unixSocketOnlyPathFor } from "./unix-socket-only";
 
 export interface OptionalListenerStartContext<T> {
   startProxy?: typeof import("../../claude/intercept/connect-proxy").startConnectProxy;

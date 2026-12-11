@@ -1,4 +1,6 @@
 import { createServer } from "node:net";
+// AGE-6145: the start path reads unix-socket-only mode from here (one import line in the size-capped CLI entry).
+export { unixSocketOnlyActive, unixSocketOnlyPath } from "./index/unix-socket-only";
 
 /** An auxiliary bind cannot be repaired by selecting a different public port. */
 export class AuxiliaryListenerBindError extends Error {

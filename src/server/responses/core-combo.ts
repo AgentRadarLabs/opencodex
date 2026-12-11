@@ -70,8 +70,7 @@ import {
   type JevCandidate,
   type JevDecision,
 } from "../../combos";
-import { formatErrorResponse } from "../../bridge";
-import { hasVerbatimComboFailure, verbatimComboFailure } from "../../bridge/errors";
+import { formatErrorResponse, hasVerbatimComboFailure, verbatimComboFailure } from "../../bridge";
 import { SEND_BUDGET_EXHAUSTED_CODE } from "../../lib/errors";
 import {
   expandPreviousResponseInput,
@@ -674,16 +673,13 @@ export async function executeComboResponses(
     return pickComboTargetWithWait(config, comboId, {
       ...pickOptions,
       quotaExhausted,
-      // Every pick, including the recovery picks that skip `targetEligible`, keeps metered
-      // targets away from callers that may not spend on them.
-      eligible: target => {
+      eligible: target => { // every pick, recovery picks too: no metered target for a caller that may not spend on it
         const allowed = maySpendOnTarget(target);
         if (!allowed && combo.quotaOnlyFallback) blockedByConsent = true;
         return allowed && (pickOptions.eligible?.(target) ?? true);
       },
       waitForCooldownMs: combo.waitForCooldownMs,
-      abortSignal: options.abortSignal,
-      randomSeed: options.comboRandomSeed,
+      abortSignal: options.abortSignal, randomSeed: options.comboRandomSeed,
     });
   };
   // An in-flight tool loop stays on the target that issued its calls while that target is still
@@ -1010,8 +1006,7 @@ export async function executeComboResponses(
   }
   // One immutable combo selection trace, before any child dispatch; child
   // adoption below must never replace it with a concrete child route trace.
-  // A target this request can never run on is traced `request-incompatible`, not a `not-selected` runner-up.
-  const decision = comboRouteDecisionTrace(config, comboId, pick, responseModel, undefined, targetEligible);
+  const decision = comboRouteDecisionTrace(config, comboId, pick, responseModel, undefined, targetEligible); // never-runnable targets: `request-incompatible`
   const selectedReason = options.memoryModelPhase
     ? memoryModelRouteReason(options.memoryModelPhase)
     : toolLoopPin ? COMBO_TOOL_LOOP_PIN_REASON : jevDecision?.pinned ? JEV_SESSION_PIN_ROUTE_REASON : undefined;
@@ -1068,11 +1063,7 @@ export async function executeComboResponses(
   // Snapshotted before dispatch: a 401/403 inside this ladder cools its own provider, and that
   // fresh cooldown is not a reason the request found no target.
   const quotaCooldownSnapshot = snapshotComboQuotaCooldowns(config, comboId);
-  // AgentRadar hosted: the client gets a canonical Anthropic child's own error; decisions read the formatted one.
-  const exhaustedFailure = (targetsExhausted = false): Response => {
-    const failure = rawExhaustedFailure(targetsExhausted);
-    return verbatimComboFailure(failure) ?? failure;
-  };
+  const exhaustedFailure = (targetsExhausted = false): Response => { const failure = rawExhaustedFailure(targetsExhausted); return verbatimComboFailure(failure) ?? failure; }; // AgentRadar: client gets a canonical Anthropic child's own error
   const rawExhaustedFailure = (targetsExhausted = false): Response => {
     const finalize = (response: Response, childLog = lastFailedChildLog): Response => {
       if (childLog) adoptFailedChildLog(childLog);
@@ -1645,9 +1636,7 @@ export async function executeComboResponses(
         activeAttemptStartedAt: segmentStartedAt(),
         resolvedModel: childLog.resolvedModel ?? childLog.model,
       });
-      // The row's account is the serving attempt's, never one left over from before the ladder.
-      if (childLog.accountLogLabel === undefined) delete logCtx.accountLogLabel;
-      carryLocalFailureState(childLog, logCtx);
+      if (childLog.accountLogLabel === undefined) delete logCtx.accountLogLabel; carryLocalFailureState(childLog, logCtx); // the row's account is the serving attempt's
       options.onCodexAuthContextResolved?.(resolvedAuth);
       options.setTerminalOutcomeRecorder?.((status, httpStatusOverride) => {
         if (isPausedTurn(childLog)) rememberPausedTurn(logCtx);
@@ -1768,8 +1757,7 @@ export async function executeComboResponses(
       });
     const wantsStream = (rawBody as { stream?: unknown } | null)?.stream === true;
     // Local byte admission has its own diagnostic; do not relabel it as an upstream refusal.
-    const classifyOverflow = failure.response.status === 413 && !lateAttributionRefusal
-      && !hasVerbatimComboFailure(failure.response)
+    const classifyOverflow = failure.response.status === 413 && !lateAttributionRefusal && !hasVerbatimComboFailure(failure.response)
       && (wantsStream || (failure.upstreamCode !== "outbound_body_too_large"
         && failure.upstreamCode !== "translation_buffer_limit"));
     lastFailureClassifiesOverflow = classifyOverflow;
@@ -1986,8 +1974,7 @@ export async function executeComboResponses(
         if (!pick && visionDescriptionRefused) return unservableImageResponse();
       }
     }
-    // One logical request moved to another target; the persisted row and routing analytics read it.
-    if (pick) logCtx.comboTargetAdvanced = true;
+    if (pick) logCtx.comboTargetAdvanced = true; // one logical request moved to another target (row + routing analytics)
     } finally {
       // External receipts make release a no-op after real work. runTurn owns its asynchronous
       // producer; core transfers cleanup there before returning a streaming response.

@@ -103,8 +103,7 @@ import { SpendLedgerOwnerError } from "../lib/spend-ledger-owner";
 import { redactUrlForLog } from "../lib/redact";
 import { dispatchCommand, decideBusyPreferredPort, decideStartExitTeardown, decideStartWithLiveOwner, startupLeftCodexNativeLine } from "./dispatch";
 import { probeOwnerPastRestartParent, takeRestartHandoffMarkers } from "./restart-handoff";
-import { AuxiliaryListenerBindError, findAvailablePort, isAddrInUse, PortUnavailableError, shouldPersistSelectedPort, waitForPortAvailable } from "../server/ports";
-import { unixSocketOnlyActive, unixSocketOnlyPath } from "../server/index/unix-socket-only";
+import { AuxiliaryListenerBindError, findAvailablePort, isAddrInUse, PortUnavailableError, shouldPersistSelectedPort, unixSocketOnlyActive, unixSocketOnlyPath, waitForPortAvailable } from "../server/ports";
 import {
   findLiveProxy,
   proveLiveProxyOwnedByHome,

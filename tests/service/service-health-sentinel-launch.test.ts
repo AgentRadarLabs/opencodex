@@ -136,7 +136,7 @@ describe("service health sentinel launch gate (#6671)", () => {
     expect(ready).toBeGreaterThan(-1);
     expect(start).toBeGreaterThan(ready);
     expect(source).toContain("try { healthSentinel?.stop(); }");
-    expect(source).toContain("if (!cleaned && !shuttingDown) healthSentinel = startServiceHealthSentinel(config)");
+    expect(source).toContain("if (!cleaned && !shuttingDown && !unixSocketOnlyActive()) healthSentinel = startServiceHealthSentinel(config)"); // AGE-6145: no TCP /healthz probe in unix-only mode
     expect(source).toContain("process.argv[2] === HEALTH_SENTINEL_STANDALONE_ARG");
   });
 });

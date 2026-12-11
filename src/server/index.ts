@@ -203,7 +203,7 @@ import {
 } from "../lib/local-management-attestation";
 import { createReadinessGate, type ReadinessGate } from "./readiness";
 import { createServeOptions, type ServerIngress } from "./index/serve-options";
-import { createOptionalListenerSet, LINK_INGRESS_HOSTNAME, serveOnUnixSocket, unixSocketOnlyPathFor } from "./index/optional-listeners";
+import { createOptionalListenerSet, LINK_INGRESS_HOSTNAME, serveOnUnixSocket, unixServeOptions, unixSocketOnlyPathFor } from "./index/optional-listeners";
 import { matchVideoRoute } from "../lib/video-routes";
 import { createPackageTreeIntegrityGuardForServer } from "./index/package-tree-guard";
 import { inspectStartupOwnership, logProxyEndpoints, resolveInboundBodyLimitWithWarning, setStartupCacheInvalidationWrite, warnAgentTaskRecoveryStartup, warnPlaintextV2AgentMessagesStartup, type StartServerDeps } from "./index/startup-warnings";
@@ -688,7 +688,7 @@ function startServerWithSpendLedgerOwner(port: number | undefined, deps: StartSe
       get remoteWorkspaceStopping() { return remoteWorkspaceStopping; },
     });
 
-    server = spendLedgerLifecycle.track(unixSocketPath !== undefined ? serveOnUnixSocket(unixSocketPath, unix => Bun.serve<WsData>({ ...serveOptions, unix })) : Bun.serve<WsData>({ ...serveOptions, port: listenPort, hostname: bindHost }));
+    server = spendLedgerLifecycle.track(unixSocketPath !== undefined ? serveOnUnixSocket(unixSocketPath, unix => Bun.serve<WsData>(unixServeOptions<WsData>(serveOptions, unix))) : Bun.serve<WsData>({ ...serveOptions, port: listenPort, hostname: bindHost }));
     // Both binds are one startup transaction (#1102). If the loopback bind fails after the
     // public one succeeded, leaving the public listener up would strand it: the CLI's port
     // retry would read the failure as a public-port conflict and pick a different port,
