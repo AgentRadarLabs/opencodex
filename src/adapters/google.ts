@@ -21,7 +21,7 @@ import { getVertexAccessToken } from "../lib/gcp-adc";
 import { fetchAntigravityWithRetry, fetchVertexWithRetry } from "./google-http";
 import { safeAntigravityHttpErrorMessage, safeVertexHttpErrorMessage } from "./google-errors";
 import { isVertexTruncatedTurn, vertexTruncationErrorMessage } from "./google-truncation";
-import { ANTIGRAVITY_REQUEST_UA, antigravitySessionAnchor, antigravitySessionId, isLikelyRealThoughtSignature, sanitizeAntigravityClaudeSignatures } from "./google-antigravity-wire";
+import { antigravitySessionAnchor, antigravitySessionId, antigravityUserAgentForWireModel, isLikelyRealThoughtSignature, sanitizeAntigravityClaudeSignatures } from "./google-antigravity-wire";
 import { summarizeGoogleWireShape } from "./google-wire-shape";
 import { compileGoogleWireBody } from "./google-wire-compiler";
 import type { GoogleToolSchemaLossReport, GoogleToolSchemaProfile } from "./google-tool-schema";
@@ -72,6 +72,7 @@ const ANTIGRAVITY_REJECTED_CLAUDE_SDK_PARAGRAPH =
 const ANTIGRAVITY_CLAUDE_SDK_PARAGRAPH_REJECTORS = new Set([
   "gemini-3.7-flash",
   "gemini-3.8-flash",
+  "gemini-4-neon",
 ]);
 
 /**
@@ -91,10 +92,15 @@ const ANTIGRAVITY_CLAUDE_SDK_PARAGRAPH_REJECTORS = new Set([
  * this reason. Matching on the wire id also means a future generation is covered by naming its
  * wire spelling once, rather than every selector that can reach it.
  */
+// The 2.65 line has no Gemini 4 rows in the Antigravity usage tables, so a tiered neon wire id
+// (gemini-4-neon-high) does not canonicalize onto the base: match its spelling directly.
+const GEMINI_4_NEON_ID = /^gemini-4-neon(?:-(?:minimal|low|medium|high|xhigh))?(?:-tiered)?$/;
+
 function rejectsClaudeSdkParagraph(modelId: string, wireModelId: string): boolean {
   const canonicalWire = canonicalAntigravityUsageModel(wireModelId.replace(/-tiered$/, ""));
   return ANTIGRAVITY_CLAUDE_SDK_PARAGRAPH_REJECTORS.has(canonicalWire)
-    || ANTIGRAVITY_CLAUDE_SDK_PARAGRAPH_REJECTORS.has(canonicalAntigravityUsageModel(modelId));
+    || ANTIGRAVITY_CLAUDE_SDK_PARAGRAPH_REJECTORS.has(canonicalAntigravityUsageModel(modelId))
+    || GEMINI_4_NEON_ID.test(wireModelId) || GEMINI_4_NEON_ID.test(modelId);
 }
 
 function stripAntigravityRejectedClaudeSdkParagraph(systemText: string): string {
@@ -1053,7 +1059,7 @@ export function createGoogleAdapter(provider: OcxProviderConfig): ProviderAdapte
           requestId: `agent-${crypto.randomUUID()}`,
           request,
         };
-        headers["User-Agent"] = ANTIGRAVITY_REQUEST_UA;
+        headers["User-Agent"] = antigravityUserAgentForWireModel(wireModelId);
         headers["Authorization"] = `Bearer ${token}`;
         return { url, method: "POST", headers, body: JSON.stringify(envelope) };
       }

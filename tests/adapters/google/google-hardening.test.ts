@@ -774,7 +774,7 @@ describe("google provider hardening", () => {
     const vertex = PROVIDER_REGISTRY.find(entry => entry.id === "google-vertex");
 
     expect(google?.defaultModel).toBe("gemini-3.5-flash");
-    expect(google?.models).toEqual(["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-pro-preview", "gemini-3.7-flash"]);
+    expect(google?.models).toEqual(["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-pro-preview", "gemini-3.7-flash", "gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon"]);
     expect(google?.modelContextWindows?.["gemini-3.8-flash"]).toBe(1_048_576);
     expect(google?.modelInputModalities?.["gemini-3.8-flash"]).toEqual(["text", "image"]);
     // `minimal` is a documented validation error on this generation, so the ladder must not
@@ -801,6 +801,24 @@ describe("google provider hardening", () => {
       "low", "medium", "high",
     ]);
     expect(vertex?.defaultModel).toBe("gemini-3-pro");
+  });
+
+  test("registers Gemini 4 Neon, Hydrogen and Carbon ids only, leaving the default and older ladders alone", () => {
+    const google = PROVIDER_REGISTRY.find(entry => entry.id === "google");
+
+    expect(google?.defaultModel).toBe("gemini-3.5-flash");
+    for (const id of ["gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon"]) {
+      expect(google?.models).toContain(id);
+      expect(google?.modelContextWindows?.[id]).toBe(1_048_576);
+      expect(google?.modelInputModalities?.[id]).toEqual(["text", "image"]);
+    }
+    expect(google?.modelReasoningEfforts?.["gemini-4-neon"]).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(google?.modelReasoningEfforts?.["gemini-4-hydrogen"]).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(google?.modelReasoningEfforts?.["gemini-4-carbon"]).toEqual(["low", "medium", "high"]);
+    expect(google?.modelDefaultReasoningEfforts).toEqual({ "gemini-4-neon": "high", "gemini-4-hydrogen": "high" });
+    // Older ladders are untouched.
+    expect(google?.modelReasoningEfforts?.["gemini-3.8-flash"]).toEqual(["low", "medium", "high"]);
+    expect(google?.modelReasoningEfforts?.["gemini-3.5-flash"]).toEqual(["minimal", "low", "medium", "high"]);
   });
 
   test("registers gemini-3.5-flash-lite with its multimodal context metadata", () => {

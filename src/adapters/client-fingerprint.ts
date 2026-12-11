@@ -63,3 +63,25 @@ export function antigravityUserAgent(version = ANTIGRAVITY_IDE_VERSION, authMeth
   const [osType, arch] = ANTIGRAVITY_IDE_PLATFORM.split("/");
   return `antigravity/ide/${version} (os_type=${osType}; arch=${arch}; ${ANTIGRAVITY_IDE_CLIENT_NAME}; auth_method=${authMethod})`;
 }
+
+// ── Antigravity CLI ──
+/** Antigravity CLI version whose User-Agent CCA was verified to serve the Gemini 4 codename models to. */
+export const ANTIGRAVITY_CLI_VERSION = "1.3.4";
+const ANTIGRAVITY_CLI_PLATFORM = "darwin/arm64";
+
+/**
+ * Antigravity CLI User-Agent:
+ * `antigravity/cli/${version} (os_type=${osType}; arch=${arch}; aidev_client; auth_method=oauth)`.
+ *
+ * Cloud Code Assist serves the Gemini 4 codename models only to this client family and answers
+ * 404 "Requested entity was not found" to the IDE UA above, while `gemini-3.7-flash-tiered` and
+ * `gemini-3.1-pro-low` 404 under this one. So it is used ONLY for Gemini 4 inference requests,
+ * never as a general replacement for the IDE UA.
+ *
+ * `GOOGLE_ANTIGRAVITY_USER_AGENT` deliberately does not apply here: that override names the IDE
+ * header, and letting it replace this one would re-lock Gemini 4 for anyone who set it.
+ */
+export function antigravityCliUserAgent(version = ANTIGRAVITY_CLI_VERSION, authMethod = "oauth"): string {
+  const [osType, arch] = ANTIGRAVITY_CLI_PLATFORM.split("/");
+  return `antigravity/cli/${version} (os_type=${osType}; arch=${arch}; ${ANTIGRAVITY_IDE_CLIENT_NAME}; auth_method=${authMethod})`;
+}

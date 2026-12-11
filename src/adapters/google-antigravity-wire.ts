@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { OcxContentPart, OcxParsedRequest } from "../types";
-import { antigravityUserAgent } from "./client-fingerprint";
+import { antigravityCliUserAgent, antigravityUserAgent } from "./client-fingerprint";
 
 /**
  * Antigravity request User-Agent. Mirrors the real Antigravity IDE UA
@@ -10,6 +10,25 @@ import { antigravityUserAgent } from "./client-fingerprint";
  * CLI-shaped UAs for `gemini-3.7-*`). A `GOOGLE_ANTIGRAVITY_USER_AGENT` override still wins.
  */
 export const ANTIGRAVITY_REQUEST_UA = antigravityUserAgent();
+
+/**
+ * Antigravity CLI User-Agent. CCA serves the Gemini 4 codename models only to the CLI client
+ * family, and it 404s other agent models (`gemini-3.7-flash-tiered`, `gemini-3.1-pro-low`) under
+ * it, so the choice is per wire model: see `antigravityUserAgentForWireModel`.
+ */
+export const ANTIGRAVITY_CLI_REQUEST_UA = antigravityCliUserAgent();
+
+/**
+ * Wire ids sent with the CLI User-Agent: every Gemini 4 codename, bare or with a low, medium, high
+ * or xhigh tier suffix. Matching the generation keeps a newly discovered codename callable instead
+ * of 404ing every request. No other model matches, so every other wire id keeps the IDE UA.
+ */
+const ANTIGRAVITY_CLI_ONLY_WIRE_MODEL = /^gemini-4-[a-z][a-z0-9]*(?:-(?:low|medium|high|xhigh))?$/;
+
+/** The User-Agent an Antigravity inference request for `wireModelId` must carry. */
+export function antigravityUserAgentForWireModel(wireModelId: string): string {
+  return ANTIGRAVITY_CLI_ONLY_WIRE_MODEL.test(wireModelId) ? ANTIGRAVITY_CLI_REQUEST_UA : ANTIGRAVITY_REQUEST_UA;
+}
 
 /**
  * Whether a stored `OcxToolCall.thoughtSignature` is a REAL upstream Gemini signature versus a
