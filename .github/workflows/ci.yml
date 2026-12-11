@@ -816,6 +816,13 @@ jobs:
           # Release history tests verify old tag and dev-baseline trees.
           fetch-depth: 0
 
+      # The release history tests verify two fixed legacy release sources (the 2.99.0
+      # stable and preview promotions). Upstream carries them on its release refs; this
+      # fork's refs do not, so a depth-0 checkout lacks the commits. Fetch exactly those
+      # two SHAs from upstream; the tests still verify them against the fixed values.
+      - name: Fetch legacy release sources
+        run: git fetch --no-tags https://github.com/lidge-jun/opencodex.git 667662903a6c139524506667d12656d9ad50fad0 68eee1eb804445ad86fe942b734060f323eb1517
+
       - name: Setup project Bun
         uses: ./.github/actions/setup-project-bun
         with:
