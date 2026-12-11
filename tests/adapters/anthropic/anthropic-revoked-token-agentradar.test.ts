@@ -2,7 +2,8 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import type { AnthropicInstanceId } from "../../../src/providers/anthropic-instance-id";
 import { createAnthropicInstanceFixture, type AnthropicInstanceFixture } from "../../helpers/anthropic-instance-fixture";
 
-// AgentRadar gateways: a revoked OAuth token marks its account for sign-in, but the request is never resent on another account.
+// AgentRadar gateways (Vadym 12-11): a revoked OAuth token marks its account for sign-in and the request moves once to the next account
+// (a signed-out account's cache is lost anyway, like the used-up move).
 let f: AnthropicInstanceFixture;
 let refusal: typeof import("../../../src/oauth/anthropic-account-refusal");
 let ownership: typeof import("../../../src/oauth/anthropic-send-ownership");
@@ -35,12 +36,12 @@ async function bound(instance: AnthropicInstanceId) {
 }
 
 for (const instance of instances) {
-  test(instance + ": revoked token marks the account and offers no other account to resend on", async () => {
+  test(instance + ": revoked token marks the account and offers the next account once", async () => {
     const response = await bound(instance);
     const next = await refusal.rotateAnthropicAccountOnResponseForInstance(instance, response, {
       config: f.config, accountId: f.ids[0], model: f.model, sessionKey: "session-one", requestKey: {}, canRetry: true,
     });
-    expect(next).toBeNull();
+    expect(next).toBe(f.ids[1]);
     expect(f.store.getAccountCredentialWithStatus(instance, f.ids[0])?.needsReauth).toBe(true);
     expect(f.routing.anthropicRoutingFor(instance).anthropicSessionAffinitySizeForTests()).toBe(0);
     expect(f.routing.anthropicRoutingFor(instance).getEligibleAnthropicAccounts()).toEqual([f.ids[1]]);
