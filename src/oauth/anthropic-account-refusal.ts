@@ -19,6 +19,8 @@ const responseCredentials = new WeakMap<Response, AnthropicPhysicalSendOwnership
 type RetryState = { firstAccountId: string; sameAccount: boolean; detour: boolean };
 const retryStatesByInstance = new Map<AnthropicInstanceId, WeakMap<object, RetryState>>();
 const verdicts = new WeakMap<Response, Promise<boolean | "org-disabled">>();
+/** AgentRadar (Vadym 12-11): requests that already moved once after a revoked token; a second revoked account keeps its 401. */
+const revokedTokenMoves = new WeakSet<object>();
 
 /** Legacy compatibility only; physical callers must capture ownership before fetch and use ForSend. */
 export function bindAnthropicRefusalCredential(response: Response, snapshot: OAuthAccessSnapshot, providerAccountUuid?: string): void {
@@ -164,8 +166,12 @@ export async function rotateAnthropicAccountOnResponseForInstance(
       || !anthropicPhysicalSendOwnershipIsCurrent(sent)) return null;
     routing.clearAnthropicSessionAffinityForAccount(sent.accountId);
     if (!options.canRetry || options.signal?.aborted) return null;
+    const once = process.env.OPENCODEX_AGENTRADAR === "1";
+    if (once && (!options.requestKey || revokedTokenMoves.has(options.requestKey))) return null;
     const decision = options.currentDecision ? options.currentDecision() : options.decision ?? null;
-    return pickAlternateAnthropicAccount(options.config, sent.accountId, Date.now(), decision, options.model, options.excludedAccountIds);
+    const next = pickAlternateAnthropicAccount(options.config, sent.accountId, Date.now(), decision, options.model, options.excludedAccountIds);
+    if (once && next !== null && options.requestKey) revokedTokenMoves.add(options.requestKey);
+    return next;
   }
   if (response.status === 429) {
     const current = ownedCurrent();

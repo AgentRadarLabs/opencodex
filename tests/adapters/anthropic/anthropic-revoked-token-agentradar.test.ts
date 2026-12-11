@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import type { AnthropicInstanceId } from "../../../src/providers/anthropic-instance-id";
 import { createAnthropicInstanceFixture, type AnthropicInstanceFixture } from "../../helpers/anthropic-instance-fixture";
+import { agentRadarPinnedConfig } from "../../../src/lib/agentradar-account-pin";
 
-// AgentRadar gateways (Vadym 12-11): a revoked OAuth token marks its account for sign-in and the request moves once to the next account
+// AgentRadar gateways (Vadym 12-11): a revoked OAuth token marks its account for sign-in and the request moves once to the next account,
+// never twice in one request, and never off a pinned account
 // (a signed-out account's cache is lost anyway, like the used-up move).
 let f: AnthropicInstanceFixture;
 let refusal: typeof import("../../../src/oauth/anthropic-account-refusal");
@@ -49,3 +51,35 @@ for (const instance of instances) {
     expect(await response.json()).toEqual(payload);
   });
 }
+
+test("a request moves once: a second revoked account in the same request keeps its 401", async () => {
+  const requestKey = {};
+  const first = await refusal.rotateAnthropicAccountOnResponseForInstance("anthropic", await bound("anthropic"), {
+    config: f.config, accountId: f.ids[0], model: f.model, sessionKey: "session-one", requestKey, canRetry: true,
+  });
+  expect(first).toBe(f.ids[1]);
+  const second = await bound("anthropic2");
+  const next = await refusal.rotateAnthropicAccountOnResponseForInstance("anthropic2", second, {
+    config: f.config, accountId: f.ids[0], model: f.model, sessionKey: "session-one", requestKey, canRetry: true,
+  });
+  expect(next).toBeNull();
+  expect(f.store.getAccountCredentialWithStatus("anthropic2", f.ids[0])?.needsReauth).toBe(true);
+  expect(second.status).toBe(401);
+});
+
+test("no request key, no move", async () => {
+  const next = await refusal.rotateAnthropicAccountOnResponseForInstance("anthropic", await bound("anthropic"), {
+    config: f.config, accountId: f.ids[0], model: f.model, sessionKey: "session-one", canRetry: true,
+  });
+  expect(next).toBeNull();
+  expect(f.store.getAccountCredentialWithStatus("anthropic", f.ids[0])?.needsReauth).toBe(true);
+});
+
+test("a pinned account is marked and gets no alternate", async () => {
+  const config = agentRadarPinnedConfig(f.config, { provider: "claude", accountId: f.ids[0] });
+  const next = await refusal.rotateAnthropicAccountOnResponseForInstance("anthropic", await bound("anthropic"), {
+    config, accountId: f.ids[0], model: f.model, sessionKey: "session-one", requestKey: {}, canRetry: true,
+  });
+  expect(next).toBeNull();
+  expect(f.store.getAccountCredentialWithStatus("anthropic", f.ids[0])?.needsReauth).toBe(true);
+});
