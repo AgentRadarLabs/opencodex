@@ -208,7 +208,8 @@ export async function parseAnthropicSidecarSSE(res: Response): Promise<SidecarOu
         // oversized chunk or partial trailing frame is an error. Never await upstream teardown.
         if ((!sawMessageStop && !cleanEof) || value.byteLength > remaining || !trailingCommentsOnly) {
           failure ??= "anthropic sidecar response exceeded the byte limit";
-        } else if (!failure && !sawToolResultError
+        // An error block with a written answer still succeeds, so it still needs the EOF proof.
+        } else if (!failure && !(sawToolResultError && text.trim().length === 0)
           && (stopReason === undefined || stopReason === "end_turn" || stopReason === "stop_sequence")
           && !(await verifyEofAtCap())) {
           failure = "anthropic sidecar response byte limit reached before EOF";

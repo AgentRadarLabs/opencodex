@@ -397,7 +397,7 @@ describe("parseAnthropicSidecarSSE", () => {
     const out = await parseAnthropicSidecarSSE(res);
     expect(out.text).toBe("");
     expect(out.sources).toEqual([]);
-    expect(out.error).toBeDefined();
+    expect(out.error).toBe("anthropic web search returned an error result");
   });
 
   test("an error block after a successful search keeps the written answer and its sources", async () => {
@@ -421,15 +421,18 @@ describe("parseAnthropicSidecarSSE", () => {
     expect(out.sources).toEqual([{ url: "https://bun.sh", title: "Bun" }]);
   });
 
-  test("an error block alone with no answer text reports the error result", async () => {
+  test("an error block with answer text still fails on an incomplete stop reason", async () => {
     const res = sseResponse([
       { type: "content_block_start", index: 0, content_block: { type: "web_search_tool_result", tool_use_id: "srvtoolu_5", content: { type: "web_search_tool_result_error", error_code: "max_uses_exceeded" } } },
       { type: "content_block_stop", index: 0 },
+      { type: "content_block_start", index: 1, content_block: { type: "text", text: "" } },
+      { type: "content_block_delta", index: 1, delta: { type: "text_delta", text: "Bun 1.3 is" } },
+      { type: "content_block_stop", index: 1 },
+      { type: "message_delta", delta: { stop_reason: "max_tokens" } },
       { type: "message_stop" },
     ]);
     const out = await parseAnthropicSidecarSSE(res);
-    expect(out.text).toBe("");
-    expect(out.error).toBe("anthropic web search returned an error result");
+    expect(out.error).toBe("anthropic sidecar produced an incomplete answer");
   });
 
   test("an unterminated frame cannot buffer the stream without bound", async () => {
@@ -568,6 +571,24 @@ describe("Anthropic sidecar byte boundaries", () => {
     const out = await parseAnthropicSidecarSSE(new Response(body));
     expect(out.text).toBe("answer");
     expect(out.error).toBeDefined();
+  });
+
+  test("an error block with an answer still gets the EOF proof at the byte cap", async () => {
+    const errorBlock = `data: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "web_search_tool_result", tool_use_id: "srvtoolu_6", content: { type: "web_search_tool_result_error", error_code: "max_uses_exceeded" } } })}\n\n`;
+    const prefix = errorBlock + `data: ${JSON.stringify({ type: "content_block_delta", delta: { type: "text_delta", text: "answer" } })}\n\n`;
+    const terminal = 'data: {"type":"message_stop"}\n\n';
+    const size = 64 * 1024;
+    const filler = `:${"x".repeat(size - new TextEncoder().encode(prefix + terminal).length - 3)}\n\n`;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(prefix + filler + terminal));
+        controller.enqueue(new TextEncoder().encode('data: {"type":"error"}\n\n'));
+        controller.close();
+      },
+    });
+    const out = await parseAnthropicSidecarSSE(new Response(body));
+    expect(out.text).toBe("answer");
+    expect(out.error).toBe("anthropic sidecar response byte limit reached before EOF");
   });
 
   test("accepts EOF after empty chunks following a terminal at the byte cap", async () => {
