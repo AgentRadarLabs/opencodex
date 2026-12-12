@@ -10,7 +10,7 @@ import type { OcxConfig } from "../types";
 import type { AnthropicRouteDecision } from "./anthropic-model-routes";
 import { anthropicRoutingFor } from "./anthropic-routing";
 import { configuredAnthropicInstance } from "../providers/anthropic-instance";
-import { readAnthropicExtraUsageRefusal } from "../providers/anthropic-billing-refusal";
+import { readAnthropicExtraUsageRefusal, readAnthropicIdentityRefusal } from "../providers/anthropic-billing-refusal";
 import type { AnthropicInstanceId } from "../providers/anthropic-instance-id";
 import { captureAnthropicPhysicalSendOwnership, anthropicPhysicalSendOwnershipIsCurrent,
   type AnthropicPhysicalSendOwnership } from "./anthropic-send-ownership";
@@ -19,6 +19,7 @@ const responseCredentials = new WeakMap<Response, AnthropicPhysicalSendOwnership
 type RetryState = { firstAccountId: string; sameAccount: boolean; detour: boolean };
 const retryStatesByInstance = new Map<AnthropicInstanceId, WeakMap<object, RetryState>>();
 const verdicts = new WeakMap<Response, Promise<boolean | "org-disabled">>();
+const identityVerdicts = new WeakMap<Response, Promise<boolean>>();
 /** AgentRadar (Vadym 12-11): requests that already moved once after a revoked token; a second revoked account keeps its 401. */
 const revokedTokenMoves = new WeakSet<object>();
 
@@ -228,7 +229,25 @@ export async function rotateAnthropicAccountOnResponseForInstance(
       return null;
     }
   } else {
-    // A 400 is account evidence only as Anthropic's exact spent-extra-usage envelope; any other
+    if (response.status === 400) {
+      // Identity verification: mark the account for sign-in and pass the 400 through; marking is no
+      // resend, so no alternate is picked and no second upstream call is made.
+      let identity = identityVerdicts.get(response);
+      if (!identity) { identity = readAnthropicIdentityRefusal(response, options.signal); identityVerdicts.set(response, identity); }
+      if (await identity) {
+        if (options.signal?.aborted || !ownedCurrent()) return null;
+        try {
+          if (await markAccountNeedsReauthIfGeneration(instance, sent.accountId, sent.generation, undefined, "verify_account", store => {
+            const row = store[instance]?.accounts.find(account => account.id === sent.accountId);
+            return !options.signal?.aborted && configuredAnthropicInstance(options.config, instance) === instance
+              && anthropicPhysicalSendOwnershipIsCurrent(sent, store)
+              && (!sent.checkProviderUuid || row?.credential.accountId === sent.providerAccountUuid);
+          })) routing.clearAnthropicSessionAffinityForAccount(sent.accountId);
+        } catch { /* the 400 still reaches the client */ }
+        return null;
+      }
+    }
+    // A 400 is otherwise account evidence only as Anthropic's exact spent-extra-usage envelope; any other
     // 400 is the request's own fault and would fail the same way on every account.
     if (response.status === 400 ? options.allow429Recovery === false : response.status !== 403 || options.allowAccountRefusal === false) return null;
     let verdict = verdicts.get(response);

@@ -1937,6 +1937,7 @@
   "anthropic-agentradar-pool-parity.test.ts": "adapters/anthropic",
   "anthropic-family-claim-429.test.ts": "adapters/anthropic",
   "anthropic-pool-extra-usage-400.test.ts": "adapters/anthropic",
+  "anthropic-identity-verification-400.test.ts": "adapters/anthropic",
   "anthropic-weekly-spent-gate.test.ts": "adapters/anthropic",
   "agentradar-account-pin-parity-e2e.test.ts": "server",
   "terminal-guard-agentradar-rotation.test.ts": "server",
