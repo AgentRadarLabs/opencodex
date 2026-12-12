@@ -628,7 +628,7 @@ test("endpoint wiring: configured bodyStallSec bounds a stalled native passthrou
 
 for (const [model, prependSystem, withSystem] of [
   ["gpt-6.2-sol", true, true],
-  ["gpt-6.2-astra", true, true],
+  ["gpt-6.2-astra", true, true], ["gpt-6.3-astra", true, true],
   ["gpt-6.1-sol", false, true],
   // No top-level system prompt: nothing is prepended and the late system message keeps its place.
   ["gpt-6.2-sol", false, false],
