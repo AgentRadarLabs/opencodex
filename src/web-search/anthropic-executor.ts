@@ -16,6 +16,7 @@ import { estimateTokens } from "../lib/token-estimate";
 import { sseFieldValue } from "../lib/sse-decoder";
 import {
   MAX_SIDECAR_RESPONSE_BYTES,
+  MAX_SIDECAR_STREAM_BYTES,
   cancelReaderWithoutWaiting,
   type WebSearchSource,
 } from "./parse";
@@ -191,13 +192,14 @@ export async function parseAnthropicSidecarSSE(res: Response): Promise<SidecarOu
       if (done) break;
       // A sidecar that never emits a frame separator would otherwise grow `buffer` without
       // limit. Bound the accepted bytes exactly like the Responses sidecar parser does.
-      const remaining = MAX_SIDECAR_RESPONSE_BYTES - responseBytes;
+      // Search results carry large encrypted page blocks: a normal 3-search answer is ~100 KB, so the stream reads to the 1 MiB wire cap like the Responses reader (AGE-6145).
+      const remaining = MAX_SIDECAR_STREAM_BYTES - responseBytes;
       const accepted = value.byteLength <= remaining ? value : value.subarray(0, remaining);
       responseBytes += accepted.byteLength;
       // Preserve a trailing CR until the next chunk so split CRLF remains one line break.
       buffer = (buffer + decoder.decode(accepted, { stream: true })).replace(/\r\n/g, "\n").replace(/\r(?!$)/g, "\n");
       processCompleteFrames();
-      if (responseBytes >= MAX_SIDECAR_RESPONSE_BYTES) {
+      if (responseBytes >= MAX_SIDECAR_STREAM_BYTES) {
         // A trailing CR can complete a CR-only terminal delimiter at the exact boundary.
         if (buffer.endsWith("\r")) {
           buffer = buffer.slice(0, -1) + "\n";

@@ -19,6 +19,7 @@ import {
   resolveSidecarBackend,
 } from "../../src/web-search";
 import { parseAnthropicSidecarSSE, runAnthropicWebSearch } from "../../src/web-search/anthropic-executor";
+import { MAX_SIDECAR_STREAM_BYTES } from "../../src/web-search/parse";
 import { CLAUDE_CODE_SYSTEM_INSTRUCTION } from "../../src/oauth/anthropic";
 import type { AdapterEvent, OcxConfig, OcxParsedRequest, OcxProviderConfig } from "../../src/types";
 import type { ProviderAdapter } from "../../src/adapters/base";
@@ -452,8 +453,40 @@ describe("parseAnthropicSidecarSSE", () => {
     const out = await parseAnthropicSidecarSSE(new Response(body, { status: 200 }));
     expect(cancelled).toBe(true);
     // The cap stops the read long before the producer would have finished on its own.
-    expect(produced).toBeLessThan(1024 * 1024);
+    expect(produced).toBeLessThan(2 * 1024 * 1024);
     expect(out.text).toBe("");
+  });
+
+  test("keeps the full answer of a real-size 3-search stream over 64 KB", async () => {
+    // A normal 3-search answer carries ~3000-char encrypted page blocks: ~98 KB on the wire.
+    const encrypted = "E".repeat(3000);
+    const frames: Record<string, unknown>[] = [{ type: "message_start", message: { id: "msg_01X", type: "message", role: "assistant", content: [] } }];
+    let index = 0;
+    const textBlock = (text: string) => {
+      frames.push({ type: "content_block_start", index, content_block: { type: "text", text: "" } });
+      frames.push({ type: "content_block_delta", index, delta: { type: "text_delta", text } });
+      frames.push({ type: "content_block_stop", index: index++ });
+    };
+    for (let search = 0; search < 3; search++) {
+      const id = `srvtoolu_${search}`;
+      frames.push({ type: "content_block_start", index, content_block: { type: "server_tool_use", id, name: "web_search", input: {} } });
+      frames.push({ type: "content_block_stop", index: index++ });
+      frames.push({ type: "content_block_start", index, content_block: { type: "web_search_tool_result", tool_use_id: id,
+        content: Array.from({ length: 10 }, (_, r) => ({ type: "web_search_result", url: `https://example${search}-${r}.com/page`, title: `Result ${search}.${r}`, encrypted_content: encrypted, page_age: "April 30, 2025" })) } });
+      frames.push({ type: "content_block_stop", index: index++ });
+      if (search === 0) textBlock("Let me look that up. ");
+    }
+    textBlock("Final answer: the sources agree.");
+    frames.push({ type: "message_delta", delta: { stop_reason: "end_turn" } });
+    frames.push({ type: "message_stop" });
+    const res = sseResponse(frames, { chunkSize: 16 * 1024 });
+    const wireBytes = new TextEncoder().encode(frames.map(f => `event: ${f.type}\ndata: ${JSON.stringify(f)}\n\n`).join("")).byteLength;
+    expect(wireBytes).toBeGreaterThan(64 * 1024);
+    expect(wireBytes).toBeLessThan(MAX_SIDECAR_STREAM_BYTES);
+    const out = await parseAnthropicSidecarSSE(res);
+    expect(out.error).toBeUndefined();
+    expect(out.text).toContain("Final answer: the sources agree.");
+    expect(out.sources).toHaveLength(30);
   });
 
   test("empty results (content:[]) with answer text is a success, not an error", async () => {
@@ -502,7 +535,7 @@ describe("Anthropic sidecar byte boundaries", () => {
   test.each(["\n", "\r\n", "\r"])("accepts a complete message_stop at the byte cap with %j framing", async (nl) => {
     const prefix = `data: ${JSON.stringify({ type: "content_block_delta", delta: { type: "text_delta", text: "answer" } })}${nl}${nl}`;
     const terminal = `data: {"type":"message_stop"}${nl}${nl}`;
-    const size = 64 * 1024;
+    const size = MAX_SIDECAR_STREAM_BYTES;
     const filler = `:${"x".repeat(size - new TextEncoder().encode(prefix + terminal).length - 1 - 2 * nl.length)}${nl}${nl}`;
     const body = prefix + filler + terminal;
     expect(new TextEncoder().encode(body).byteLength).toBe(size);
@@ -513,7 +546,7 @@ describe("Anthropic sidecar byte boundaries", () => {
   test("still reports max_tokens when its complete terminal lands at the byte cap", async () => {
     const prefix = `data: ${JSON.stringify({ type: "content_block_delta", delta: { type: "text_delta", text: "partial" } })}\n\n`;
     const terminal = 'data: {"type":"message_delta","delta":{"stop_reason":"max_tokens"}}\n\ndata: {"type":"message_stop"}\n\n';
-    const size = 64 * 1024;
+    const size = MAX_SIDECAR_STREAM_BYTES;
     const filler = `:${"x".repeat(size - new TextEncoder().encode(prefix + terminal).length - 3)}\n\n`;
     const out = await parseAnthropicSidecarSSE(new Response(prefix + filler + terminal));
     expect(out.text).toBe("partial");
@@ -523,7 +556,7 @@ describe("Anthropic sidecar byte boundaries", () => {
   test("accepts a complete successful stop-reason delta and clean EOF at the byte cap", async () => {
     const prefix = `data: ${JSON.stringify({ type: "content_block_delta", delta: { type: "text_delta", text: "answer" } })}\n\n`;
     const terminal = 'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n';
-    const size = 64 * 1024;
+    const size = MAX_SIDECAR_STREAM_BYTES;
     const filler = `:${"x".repeat(size - new TextEncoder().encode(prefix + terminal).length - 3)}\n\n`;
     const out = await parseAnthropicSidecarSSE(new Response(prefix + filler + terminal));
     expect(out).toEqual({ text: "answer", sources: [] });
@@ -532,7 +565,7 @@ describe("Anthropic sidecar byte boundaries", () => {
   test("does not accept a successful stop-reason delta when EOF is not clean at the cap", async () => {
     const prefix = `data: ${JSON.stringify({ type: "content_block_delta", delta: { type: "text_delta", text: "answer" } })}\n\n`;
     const terminal = 'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n';
-    const size = 64 * 1024;
+    const size = MAX_SIDECAR_STREAM_BYTES;
     const filler = `:${"x".repeat(size - new TextEncoder().encode(prefix + terminal).length - 3)}\n\n`;
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
@@ -549,7 +582,7 @@ describe("Anthropic sidecar byte boundaries", () => {
   test("does not hide over-cap bytes after a complete terminal in the same chunk", async () => {
     const prefix = `data: ${JSON.stringify({ type: "content_block_delta", delta: { type: "text_delta", text: "answer" } })}\n\n`;
     const terminal = 'data: {"type":"message_stop"}\n\n';
-    const size = 64 * 1024;
+    const size = MAX_SIDECAR_STREAM_BYTES;
     const filler = `:${"x".repeat(size - new TextEncoder().encode(prefix + terminal).length - 3)}\n\n`;
     const out = await parseAnthropicSidecarSSE(new Response(prefix + filler + terminal + "x"));
     expect(out.text).toBe("answer");
@@ -559,7 +592,7 @@ describe("Anthropic sidecar byte boundaries", () => {
   test("does not hide over-cap bytes in a later chunk after a terminal", async () => {
     const prefix = `data: ${JSON.stringify({ type: "content_block_delta", delta: { type: "text_delta", text: "answer" } })}\n\n`;
     const terminal = 'data: {"type":"message_stop"}\n\n';
-    const size = 64 * 1024;
+    const size = MAX_SIDECAR_STREAM_BYTES;
     const filler = `:${"x".repeat(size - new TextEncoder().encode(prefix + terminal).length - 3)}\n\n`;
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
@@ -577,7 +610,7 @@ describe("Anthropic sidecar byte boundaries", () => {
     const errorBlock = `data: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "web_search_tool_result", tool_use_id: "srvtoolu_6", content: { type: "web_search_tool_result_error", error_code: "max_uses_exceeded" } } })}\n\n`;
     const prefix = errorBlock + `data: ${JSON.stringify({ type: "content_block_delta", delta: { type: "text_delta", text: "answer" } })}\n\n`;
     const terminal = 'data: {"type":"message_stop"}\n\n';
-    const size = 64 * 1024;
+    const size = MAX_SIDECAR_STREAM_BYTES;
     const filler = `:${"x".repeat(size - new TextEncoder().encode(prefix + terminal).length - 3)}\n\n`;
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
@@ -594,7 +627,7 @@ describe("Anthropic sidecar byte boundaries", () => {
   test("accepts EOF after empty chunks following a terminal at the byte cap", async () => {
     const prefix = `data: ${JSON.stringify({ type: "content_block_delta", delta: { type: "text_delta", text: "answer" } })}\n\n`;
     const terminal = 'data: {"type":"message_stop"}\n\n';
-    const size = 64 * 1024;
+    const size = MAX_SIDECAR_STREAM_BYTES;
     const filler = `:${"x".repeat(size - new TextEncoder().encode(prefix + terminal).length - 3)}\n\n`;
     let pulls = 0;
     const body = new ReadableStream<Uint8Array>({
@@ -611,7 +644,7 @@ describe("Anthropic sidecar byte boundaries", () => {
   test("does not wait indefinitely when EOF cannot be verified at the byte cap", async () => {
     const prefix = `data: ${JSON.stringify({ type: "content_block_delta", delta: { type: "text_delta", text: "answer" } })}\n\n`;
     const terminal = 'data: {"type":"message_stop"}\n\n';
-    const size = 64 * 1024;
+    const size = MAX_SIDECAR_STREAM_BYTES;
     const filler = `:${"x".repeat(size - new TextEncoder().encode(prefix + terminal).length - 3)}\n\n`;
     let cancelled = false;
     const body = new ReadableStream<Uint8Array>({
@@ -636,7 +669,7 @@ describe("Anthropic sidecar byte boundaries", () => {
       import { parseAnthropicSidecarSSE } from ${JSON.stringify(repoPath("src/web-search/anthropic-executor.ts"))};
       const prefix = 'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"answer"}}\\n\\n';
       const terminal = 'data: {"type":"message_stop"}\\n\\n';
-      const filler = ':' + 'x'.repeat(65536 - new TextEncoder().encode(prefix + terminal).length - 3) + '\\n\\n';
+      const filler = ':' + 'x'.repeat(${MAX_SIDECAR_STREAM_BYTES} - new TextEncoder().encode(prefix + terminal).length - 3) + '\\n\\n';
       const body = new ReadableStream({
         start(c) { c.enqueue(new TextEncoder().encode(prefix + filler + terminal)); },
         pull(c) { c.enqueue(new Uint8Array(0)); },
@@ -661,14 +694,14 @@ describe("Anthropic sidecar byte boundaries", () => {
       });
     } finally { clearTimeout(watchdog); }
   }, 10_000);
-  test.each([64 * 1024, 80 * 1024])("preserves complete prefix frames at %i bytes without awaiting cancel", async (size) => {
+  test.each([MAX_SIDECAR_STREAM_BYTES, MAX_SIDECAR_STREAM_BYTES + 16 * 1024])("preserves complete prefix frames at %i bytes without awaiting cancel", async (size) => {
     const prefix = `data: ${JSON.stringify({ type: "content_block_delta", delta: { type: "text_delta", text: "prefix 한글" } })}\n\n`;
     const tail = `data: ${JSON.stringify({ type: "content_block_delta", delta: { type: "text_delta", text: "discard" } })}`;
     const encoder = new TextEncoder();
     // The final unterminated frame is syntactically valid exactly at the cap.
     // EOF flush must not fold it after cancellation.
-    const body = prefix + ":" + "x".repeat(64 * 1024 - encoder.encode(prefix + "\n\n" + tail).length - 1) + "\n\n" + tail;
-    const bytes = encoder.encode(body + "z".repeat(size - 64 * 1024));
+    const body = prefix + ":" + "x".repeat(MAX_SIDECAR_STREAM_BYTES - encoder.encode(prefix + "\n\n" + tail).length - 1) + "\n\n" + tail;
+    const bytes = encoder.encode(body + "z".repeat(size - MAX_SIDECAR_STREAM_BYTES));
     let cancelled = false;
     const res = new Response(new ReadableStream<Uint8Array>({
       start(controller) { controller.enqueue(bytes); },
