@@ -96,3 +96,15 @@ export async function readAnthropicExtraUsageRefusal(response: Response, signal?
     && readAnthropicErrorEnvelope(response, signal, payload => isAnthropicExtraUsageRefusal(payload, EXTRA_USAGE_ROTATION)
       || isAnthropicExtraUsageRefusal(payload, ANTHROPIC_SPEND_LIMIT));
 }
+
+// Anthropic's 400 when the account must verify its identity. Start-anchored on the whole message and
+// never on error.type (unrecorded): a client value echoed later in other text cannot match.
+export const ANTHROPIC_IDENTITY_VERIFICATION = /^identity verification is required\b/i;
+
+/** Account-scoped identity-verification evidence: the account is marked, nothing is resent. */
+export async function readAnthropicIdentityRefusal(response: Response, signal?: AbortSignal): Promise<boolean> {
+  return response.status === 400
+    && readAnthropicErrorEnvelope(response, signal, payload => record(payload) && payload.type === "error" && record(payload.error)
+      && payload.error.code == null && typeof payload.error.message === "string"
+      && ANTHROPIC_IDENTITY_VERIFICATION.test(payload.error.message.trim()));
+}

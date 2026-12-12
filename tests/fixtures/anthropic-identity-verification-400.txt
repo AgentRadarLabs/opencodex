@@ -1,0 +1,4 @@
+# Message recorded from a real hosted session 2026-12 (Claude Code showed "API Error: 400 Identity verification is required to continue.").
+# Envelope shape is Anthropic's standard error envelope; error.type is the standard one, not recorded.
+# The fork matches the message only, never error.type. Lines starting with "#" are not part of the body.
+{"type":"error","error":{"type":"invalid_request_error","message":"Identity verification is required to continue."}}
