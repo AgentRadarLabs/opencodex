@@ -208,7 +208,8 @@ export async function parseAnthropicSidecarSSE(res: Response): Promise<SidecarOu
         // oversized chunk or partial trailing frame is an error. Never await upstream teardown.
         if ((!sawMessageStop && !cleanEof) || value.byteLength > remaining || !trailingCommentsOnly) {
           failure ??= "anthropic sidecar response exceeded the byte limit";
-        } else if (!failure && !sawToolResultError
+        // An error block with a written answer still succeeds, so it still needs the EOF proof.
+        } else if (!failure && !(sawToolResultError && text.trim().length === 0)
           && (stopReason === undefined || stopReason === "end_turn" || stopReason === "stop_sequence")
           && !(await verifyEofAtCap())) {
           failure = "anthropic sidecar response byte limit reached before EOF";
@@ -227,7 +228,8 @@ export async function parseAnthropicSidecarSSE(res: Response): Promise<SidecarOu
   }
 
   const trimmed = text.trim();
-  if (sawToolResultError) failure ??= "anthropic web search returned an error result";
+  // An error block only fails the search when no answer was written: a later search hitting max_uses must not discard an answer already written.
+  if (sawToolResultError && trimmed.length === 0) failure ??= "anthropic web search returned an error result";
   if (stopReason !== undefined && stopReason !== "end_turn" && stopReason !== "stop_sequence") {
     failure ??= "anthropic sidecar produced an incomplete answer";
   }
