@@ -266,7 +266,6 @@ describe("parseAnthropicSidecarSSE", () => {
   test.each([
     ["upstream error", [partial, { type: "error", error: { type: "overloaded_error" } }]],
     ["missing completion", [partial]],
-    ["search tool error", [{ type: "content_block_start", content_block: { type: "web_search_tool_result", content: { type: "web_search_tool_result_error", error_code: "max_uses_exceeded" } } }, partial, { type: "message_stop" }]],
     ["max_tokens", [partial, delta("max_tokens"), { type: "message_stop" }]],
     ["error stop reason", [partial, delta("error"), { type: "message_stop" }]],
     ["empty stop reason", [partial, delta(""), { type: "message_stop" }]],
@@ -399,6 +398,38 @@ describe("parseAnthropicSidecarSSE", () => {
     expect(out.text).toBe("");
     expect(out.sources).toEqual([]);
     expect(out.error).toBeDefined();
+  });
+
+  test("an error block after a successful search keeps the written answer and its sources", async () => {
+    const res = sseResponse([
+      { type: "message_start" },
+      { type: "content_block_start", index: 0, content_block: { type: "web_search_tool_result", tool_use_id: "srvtoolu_1", content: [
+        { type: "web_search_result", url: "https://bun.sh", title: "Bun" },
+      ] } },
+      { type: "content_block_stop", index: 0 },
+      { type: "content_block_start", index: 1, content_block: { type: "web_search_tool_result", tool_use_id: "srvtoolu_4", content: { type: "web_search_tool_result_error", error_code: "max_uses_exceeded" } } },
+      { type: "content_block_stop", index: 1 },
+      { type: "content_block_start", index: 2, content_block: { type: "text", text: "" } },
+      { type: "content_block_delta", index: 2, delta: { type: "text_delta", text: "Bun 1.3 is out." } },
+      { type: "content_block_stop", index: 2 },
+      { type: "message_delta", delta: { stop_reason: "end_turn" } },
+      { type: "message_stop" },
+    ]);
+    const out = await parseAnthropicSidecarSSE(res);
+    expect(out.error).toBeUndefined();
+    expect(out.text).toBe("Bun 1.3 is out.");
+    expect(out.sources).toEqual([{ url: "https://bun.sh", title: "Bun" }]);
+  });
+
+  test("an error block alone with no answer text reports the error result", async () => {
+    const res = sseResponse([
+      { type: "content_block_start", index: 0, content_block: { type: "web_search_tool_result", tool_use_id: "srvtoolu_5", content: { type: "web_search_tool_result_error", error_code: "max_uses_exceeded" } } },
+      { type: "content_block_stop", index: 0 },
+      { type: "message_stop" },
+    ]);
+    const out = await parseAnthropicSidecarSSE(res);
+    expect(out.text).toBe("");
+    expect(out.error).toBe("anthropic web search returned an error result");
   });
 
   test("an unterminated frame cannot buffer the stream without bound", async () => {

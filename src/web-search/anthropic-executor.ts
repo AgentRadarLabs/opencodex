@@ -227,7 +227,8 @@ export async function parseAnthropicSidecarSSE(res: Response): Promise<SidecarOu
   }
 
   const trimmed = text.trim();
-  if (sawToolResultError) failure ??= "anthropic web search returned an error result";
+  // An error block only fails the search when no answer was written: a later search hitting max_uses must not discard an answer already written.
+  if (sawToolResultError && trimmed.length === 0) failure ??= "anthropic web search returned an error result";
   if (stopReason !== undefined && stopReason !== "end_turn" && stopReason !== "stop_sequence") {
     failure ??= "anthropic sidecar produced an incomplete answer";
   }
