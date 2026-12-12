@@ -1695,7 +1695,7 @@ test("Claude Desktop PUT allows deleting an unavailable route, but rejects modif
 
     // Adding a newly unavailable assignment is rejected with 400.
     const addEdit = structuredClone(deleteResult.profile);
-    addEdit.assignments["missing/new-model"] = { family: "fable", alias: "claude-opus-4-8-20260102" };
+    addEdit.assignments["missing/new-model"] = { family: "fable", alias: "claude-opus-4-8-20350101" };
     addEdit.defaults.fable = "missing/new-model";
     const putAdd = await fetch(new URL("/api/claude-desktop", server.url), {
       method: "PUT",

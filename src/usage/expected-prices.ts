@@ -377,6 +377,12 @@ const GPT62_PRICING = [
   { modelId: "gpt-6.2-astra", cost4: { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10 } },
 ];
 const GPT62_VERIFIED_AT = "2026-11-18";
+// GPT-6.3 Astra (2026-12-11): same $8 / $0.40 / $10 / $40 and >272K tier as 6.2 Astra; Fast is 2x.
+// Only the OpenAI routes are priced here; no OpenRouter or Devin row is seeded for it yet.
+const GPT63_PRICING = [
+  { modelId: "gpt-6.3-astra", cost4: { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10 } },
+];
+const GPT63_VERIFIED_AT = "2026-12-12";
 
 export const EXPECTED_PRICE_OVERLAYS: readonly ExpectedPriceOverlay[] = [
   ...GPT62_PRICING.flatMap(({ modelId, cost4 }): ExpectedPriceOverlay[] => {
@@ -390,6 +396,13 @@ export const EXPECTED_PRICE_OVERLAYS: readonly ExpectedPriceOverlay[] = [
         provider, modelId: modelId.replaceAll(".", "-"), cost4,
         source: `derived: OpenAI API list price ${source}; Devin uid mirrors gpt-6-1-sol`, verifiedAt: GPT62_VERIFIED_AT, status: "verified-derived",
       })),
+    ];
+  }),
+  ...GPT63_PRICING.flatMap(({ modelId, cost4 }): ExpectedPriceOverlay[] => {
+    const source = `https://developers.openai.com/api/docs/models/${modelId}`;
+    return [
+      { provider: "openai-apikey", modelId, cost4, source, verifiedAt: GPT63_VERIFIED_AT, status: "verified" },
+      { provider: "openai", modelId, cost4, source: `API-reference comparison estimate: ${source}`, verifiedAt: GPT63_VERIFIED_AT, status: "verified-derived" },
     ];
   }),
   { provider: "openai-apikey", modelId: "gpt-6-astra", cost4: GPT6_ASTRA, source: ASTRA_API_PRICING, verifiedAt: "2026-09-05", status: "verified" },
@@ -825,6 +838,10 @@ export const PRIORITY_PRICING_RULES: readonly PriorityPricingRule[] = [
     provider, modelId, multiplier: 2,
     source: "https://developers.openai.com/api/docs/pricing", verifiedAt: GPT62_VERIFIED_AT,
   }))),
+  ...GPT63_PRICING.flatMap(({ modelId }) => ["openai", "openai-apikey"].map((provider): PriorityPricingRule => ({
+    provider, modelId, multiplier: 2,
+    source: "https://developers.openai.com/api/docs/models/gpt-6.3-astra", verifiedAt: GPT63_VERIFIED_AT,
+  }))),
   ...["openai", "openai-apikey"].flatMap(provider =>
     Object.entries(PRIORITY_MULTIPLIERS)
       // Daybreak's `gpt-` selector belongs to ChatGPT/Codex accounts; its bare selector belongs
@@ -999,6 +1016,12 @@ export const CONTEXT_TIERS: readonly ContextTier[] = [
       source: "https://openrouter.ai/api/v1/models", verifiedAt: GPT62_VERIFIED_AT,
     },
   ]),
+  ...GPT63_PRICING.flatMap(({ modelId }): ContextTier[] =>
+    ["openai", "openai-apikey"].map((provider): ContextTier => ({
+      provider, modelId, thresholdInputTokens: 272_000, inclusive: false,
+      multiplier: OPENAI_LONG_CONTEXT, confirmedPriorityRelation: "stack",
+      source: `https://developers.openai.com/api/docs/models/${modelId}`, verifiedAt: GPT63_VERIFIED_AT,
+    }))),
   // Reference bands on preemptive/subscription surfaces follow their reference price, not billing.
   ...[
     ...["anthropic", "anthropic-apikey", "opencode-go", "opencode-zen", "venice", "github-copilot", "devin", "devin-cli", "claude-cli"].map(provider => [provider, "claude-haiku-5-5"]),

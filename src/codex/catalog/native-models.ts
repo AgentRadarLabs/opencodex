@@ -62,6 +62,13 @@ export const NATIVE_GPT62_SOL_MODEL = "gpt-6.2-sol";
 export const NATIVE_GPT62_ASTRA_MODEL = "gpt-6.2-astra";
 
 /**
+ * GPT-6.3 Astra, released 2026-12-11 (https://developers.openai.com/api/docs/models/gpt-6.3-astra).
+ * Listed like GPT-6.2 Astra: self-described, ungated, Fast only. The model page lists no Ultrafast
+ * support, so it is not in NATIVE_ULTRAFAST_MODELS. No default or roster migration.
+ */
+export const NATIVE_GPT63_ASTRA_MODEL = "gpt-6.3-astra";
+
+/**
  * Unreleased GPT-6 Astra variant. No public row exists anywhere — neither the codex-rs bundle nor
  * the 2026-09-23 main-account roster probe carries it — so it is ACCOUNT-GATED: hidden and
  * request-refused until an authenticated `/models` roster lists it for that account. Absence is
@@ -167,6 +174,7 @@ const selfDescribedNativeModels = new Set<string>([
   NATIVE_GPT61_TERRA_MODEL,
   NATIVE_GPT62_SOL_MODEL,
   NATIVE_GPT62_ASTRA_MODEL,
+  NATIVE_GPT63_ASTRA_MODEL,
 ]);
 
 export const SELF_DESCRIBED_NATIVE_OPENAI_MODELS: ReadonlySet<string> = selfDescribedNativeModels;
@@ -273,6 +281,7 @@ export const BUILT_IN_NATIVE_OPENAI_MODELS: readonly string[] = Object.freeze([
   NATIVE_GPT61_TERRA_MODEL,
   NATIVE_GPT62_SOL_MODEL,
   NATIVE_GPT62_ASTRA_MODEL,
+  NATIVE_GPT63_ASTRA_MODEL,
   NATIVE_GPT6_ASTRA_MINOR_MODEL,
 ]);
 
@@ -421,4 +430,5 @@ export const NATIVE_MAIN_DRAIN_SENTINEL_MODELS: ReadonlySet<string> = new Set([
   NATIVE_GPT61_TERRA_MODEL,
   NATIVE_GPT62_SOL_MODEL,
   NATIVE_GPT62_ASTRA_MODEL,
+  NATIVE_GPT63_ASTRA_MODEL,
 ]);
