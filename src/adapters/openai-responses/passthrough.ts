@@ -27,7 +27,7 @@ import { rewriteRoutedNamespaceToolsForUpstream } from "../../responses/namespac
 import { repairLegacyDottedToolCallNames } from "../../responses/legacy-dotted-tool-name-repair";
 import { preparePlaintextV2AgentMessages } from "../../responses/plaintext-v2-agent-messages";
 import { isMetaAiResponsesDestination, rewriteMuseToolNamesForUpstream } from "../../responses/muse-tool-name-alias";
-import { NATIVE_GPT62_ASTRA_MODEL, NATIVE_GPT62_SOL_MODEL } from "../../codex/catalog/native-models";
+import { NATIVE_GPT62_ASTRA_MODEL, NATIVE_GPT62_SOL_MODEL, NATIVE_GPT63_ASTRA_MODEL } from "../../codex/catalog/native-models";
 import { buildResponsesTransport } from "./transport";
 export { FORWARD_HEADERS } from "./transport";
 import { normalizeResponsesCodeMode } from "../responses-code-mode";
@@ -499,10 +499,11 @@ export function createResponsesPassthroughAdapter(provider: OcxProviderConfig): 
       }
       if (isCanonicalOpenAiForwardProvider(provider)) {
         if (parsed._anthropicInbound === true && !parsed._compactionRequest && isPlainObject(finalBody)
-          && (finalBody.model === NATIVE_GPT62_SOL_MODEL || finalBody.model === NATIVE_GPT62_ASTRA_MODEL)
+          && (finalBody.model === NATIVE_GPT62_SOL_MODEL || finalBody.model === NATIVE_GPT62_ASTRA_MODEL
+            || finalBody.model === NATIVE_GPT63_ASTRA_MODEL)
           && typeof finalBody.instructions === "string" && finalBody.instructions.length > 0
           && Array.isArray(finalBody.input)) {
-          // GPT-6.2 can reuse the Claude system prompt when it is part of the input prefix.
+          // GPT-6.2 and GPT-6.3 Astra can reuse the Claude system prompt when it is part of the input prefix.
           const { instructions, input, ...rest } = finalBody;
           finalBody = {
             ...rest,
