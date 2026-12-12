@@ -139,4 +139,14 @@ for (const instance of instances) {
       if (previous === undefined) delete process.env.OPENCODEX_AGENTRADAR; else process.env.OPENCODEX_AGENTRADAR = previous;
     }
   });
+  test(instance + ": AGE-6716 identity verification 400 reaches the client after one send and holds the account", async () => {
+    // Sentence recorded from a real session; the envelope around it is the assumed standard Anthropic shape.
+    reply = () => Response.json({ type: "error", error: { type: "invalid_request_error",
+      message: "Identity verification is required to continue." } }, { status: 400 });
+    const response = await post(instance);
+    expect(response.status).toBe(400);
+    expect(sends.map(send => send.token)).toEqual(["Bearer synthetic-" + instance + "-1-access"]);
+    const row = store.getAccountSet(instance)!.accounts.find(account => account.id === fixture.ids[0])!;
+    expect({ needsReauth: row.needsReauth, reason: row.needsReauthReason }).toEqual({ needsReauth: true, reason: "verify_account" });
+  });
 }

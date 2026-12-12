@@ -10,17 +10,17 @@ import { fixturePath } from "../../helpers/repo-root";
 // The account is held with needsReauthReason "verify_account"; the 400 passes through, nothing is resent.
 const RECORDED_ENVELOPE = readFileSync(fixturePath("anthropic-identity-verification-400.txt"), "utf8")
   .split("\n").filter(line => line.trim() !== "" && !line.startsWith("#")).join("\n");
+// The fixture records the SENTENCE only. These envelopes are an ASSUMED shape (Anthropic's standard error envelope), not recorded.
 const envelope = (message: string, type = "invalid_request_error") => JSON.stringify({ type: "error", error: { type, message } });
 
 let f: AnthropicInstanceFixture;
 let refusal: typeof import("../../../src/oauth/anthropic-account-refusal");
 let ownership: typeof import("../../../src/oauth/anthropic-send-ownership");
 const originalFetch = globalThis.fetch;
-let upstreamCalls = 0;
+let lastOwner: ReturnType<typeof import("../../../src/oauth/anthropic-send-ownership").captureAnthropicPhysicalSendOwnership> = null;
 const instances = ["anthropic", "anthropic2"] as const;
 
 beforeEach(async () => {
-  upstreamCalls = 0;
   f = await createAnthropicInstanceFixture();
   await f.seed();
   refusal = await import("../../../src/oauth/anthropic-account-refusal");
@@ -31,17 +31,15 @@ afterEach(async () => {
   await f?.dispose();
 });
 
-/** One physical send: the only upstream fetch of the request, answered with the given 400. */
+/** One admitted send answered with the given body and status; the session is affine to the account before the answer. */
 async function bound(instance: AnthropicInstanceId, body = RECORDED_ENVELOPE, status = 400) {
-  globalThis.fetch = (async () => {
-    upstreamCalls++;
-    return new Response(body, { status, headers: { "content-type": "application/json" } });
-  }) as typeof fetch;
   const { snapshot } = await f.admit(instance, "session-one");
   expect(snapshot).not.toBeNull();
   const owner = ownership.captureAnthropicPhysicalSendOwnership(snapshot!);
   expect(owner).not.toBeNull();
-  const response = await fetch("https://api.anthropic.com/v1/messages", { method: "POST" });
+  lastOwner = owner;
+  expect(f.routing.anthropicRoutingFor(instance).anthropicSessionAffinitySizeForTests()).toBe(1);
+  const response = new Response(body, { status, headers: { "content-type": "application/json" } });
   refusal.bindAnthropicRefusalCredentialForSend(response, owner!);
   return response;
 }
@@ -51,23 +49,19 @@ const held = (instance: AnthropicInstanceId) => {
   return { needsReauth: account?.needsReauth, needsReauthReason: account?.needsReauthReason };
 };
 
-const rotate = (instance: AnthropicInstanceId, response: Response, config = f.config) =>
+const rotate = (instance: AnthropicInstanceId, response: Response, config = f.config,
+  extra: { canRetry?: boolean; allow429Recovery?: boolean; signal?: AbortSignal } = {}) =>
   refusal.rotateAnthropicAccountOnResponseForInstance(instance, response, {
-    config, accountId: f.ids[0], model: f.model, sessionKey: "session-one", requestKey: {}, canRetry: true,
+    config, accountId: f.ids[0], model: f.model, sessionKey: "session-one", requestKey: {}, canRetry: true, ...extra,
   });
-
-test("the recorded fixture is one Anthropic envelope around the recorded sentence", () => {
-  expect(JSON.parse(RECORDED_ENVELOPE)).toEqual({ type: "error", error: { type: "invalid_request_error",
-    message: "Identity verification is required to continue." } });
-});
+const unmarked = (instance: AnthropicInstanceId) => f.store.getAccountCredentialWithStatus(instance, f.ids[0])?.needsReauth;
 
 for (const instance of instances) {
   test(instance + ": identity verification 400 marks verify_account, sends nothing more, keeps the body", async () => {
     const response = await bound(instance);
-    expect(upstreamCalls).toBe(1);
+    // next === null is the no-resend proof: no alternate account is picked, so no second send is made.
     const next = await rotate(instance, response);
     expect(next).toBeNull();
-    expect(upstreamCalls).toBe(1);
     expect(held(instance)).toEqual({ needsReauth: true, needsReauthReason: "verify_account" });
     expect(f.routing.anthropicRoutingFor(instance).anthropicSessionAffinitySizeForTests()).toBe(0);
     expect(f.routing.anthropicRoutingFor(instance).getEligibleAnthropicAccounts()).toEqual([f.ids[1]]);
@@ -98,18 +92,17 @@ test("a message that only contains the phrase later (an echo) leaves the account
   ]) {
     const response = await bound("anthropic", envelope(message));
     expect(await rotate("anthropic", response)).toBeNull();
-    expect(upstreamCalls).toBe(1);
-    upstreamCalls = 0;
-    expect(f.store.getAccountCredentialWithStatus("anthropic", f.ids[0])?.needsReauth).toBeFalsy();
+      expect(f.store.getAccountCredentialWithStatus("anthropic", f.ids[0])?.needsReauth).toBeFalsy();
     expect(response.status).toBe(400);
   }
 });
 
 test("the same text on a non-400 status does not mark", async () => {
-  for (const status of [401, 403, 429, 500]) {
+  // A 429 keeps its own existing quota path (it may pick an alternate); the identity text adds nothing to it.
+  for (const [status, expected] of [[401, null], [403, null], [429, "shared-slot-1"], [500, null]] as const) {
     const response = await bound("anthropic", RECORDED_ENVELOPE, status);
-    await rotate("anthropic", response);
-    expect(f.store.getAccountCredentialWithStatus("anthropic", f.ids[0])?.needsReauth).toBeFalsy();
+    expect(await rotate("anthropic", response)).toBe(expected);
+    expect(unmarked("anthropic")).toBeFalsy();
   }
 });
 
@@ -117,6 +110,40 @@ test("a pinned account is marked and gets no alternate", async () => {
   const config = agentRadarPinnedConfig(f.config, { provider: "claude", accountId: f.ids[0] });
   const next = await rotate("anthropic", await bound("anthropic"), config);
   expect(next).toBeNull();
-  expect(upstreamCalls).toBe(1);
+  expect(held("anthropic")).toEqual({ needsReauth: true, needsReauthReason: "verify_account" });
+});
+
+for (const instance of instances) {
+  test(instance + ": a credential replaced while the body is read leaves the account unmarked", async () => {
+    const response = await bound(instance);
+    await f.store.mutateStore(auth => {
+      auth[instance]!.accounts.find(account => account.id === f.ids[0])!.credential.access = "replaced-access-token";
+    });
+    expect(await rotate(instance, response)).toBeNull();
+    expect(unmarked(instance)).toBe(false);
+    expect(response.status).toBe(400);
+  });
+}
+
+test("an aborted signal does not mark", async () => {
+  const abort = new AbortController();
+  const response = await bound("anthropic");
+  abort.abort();
+  expect(await rotate("anthropic", response, f.config, { signal: abort.signal })).toBeNull();
+  expect(unmarked("anthropic")).toBe(false);
+});
+
+test("with canRetry false and allow429Recovery false the identity 400 still marks and returns null", async () => {
+  const next = await rotate("anthropic", await bound("anthropic"), f.config, { canRetry: false, allow429Recovery: false });
+  expect(next).toBeNull();
+  expect(held("anthropic")).toEqual({ needsReauth: true, needsReauthReason: "verify_account" });
+  expect(f.routing.anthropicRoutingFor("anthropic").anthropicSessionAffinitySizeForTests()).toBe(0);
+});
+
+test("a second identity 400 on the already-held account is a no-op", async () => {
+  expect(await rotate("anthropic", await bound("anthropic"))).toBeNull();
+  const again = new Response(RECORDED_ENVELOPE, { status: 400, headers: { "content-type": "application/json" } });
+  refusal.bindAnthropicRefusalCredentialForSend(again, lastOwner!);
+  expect(await rotate("anthropic", again)).toBeNull();
   expect(held("anthropic")).toEqual({ needsReauth: true, needsReauthReason: "verify_account" });
 });
