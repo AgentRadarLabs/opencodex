@@ -37,7 +37,10 @@ fail() {
 [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "workflow SHA must be a full 40-character commit SHA"
 [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || fail "source SHA must be a full 40-character commit SHA"
 case "$NPM_DIST_TAG" in
-  latest) [[ "$RELEASE_VERSION" != *-* ]] || fail "version does not match npm dist-tag 'latest'" ;;
+  # The AgentRadar fork stamps its releases x.y.z-vadymhimself.N (FORK-DELTA.md): that one suffix is a stable fork
+  # release, never a prerelease; any other suffix still refuses 'latest'.
+  latest) [[ "$RELEASE_VERSION" != *-* || "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-vadymhimself\.[0-9]+$ ]] \
+    || fail "version does not match npm dist-tag 'latest'" ;;
   preview) [[ "$RELEASE_VERSION" == *-preview.* ]] || fail "version does not match npm dist-tag 'preview'" ;;
   *) fail "invalid npm dist-tag '${NPM_DIST_TAG}'" ;;
 esac
