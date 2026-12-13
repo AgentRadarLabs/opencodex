@@ -86,6 +86,7 @@ describe("per-request summary line", () => {
   test("the line never carries the raw key id, the raw account label or prompt text", () => {
     const line = usageLogLine({
       ...entry({
+        accountLogLabel: ACCT_B,
         attempts: [
           { status: 429, accountLogLabel: ACCT_A },
           { status: 200, accountLogLabel: ACCT_B },
