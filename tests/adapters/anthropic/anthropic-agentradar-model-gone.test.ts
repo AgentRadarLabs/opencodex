@@ -5,6 +5,7 @@
 import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { bindAnthropicRefusalCredential, rotateAnthropicAccountOnResponse } from "../../../src/oauth/anthropic-account-refusal";
+import { anthropicFamilyRejected, anthropicModelExhausted } from "../../../src/oauth/anthropic-model-quota";
 import { createAnthropicInstanceFixture, instanceFixtureCredential, type AnthropicInstanceFixture } from "../../helpers/anthropic-instance-fixture";
 
 const originalAgentRadar = process.env.OPENCODEX_AGENTRADAR;
@@ -59,6 +60,17 @@ const accountIdForToken = (token: string): string => {
 const gone = (): Response => new Response(GONE_BODY, { status: 404, headers: { "content-type": "application/json" } });
 const eligible = () => f.routing.anthropicRoutingFor("anthropic").getEligibleAnthropicAccounts(Date.now());
 
+/** No health, cooldown, family-quota or model-exhausted record on either account. */
+function expectNoRecords(A: string, B: string): void {
+  for (const id of [A, B]) {
+    expect(f.routing.anthropicRoutingFor("anthropic").getAnthropicAccountHealthSnapshot(id), `health ${id}`).toBeNull();
+    expect(anthropicFamilyRejected(id, GONE_MODEL), `family rejected ${id}`).toBe(false);
+    expect(anthropicModelExhausted(id, GONE_MODEL), `model exhausted ${id}`).toBe(false);
+    expect(anthropicFamilyRejected(id, f.model), `family rejected (requested) ${id}`).toBe(false);
+    expect(anthropicModelExhausted(id, f.model), `model exhausted (requested) ${id}`).toBe(false);
+  }
+}
+
 async function seed(): Promise<void> {
   await f.seed(["anthropic"]);
   f.config.providers.anthropic!.fetch = (async (_input, init) => {
@@ -89,7 +101,7 @@ describe("a retired Anthropic model never costs an account move or hold", () => 
     expect(calls.filter(id => id === B)).toHaveLength(0);
     expect(eligible()).toContain(A);
     expect(eligible()).toContain(B);
-    expect(f.routing.anthropicRoutingFor("anthropic").getAnthropicAccountHealthSnapshot(A)).toBeNull();
+    expectNoRecords(A, B);
   });
 
   test("a second request of the same session goes to A again: still one call each, B never called", async () => {
@@ -99,16 +111,26 @@ describe("a retired Anthropic model never costs an account move or hold", () => 
     for (let i = 0; i < 2; i++) expect((await send(key)).response.status).toBe(404);
     expect(calls).toEqual([A, A]);
     expect(eligible()).toContain(A);
+    expect(eligible()).toContain(B);
+    expectNoRecords(A, B);
   });
 
-  test("the refusal path itself: a 404 not_found_error returns no alternate and records no health on either account", async () => {
+  test("the refusal path itself: a 404 not_found_error returns no alternate and records nothing, while a 403 account refusal on the same binding does move to B", async () => {
     await seed();
     const [A, B] = f.ids;
+    const routing = f.routing.anthropicRoutingFor("anthropic");
+    const options = { config: f.config, accountId: A, model: GONE_MODEL, canRetry: true, requestKey: {} };
+    const snapshot = await routing.getAnthropicPoolAccessSnapshot(A);
     const response = gone();
-    bindAnthropicRefusalCredential(response, await f.routing.anthropicRoutingFor("anthropic").getAnthropicPoolAccessSnapshot(A));
-    const moved = await rotateAnthropicAccountOnResponse(response, { config: f.config, accountId: A, model: GONE_MODEL, canRetry: true, requestKey: {} });
-    expect(moved).toBeNull();
-    expect([A, B].map(id => f.routing.anthropicRoutingFor("anthropic").getAnthropicAccountHealthSnapshot(id))).toEqual([null, null]);
+    bindAnthropicRefusalCredential(response, snapshot);
+    expect(await rotateAnthropicAccountOnResponse(response, options)).toBeNull();
+    expectNoRecords(A, B);
     expect(eligible()).toEqual(expect.arrayContaining([A, B]));
+    // Positive control, same setup and same binding: Anthropic's account-scoped 403 (no Claude Code access) is a
+    // refusal this function does rotate on. If it returns B the 404's null above is real, not an unbound credential.
+    const refused = new Response(JSON.stringify({ type: "error", error: { type: "permission_error", message: "Your account does not have access to Claude Code." } }),
+      { status: 403, headers: { "content-type": "application/json" } });
+    bindAnthropicRefusalCredential(refused, snapshot);
+    expect(await rotateAnthropicAccountOnResponse(refused, { ...options, requestKey: {} })).toBe(B);
   });
 });

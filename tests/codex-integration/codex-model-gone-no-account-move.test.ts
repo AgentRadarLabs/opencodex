@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
+import { loadConfig } from "../../src/config";
 import { clearAccountNeedsReauth, clearAccountQuota } from "../../src/codex/auth-api";
 import { cachedDeniedCodexAccountIdsForModel, resetCodexModelEntitlementCacheForTests } from "../../src/codex/model-entitlements";
 import { clearCodexUpstreamHealth, clearThreadAccountMap, getCodexUpstreamHealth } from "../../src/codex/routing";
@@ -70,13 +71,16 @@ describe("a retired Codex model never costs an account move or cooldown", () => 
       expect(getCodexUpstreamHealth("pool-a")).toBeNull();
       expect(getCodexUpstreamHealth("pool-b")).toBeNull();
       expect(cachedDeniedCodexAccountIdsForModel(GONE, Date.now())).toBeUndefined();
-      expect(harness.config.activeCodexAccountId).toBe("pool-a");
+      // The saved config on disk (not the harness's in-memory object) still names A as the active account.
+      expect(loadConfig().activeCodexAccountId).toBe("pool-a");
       // A is still the account the next request uses: one more call, still on A, still no B.
       const again = await harness.request({ model: GONE });
       await again.text();
       expect(again.status).toBe(status);
       expect(harness.dispatches).toEqual(["acct-pool-a", "acct-pool-a"]);
       expect(getCodexUpstreamHealth("pool-a")).toBeNull();
+      expect(getCodexUpstreamHealth("pool-b")).toBeNull();
+      expect(loadConfig().activeCodexAccountId).toBe("pool-a");
     } finally {
       await stopPoolRetryHarness(harness);
     }
