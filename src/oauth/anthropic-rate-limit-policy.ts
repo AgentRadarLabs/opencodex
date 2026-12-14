@@ -45,6 +45,39 @@ export function classifyAnthropic429(headers: RateLimitHeaders, now = Date.now()
   return "request-scoped-unknown";
 }
 
+/**
+ * AgentRadar gateways only (Vadym 23379, "retry once on the same account+model"): the wait in ms for the
+ * one same-account retry of a SHORT 429, else undefined. Short means no unified status (or "allowed"), no
+ * rejected 5h/7d/7d_oi window, no claimed model family and no Retry-After above the inline throttle cap.
+ * A rejected window, a long Retry-After or a rejected status keeps the hold-and-move path.
+ */
+export function anthropicAgentRadarShort429WaitMs(headers: RateLimitHeaders, now = Date.now(), model?: string): number | undefined {
+  if (process.env.OPENCODEX_AGENTRADAR !== "1") return undefined;
+  const unified = headers.get("anthropic-ratelimit-unified-status");
+  if (unified !== null && unified.trim() !== "allowed") return undefined;
+  const rejected = (window: string) => headers.get(`anthropic-ratelimit-unified-${window}-status`)?.trim() === "rejected";
+  if (rejected("5h") || rejected("7d") || rejected("7d_oi") || anthropicClaimedFamily(headers, model)) return undefined;
+  const retryAfter = anthropicRetryAfterMs(headers.get("retry-after"), now);
+  if (retryAfter !== undefined && retryAfter > ANTHROPIC_MAX_INLINE_THROTTLE_MS) return undefined;
+  return retryAfter ?? ANTHROPIC_SHORT_RETRY_MS;
+}
+
+/** Header-only facts of one 429 for the `[anthropic-429]` log line; no body text, only whitelisted values. */
+export function describeAnthropic429(headers: RateLimitHeaders, now = Date.now(), model?: string): {
+  kind: AnthropicRateLimitKind; unified: string; window: string; retryAfterS: string;
+} {
+  const rawUnified = headers.get("anthropic-ratelimit-unified-status")?.trim();
+  const unified = rawUnified === undefined ? "none"
+    : ["allowed", "allowed_warning", "rejected"].includes(rawUnified) ? rawUnified : "other";
+  const rejected = (window: string) => headers.get(`anthropic-ratelimit-unified-${window}-status`)?.trim() === "rejected";
+  const claim = headers.get("anthropic-ratelimit-unified-representative-claim")?.trim();
+  const window = rejected("5h") ? "5h" : rejected("7d") ? "7d" : rejected("7d_oi") || anthropicClaimedFamily(headers, model) ? "family"
+    : unified !== "rejected" ? "none" : claim === "five_hour" ? "5h" : claim === "seven_day" ? "7d" : claim?.startsWith("seven_day_") ? "family" : "none";
+  const retryAfter = anthropicRetryAfterMs(headers.get("retry-after"), now);
+  return { kind: classifyAnthropic429(headers, now, model), unified, window,
+    retryAfterS: retryAfter === undefined ? "none" : String(Math.ceil(retryAfter / 1000)) };
+}
+
 function createAnthropicRatePolicy(instance: AnthropicInstanceId) {
   let pauses: Map<string, { until: number; generation: string }> | undefined;
   // Accounts paused within the detour grace window, by credential generation. Bounded by the

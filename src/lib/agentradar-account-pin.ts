@@ -23,6 +23,11 @@ export function agentRadarPinnedConfig<T extends OcxConfig>(config: T, pin: Agen
     ...(pin.provider === "claude" ? { webSearchSidecar: { ...config.webSearchSidecar, backend: "anthropic" as const, anthropicInstance: "anthropic" as const } } : {}) };
 }
 
+/** The 8-hex account label that `[ar-acct]` lines carry (sha256 of the account id); joins log lines per account. */
+export function agentRadarAccountLabel(accountId: string): string {
+  return new Bun.CryptoHasher("sha256").update(accountId).digest("hex").slice(0, 8);
+}
+
 /** Request-local attribution only, never serialized into ordinary request logs. */
 export function noteAgentRadarAccountDispatch(context: object, accountId: string, reason?: string, sessionKey?: string | null): void {
   if (process.env.OPENCODEX_AGENTRADAR !== "1") return;

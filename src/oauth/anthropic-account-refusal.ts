@@ -2,7 +2,8 @@ import { wasAccountAutoPaused } from "./account-auto-pause";
 import { anthropicModelFamily, anthropicModelQuotaFor } from "./anthropic-model-quota";
 /** Narrow pre-output account recovery, fenced to the bearer that physically sent the turn. */
 import { readBoundedResponseBody } from "../lib/bounded-body";
-import { anthropicClaimedFamily, classifyAnthropic429, anthropicRetryAfterMs, anthropicRatePolicyFor, ANTHROPIC_SHORT_RETRY_MS, ANTHROPIC_MAX_INLINE_THROTTLE_MS } from "./anthropic-rate-limit-policy";
+import { anthropicClaimedFamily, classifyAnthropic429, anthropicRetryAfterMs, anthropicRatePolicyFor, anthropicAgentRadarShort429WaitMs, describeAnthropic429, ANTHROPIC_SHORT_RETRY_MS, ANTHROPIC_MAX_INLINE_THROTTLE_MS } from "./anthropic-rate-limit-policy";
+import { agentRadarAccountLabel } from "../lib/agentradar-account-pin";
 import { isNonReplayableResponse, sleepWithAbort } from "../lib/upstream-retry";
 import { credentialGeneration, getAccountCredentialWithStatus, markAccountNeedsReauthIfGeneration } from "./store";
 import type { OAuthAccessSnapshot } from "./index";
@@ -22,6 +23,10 @@ const verdicts = new WeakMap<Response, Promise<boolean | "org-disabled">>();
 const identityVerdicts = new WeakMap<Response, Promise<boolean>>();
 /** AgentRadar (Vadym 12-11): requests that already moved once after a revoked token; a second revoked account keeps its 401. */
 const revokedTokenMoves = new WeakSet<object>();
+/** AgentRadar (Vadym 23379): requests that already took their one same-account retry after a short 429; never a second. */
+const shortRetryTaken = new WeakSet<object>();
+/** One `[anthropic-429]` line per upstream 429 response, even when several consumers ask about it. */
+const loggedRateLimits = new WeakSet<Response>();
 
 /** Legacy compatibility only; physical callers must capture ownership before fetch and use ForSend. */
 export function bindAnthropicRefusalCredential(response: Response, snapshot: OAuthAccessSnapshot, providerAccountUuid?: string): void {
@@ -102,28 +107,55 @@ async function isAccountRefusal(response: Response, signal?: AbortSignal): Promi
   }
 }
 
+type RotateOptions = {
+  config: OcxConfig;
+  accountId: string;
+  model?: string;
+  sessionKey?: string | null;
+  decision?: AnthropicRouteDecision | null;
+  signal?: AbortSignal;
+  canRetry: boolean;
+  /** Shared by main, continuation and sidecar consumers of one logical request. */
+  requestKey?: object;
+  allow429Recovery?: boolean;
+  allowAccountRefusal?: boolean;
+  /** AgentRadar terminal re-ask (.27): of the account refusals only an org-disabled 403 rotates; no 401. */
+  orgDisabledRefusalOnly?: boolean;
+  /** Applies to alternate ranking only; the shared same-account throttle remains allowed. */
+  excludedAccountIds?: ReadonlySet<string>;
+  /** Native dispatch re-reads operator policy after asynchronous classification/waits. */
+  currentDecision?: () => AnthropicRouteDecision | null;
+};
+
+/**
+ * Values only from response headers, never body text; accounts are the 8-hex `[ar-acct]` labels.
+ * AgentRadar gateways only: one line per upstream 429 that this account's own send received.
+ */
+function logAnthropic429(response: Response, sent: { accountId: string }, model: string | undefined, next: string | null): void {
+  if (process.env.OPENCODEX_AGENTRADAR !== "1" || loggedRateLimits.has(response)) return;
+  loggedRateLimits.add(response);
+  const d = describeAnthropic429(response.headers, Date.now(), model);
+  const action = next === null ? "return" : next === sent.accountId ? "retry-same" : "move";
+  console.warn(`[anthropic-429] acct=${agentRadarAccountLabel(sent.accountId)} kind=${d.kind} unified=${d.unified} window=${d.window} retryAfterS=${d.retryAfterS} action=${action}`);
+}
+
 export async function rotateAnthropicAccountOnResponseForInstance(
   instance: AnthropicInstanceId,
   response: Response,
-  options: {
-    config: OcxConfig;
-    accountId: string;
-    model?: string;
-    sessionKey?: string | null;
-    decision?: AnthropicRouteDecision | null;
-    signal?: AbortSignal;
-    canRetry: boolean;
-    /** Shared by main, continuation and sidecar consumers of one logical request. */
-    requestKey?: object;
-    allow429Recovery?: boolean;
-    allowAccountRefusal?: boolean;
-    /** AgentRadar terminal re-ask (.27): of the account refusals only an org-disabled 403 rotates; no 401. */
-    orgDisabledRefusalOnly?: boolean;
-    /** Applies to alternate ranking only; the shared same-account throttle remains allowed. */
-    excludedAccountIds?: ReadonlySet<string>;
-    /** Native dispatch re-reads operator policy after asynchronous classification/waits. */
-    currentDecision?: () => AnthropicRouteDecision | null;
-  },
+  options: RotateOptions,
+): Promise<string | null> {
+  const next = await rotateAnthropicAccountOnResponseInner(instance, response, options);
+  if (response.status === 429 && !isNonReplayableResponse(response) && !wasAccountAutoPaused(response)) {
+    const sent = responseCredentials.get(response);
+    if (sent && sent.provider === instance && sent.accountId === options.accountId) logAnthropic429(response, sent, options.model, next);
+  }
+  return next;
+}
+
+async function rotateAnthropicAccountOnResponseInner(
+  instance: AnthropicInstanceId,
+  response: Response,
+  options: RotateOptions,
 ): Promise<string | null> {
   if (options.signal?.aborted || isNonReplayableResponse(response)
     || configuredAnthropicInstance(options.config, instance) !== instance) return null;
@@ -179,6 +211,21 @@ export async function rotateAnthropicAccountOnResponseForInstance(
     if (!current) return null;
     options.currentDecision?.();
     const kind = classifyAnthropic429(response.headers, Date.now(), options.model);
+    // AgentRadar (Vadym 23379): a short 429 (no unified status or "allowed", no rejected window, no Retry-After
+    // above the inline cap) is retried ONCE on the same account and model before any hold or move: a move is a cold cache.
+    const shortWaitMs = anthropicAgentRadarShort429WaitMs(response.headers, Date.now(), options.model);
+    if (shortWaitMs !== undefined && options.requestKey && !shortRetryTaken.has(options.requestKey)
+      && options.canRetry && options.allow429Recovery !== false && !current.paused
+      && (isAnthropicAccountPoolEnabled(options.config) || hasAnthropicFailoverQuorum())) {
+      shortRetryTaken.add(options.requestKey);
+      try { await sleepWithAbort(shortWaitMs, options.signal); } catch { return null; }
+      const live = ownedCurrent();
+      if (!live || live.paused || live.needsReauth || options.signal?.aborted
+        || credentialGeneration(live.credential) !== sent.generation
+        || sent.checkProviderUuid && live.credential.accountId !== sent.providerAccountUuid) return null;
+      options.currentDecision?.();
+      return sent.accountId;
+    }
     if (kind === "family-quota") {
       // A claimed family has no 7d_oi header for the response recorder: record its exclusion here.
       const claimed = anthropicClaimedFamily(response.headers, options.model);
