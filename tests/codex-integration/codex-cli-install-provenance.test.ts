@@ -1065,7 +1065,8 @@ describe("install content binding", () => {
       const report = await inspectCodexCliInstall(deps);
       expect(report.installContentDigest).toBeNull();
     }
-    expect(fdCount()).toBe(beforeNonregular);
+    // A leak only adds descriptors; the count is process-wide, so another test's handle closing meanwhile may lower it (12-13 CI: 13 -> 12).
+    expect(fdCount()).toBeLessThanOrEqual(beforeNonregular);
 
     // A sparse oversize regular file takes the size check instead; same rule.
     rmSync(backingBin, { recursive: true, force: true });
@@ -1080,7 +1081,7 @@ describe("install content binding", () => {
       const report = await inspectCodexCliInstall(deps);
       expect(report.installContentDigest).toBeNull();
     }
-    expect(fdCount()).toBe(beforeOversize);
+    expect(fdCount()).toBeLessThanOrEqual(beforeOversize);
   });
 
   // POSIX only: exercises the native held-fd path and the end-of-observation
