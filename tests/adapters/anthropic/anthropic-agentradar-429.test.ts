@@ -31,20 +31,27 @@ async function seed() {
   for (const i of [0, 1]) await saveCredential("anthropic", { access: `access-${i}`, refresh: `refresh-${i}`, expires: Date.now() + 3_600_000, accountId: `uuid-${i}` });
   return getAccountSet("anthropic")!.accounts.map(account => account.id);
 }
-async function refuse(accountId: string, headers: Record<string, string>, model = "claude-opus-5") {
+async function refuse(accountId: string, headers: Record<string, string>, model = "claude-opus-5", requestKey: object = {}) {
   const response = new Response(null, { status: 429, headers });
   bindAnthropicRefusalCredential(response, await getAnthropicPoolAccessSnapshot(accountId));
-  return rotateAnthropicAccountOnResponse(response, { config, accountId, model, canRetry: true, requestKey: {} });
+  return rotateAnthropicAccountOnResponse(response, { config, accountId, model, canRetry: true, requestKey });
+}
+/** AgentRadar (Vadym 23379): a short 429 first earns ONE same-account retry (no hold); only its repeat fails over. */
+async function refuseAfterTheOneRetry(accountId: string, headers: Record<string, string>, model = "claude-opus-5") {
+  const requestKey = {};
+  expect(await refuse(accountId, headers, model, requestKey)).toBe(accountId);
+  expect(getAnthropicAccountHealthSnapshot(accountId)).toBeNull();
+  return refuse(accountId, headers, model, requestKey);
 }
 
 test("an allowed unified status fails the request over without cooling either account, while a header-less 429 still cools", async () => {
   const ids = await seed();
   const allowed = { "anthropic-ratelimit-unified-status": "allowed", "anthropic-ratelimit-unified-5h-status": "allowed", "anthropic-ratelimit-unified-7d-status": "allowed" };
-  expect(await refuse(ids[0]!, allowed)).toBe(ids[1]!);
+  expect(await refuseAfterTheOneRetry(ids[0]!, allowed)).toBe(ids[1]!);
   expect(ids.map(id => getAnthropicAccountHealthSnapshot(id))).toEqual([null, null]);
   clearAnthropicAccountPoolState();
   const start = Date.now();
-  expect(await refuse(ids[0]!, {})).toBe(ids[1]!);
+  expect(await refuseAfterTheOneRetry(ids[0]!, {})).toBe(ids[1]!);
   expect(getAnthropicAccountHealthSnapshot(ids[0]!)?.cooldownUntil).toBeGreaterThanOrEqual(start + 60_000);
 });
 

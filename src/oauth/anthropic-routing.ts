@@ -65,6 +65,9 @@ export type AnthropicAccountRefusalStatus = 429 | 403 | 400;
 
 /** Backoff only when upstream supplies no usable deadline. */
 const DEFAULT_COOLDOWN_MS = 60_000;
+/** AgentRadar stay-on-B map: bound and idle life (the longest prompt-cache life, 1 h). */
+const MOVED_SESSION_MAX = 10_000;
+const MOVED_SESSION_TTL_MS = 60 * 60_000;
 const ACCOUNT_REFUSAL_COOLDOWN_MS = 10 * 60_000;
 const MAX_AFFINITY_COMPONENT_BYTES = 512;
 const UNKNOWN_USAGE_SCORE = 100;
@@ -402,6 +405,34 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
   const upstreamHealth = new RoutingMap<string, AccountHealth>();
   const sessionAffinity = new AnthropicSessionAffinityStore(instance);
   const affinityKey = (key: string | null | undefined) => anthropicAffinityDigest(instance, normalizeAffinityComponent(key));
+  /**
+   * AgentRadar gateways only (Vadym 23379, never burn the prompt cache): a keyed session that a refusal moved off
+   * account A stays on its new account B for as long as B is eligible, instead of the hash returning it to A when A's
+   * hold ends (each move is a cold prompt cache). In-process, bounded (LRU, oldest first), idle entries expire after
+   * the longest prompt-cache life. New sessions and sessions with no entry keep the hash placement.
+   */
+  const movedSessions = new Map<string, { accountId: string; at: number }>();
+  function noteAnthropicSessionMovedByRefusal(sessionKey: string | null | undefined, accountId: string, now: number): void {
+    const key = affinityKey(sessionKey);
+    if (!key) return;
+    movedSessions.delete(key);
+    movedSessions.set(key, { accountId, at: now });
+    while (movedSessions.size > MOVED_SESSION_MAX) movedSessions.delete(movedSessions.keys().next().value as string);
+  }
+  /** The account a moved session stays on, or null (and the entry is dropped) once it is idle too long or B is no longer eligible. */
+  function movedSessionAccount(sessionKey: string | null | undefined, eligible: readonly string[], model: string | undefined, now: number): string | null {
+    const key = affinityKey(sessionKey);
+    const row = key ? movedSessions.get(key) : undefined;
+    if (!key || !row) return null;
+    movedSessions.delete(key);
+    if (now - row.at > MOVED_SESSION_TTL_MS || !eligible.includes(row.accountId)
+      || (model && anthropicModelExhausted(row.accountId, model))) return null;
+    movedSessions.set(key, { accountId: row.accountId, at: now });
+    return row.accountId;
+  }
+  function dropMovedSessionsOnAccount(accountId: string): void {
+    for (const [key, row] of movedSessions) if (row.accountId === accountId) movedSessions.delete(key);
+  }
   // Undefined means this runtime has not admitted a selection yet; null means consumed.
   // The startup baseline comes from the authoritative store, never a second persisted pin.
   let manualPreference: OAuthAccountSelection | null | undefined;
@@ -577,6 +608,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     clearAnthropicFamilyQuota();
     clearAnthropicCooldownGenerations();
     sessionAffinity.resetMemory();
+    movedSessions.clear();
     manualPreference = undefined;
     manualPreferenceIsBaseline = true;
     manualSelectionGeneration++;
@@ -1113,7 +1145,8 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     }
 
     const key = affinityKey(sessionKey);
-    const seat = deterministicSession ? agentRadarHashSeat(sessionKey, eligible, model) : null;
+    const seat = deterministicSession
+      ? movedSessionAccount(sessionKey, eligible, model, now) ?? agentRadarHashSeat(sessionKey, eligible, model) : null;
     if (seat) return { accountId: seat, reason: sessionAffinity.get(key, set, now)?.accountId === seat ? "affinity" : "hash", routePosition: decision?.position };
     if (key) {
       const affined = sessionAffinity.get(key, set, now);
@@ -1283,6 +1316,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
       console.warn(`[${instance}-pool] ${decision ? `route:#${decision.position} ` : ""}no eligible replacement; returning ${status}`);
       return null;
     }
+    if (isAnthropicAccountPoolEnabled(config) && agentRadarHashSession(sessionKey, config)) noteAnthropicSessionMovedByRefusal(sessionKey, next, now);
 
     console.warn(status === 403
       ? `[${instance}-pool] ${decision ? `route:#${decision.position} ` : ""}account unavailable (403); failing over`
@@ -1367,6 +1401,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
       }), captureConfigGeneration());
     }
     clearAnthropicSessionAffinityForAccount(failedAccountId);
+    dropMovedSessionsOnAccount(failedAccountId);
     notePoolRotationFailure(poolKey, failedAccountId);
     // The refused account changed the eligible roster even when no retry send remains.
     quorumCache = null;
@@ -1443,6 +1478,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
 
   function requestAnthropicSessionAffinityReset(): void {
     sessionAffinity.clear();
+    movedSessions.clear();
     manualSelectionGeneration++;
     manualResetPending = true;
   }

@@ -211,7 +211,7 @@ describe("AgentRadar hash placement", () => {
     expect(resolveAnthropicAccountForSession(bystander, config).accountId).not.toBe(seat);
   });
 
-  test("a hashed session moves off a spent seat to its runner-up and returns on recovery", async () => {
+  test("a hashed session moves off a spent seat to its runner-up and stays there on recovery (a fresh process returns it to its seat)", async () => {
     await seedThreeAccounts();
     const config = cfg(true, 80, { strategy: "round-robin" });
     const seat = resolveAnthropicAccountForSession("s0", config).accountId!;
@@ -235,8 +235,14 @@ describe("AgentRadar hash placement", () => {
     expect(resolveAnthropicAccountForSession("s0", config).accountId).toBe(seat);
     expect(rotateAnthropicAccountOn429(config, seat, null, "s0", Date.now(), spent)).toBe(next);
     bindAnthropicSessionAffinity("s0", next);
-    // Recovery: this warm process returns the session to its seat, as a fresh one would.
+    // Recovery (AgentRadar, Vadym 23379: a move is a cold prompt cache): this warm process keeps the moved
+    // session on its runner-up while that account is eligible; a fresh process has no such memory and
+    // places the session on its seat again.
     clearAnthropicAccountCooldown(seat);
+    expect(resolveAnthropicAccountForSession("s0", config)).toEqual({ accountId: next, reason: "affinity" });
+    clearAnthropicAccountPoolState();
+    clearPoolRotationState();
+    await admitAnthropic("", cfg(false));
     expect(resolveAnthropicAccountForSession("s0", config)).toEqual({ accountId: seat, reason: "hash" });
   });
 

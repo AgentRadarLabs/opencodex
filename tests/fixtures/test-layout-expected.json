@@ -410,6 +410,7 @@
   "anthropic-quota-dispatch.test.ts": "adapters/anthropic",
   "anthropic-model-weekly-admission.test.ts": "adapters/anthropic",
   "anthropic-429-policy.test.ts": "adapters/anthropic", "anthropic-ratelimit-headers.test.ts": "adapters/anthropic",
+  "anthropic-agentradar-short-429.test.ts": "adapters/anthropic", "messages-native-agentradar-429-same-account.test.ts": "claude-integration",
   "anthropic-reasoning.test.ts": "adapters/anthropic", "anthropic-output-cap-by-model.test.ts": "adapters/anthropic", "anthropic-reset-grants.test.ts": "adapters/anthropic",
   "anthropic-sidecar-account-failover.test.ts": "adapters/anthropic",
   "anthropic-stream-hardening.test.ts": "adapters/anthropic", "anthropic-tail-guard.test.ts": "adapters/anthropic",
