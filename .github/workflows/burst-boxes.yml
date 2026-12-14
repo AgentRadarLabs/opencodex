@@ -1,0 +1,84 @@
+name: Burst boxes
+
+# Reconciler for the fork's own CI boxes (no always-on box, at most 2 boxes, only while fork CI runs are active).
+# It runs from the default branch and fetches its two scripts from there. See .github/scripts/burst-boxes.sh.
+# CI_RUNNER_MODE=own lets it create boxes; any other value makes it delete every box and runner (rollback).
+# Needs, in the environment burst-boxes (limited to the branch main), the secrets
+# HCLOUD_FORK_CI_TOKEN and BURST_APP_KEY (PEM) and the variable BURST_APP_ID.
+
+on:
+  workflow_run:
+    workflows: ["Cross-platform CI", "Fork release"]
+    types: [requested, completed]
+  schedule:
+    - cron: '*/20 * * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+# One reconciler at a time. Every run recomputes from scratch, so a replaced pending run loses nothing.
+concurrency:
+  group: burst-boxes
+  cancel-in-progress: false
+
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: burst-boxes
+    steps:
+      - name: Fetch scripts from the default branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/burst"
+          for f in burst-boxes.sh burst-boxes.cloud-init.tpl; do
+            gh api -H 'Accept: application/vnd.github.raw+json' \
+              "repos/$REPO/contents/.github/scripts/$f?ref=$SHA" > "$RUNNER_TEMP/burst/$f"
+          done
+
+      - name: Mint app token and reconcile
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HCLOUD_TOKEN: ${{ secrets.HCLOUD_FORK_CI_TOKEN }}
+          BURST_APP_ID: ${{ vars.BURST_APP_ID }}
+          BURST_APP_KEY: ${{ secrets.BURST_APP_KEY }}
+          CI_RUNNER_MODE: ${{ vars.CI_RUNNER_MODE }}
+        run: |
+          set -euo pipefail
+          umask 077
+          echo "::add-mask::$HCLOUD_TOKEN"
+          for v in HCLOUD_TOKEN BURST_APP_ID BURST_APP_KEY; do
+            [ -n "${!v}" ] || { echo "$v is empty" >&2; exit 1; }
+          done
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+          # GitHub App JWT (RS256, 9 min), signed with openssl: no third-party action.
+          printf '%s\n' "$BURST_APP_KEY" > "$work/app.pem"
+          now=$(date +%s)
+          h=$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)
+          p=$(printf '{"iat":%d,"exp":%d,"iss":"%s"}' $((now - 60)) $((now + 540)) "$BURST_APP_ID" | b64url)
+          s=$(printf '%s.%s' "$h" "$p" | openssl dgst -sha256 -sign "$work/app.pem" -binary | b64url)
+          printf 'header = "Authorization: Bearer %s.%s.%s"\nheader = "Accept: application/vnd.github+json"\nheader = "User-Agent: burst-boxes"\n' "$h" "$p" "$s" > "$work/jwt.cfg"
+          api() { # method url [body]; response in $work/resp, status checked by the caller
+            local args=(-sS --connect-timeout 10 --max-time 60 -K "$work/jwt.cfg" -X "$1" -o "$work/resp" -w '%{http_code}')
+            [ -z "${3:-}" ] || args+=(--data "$3")
+            curl "${args[@]}" "$2"
+          }
+          code=$(api GET "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/installation")
+          [ "$code" = 200 ] || { echo "app installation lookup failed: HTTP $code" >&2; exit 1; }
+          inst=$(jq -er '.id' "$work/resp")
+          code=$(api POST "$GITHUB_API_URL/app/installations/$inst/access_tokens" \
+            "{\"repositories\":[\"${GITHUB_REPOSITORY#*/}\"],\"permissions\":{\"administration\":\"write\",\"actions\":\"read\"}}")
+          [ "$code" = 201 ] || { echo "app token mint failed: HTTP $code" >&2; exit 1; }
+          GH_ADMIN_TOKEN=$(jq -er '.token' "$work/resp")
+          echo "::add-mask::$GH_ADMIN_TOKEN"
+          export GH_ADMIN_TOKEN HCLOUD_TOKEN
+          unset BURST_APP_KEY
+          bash "$RUNNER_TEMP/burst/burst-boxes.sh"
