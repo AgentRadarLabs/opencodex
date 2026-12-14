@@ -40,7 +40,7 @@ import {
 
 /** AGE-6533: a pinned request that needs a helper model is refused before any upstream call; the text names a route that works. */
 export const AGENTRADAR_PINNED_HELPER_REFUSAL =
-  "AgentRadar pinned requests cannot use helper models: this agent is pinned to one account, and this request needs a helper model (web search, reading or making an image or video, or the advisor), so it was not sent to the model. Now: for a web search, open the page in your own browser; for anything else, ask a teammate who is not pinned to do this step for you.";
+  "AgentRadar pinned requests cannot use helper models: this agent is pinned to one account, and this request needs a helper model (web search, reading or making an image or video, or the advisor), so it was not sent to the model. A web search works when the pin is a Claude account; on any other pin it would run on another account. Now: for a web search, open the page in your own browser, or ask the human who set your pin to unpin you or pin you to a Claude account; for anything else, ask a teammate who is not pinned to do this step for you.";
 
 type SidecarRequestContext = Pick<ResponsesRequestContext, "options" | "config" | "req">;
 
