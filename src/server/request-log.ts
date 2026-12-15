@@ -174,6 +174,8 @@ export interface RequestLogContext extends DaybreakProgramFields, UpstreamErrorD
   conversationId?: string;
   /** In-memory only: conversationId holds the log-only Hermes digest, which a native id replaces. */
   conversationIdIsHermesFallback?: boolean;
+  /** `x-claude-code-agent-id` of a Claude Code subagent/teammate request; absent on the main agent. */
+  agentId?: string;
   surface?: "claude" | "claude-desktop" | "grok";
   /** The matched configured key's id. Set ONLY for admissionKind "configured" —
    *  never a sentinel, so a hand-edited entry whose id happens to be "loopback"
@@ -382,6 +384,8 @@ export interface RequestLogEntry extends DaybreakProgramFields, UpstreamErrorDia
   comboTargetAdvanced?: true;
   /** Best-effort chat/session correlation for Logs grouping (#330). */
   conversationId?: string;
+  /** `x-claude-code-agent-id` of a Claude Code subagent/teammate request; absent on the main agent. */
+  agentId?: string;
   requestedModel?: string;
   requestedAlias?: string;
   /** Original bare helper model when the opt-in shadow-call route rewrote this request. */
@@ -550,6 +554,7 @@ export function requestLogEntryFromPersistedUsage(entry: PersistedUsageEntry): R
     ...(entry.lastOutputMs !== undefined ? { lastOutputMs: entry.lastOutputMs } : {}),
     ...(isKnownUsageSurface(entry.surface) ? { surface: entry.surface } : {}), ...linkLogField(entry.link), ...requestBodyField(entry.requestBody),
     ...(entry.conversationId ? { conversationId: entry.conversationId } : {}),
+    ...(entry.agentId ? { agentId: entry.agentId } : {}),
     ...(isCodexUsageAccountLogLabel(entry.accountLogLabel)
       ? { accountLogLabel: entry.accountLogLabel }
       : {}),
@@ -775,6 +780,7 @@ export function addRequestLog(entry: RequestLogEntry) {
       ...(isAnthropicAccountTag(entry.accountTag) ? { accountTag: entry.accountTag } : {}),
       ...(entry.comboTargetAdvanced === true ? { comboTargetAdvanced: true } : {}),
       ...(entry.conversationId ? { conversationId: entry.conversationId } : {}),
+      ...(entry.agentId ? { agentId: entry.agentId } : {}),
       ...(entry.resolvedModel ? { resolvedModel: entry.resolvedModel } : {}),
       ...(entry.servedModel ? { servedModel: entry.servedModel } : {}),
       ...(entry.wireModel ? { wireModel: entry.wireModel } : {}),
@@ -1624,6 +1630,7 @@ function writeFinalRequestLog(
     ...anthropicAccountTagField(isCombo ? undefined : logCtx.provider),
     ...(logCtx.comboTargetAdvanced === true ? { comboTargetAdvanced: true } : {}),
     ...(logCtx.conversationId ? { conversationId: logCtx.conversationId } : {}),
+    ...(logCtx.agentId ? { agentId: logCtx.agentId } : {}),
     ...(logCtx.requestedModel ? { requestedModel: logCtx.requestedModel } : {}),
     ...(logCtx.requestedAlias ? { requestedAlias: logCtx.requestedAlias } : {}),
     ...(shadowCallRewrittenFrom ? { shadowCallRewrittenFrom } : {}),
