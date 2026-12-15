@@ -9,6 +9,7 @@ import { desktopCompatibilityConfigError } from "./schema/desktop-compatibility"
 import { blockedModelRedirectsError } from "./schema/blocked-model-redirects";
 import { deniedModelsError } from "./schema/denied-models";
 import { mainAccountHardLockFallbackError } from "./schema/main-account-hard-lock-fallback";
+import { mainAccountHardLockConfigWarnings } from "./schema/main-account-hard-lock-config";
 import { fallbackPolicyError } from "./schema/fallback-policy";
 import { subscriptionReserveConfigError } from "./schema/subscription-reserve";
 import { anthropicSidecarConfigError } from "./schema/anthropic-account-pool";
@@ -81,12 +82,9 @@ export function hardenExistingSecret(path: string): void {
       // not establish a private DACL and can invalidate that observation before every load.
       hardenSecretPath(path, { required: false });
     } else {
-      try {
-        // A chmod to the mode the file already has still bumps its ctime and wakes every
-        // directory watcher, including the local-credential observer, whose reconcile then
-        // takes the publication fence and rewrites its metadata on every config read.
-        if ((statSync(path).mode & 0o777) !== 0o600) chmodSync(path, 0o600);
-      } catch { /* best-effort */ }
+      // Re-applying an unchanged mode still bumps ctime and emits a watch event, which made the
+      // local credential observer reconcile on every read (#9477). Repair only a drifted mode.
+      try { if ((statSync(path).mode & 0o7777) !== 0o600) chmodSync(path, 0o600); } catch { /* best-effort */ }
     }
   }
 }
@@ -180,6 +178,7 @@ export function warnDegradedTopLevelOptIns(rawParsed: unknown, validated: OcxCon
   if (desktopCompatibilityConfigError(rawParsed)) console.warn("Invalid desktopCompatibility startup preference ignored; no desktop compatibility service will start automatically.");
   if (blockedModelRedirectsError(rawParsed)) console.warn("⚠️  invalid blockedModelRedirects ignored; provider routing remains available");
   if (deniedModelsError(rawParsed)) console.warn("⚠️  invalid deniedModels ignored; routing is unrestricted by the denylist");
+  for (const warning of mainAccountHardLockConfigWarnings(rawParsed)) console.warn(`⚠️  config.json ${warning}`);
   if (mainAccountHardLockFallbackError(rawParsed)) console.warn("⚠️  invalid codexMainAccountHardLockFallback ignored; the main-account hard lock still refuses while blocked");
   if (fallbackPolicyError(rawParsed)) console.warn("⚠️  invalid fallback leaves ignored; those scopes keep today's fallback behavior");
   if (subscriptionReserveConfigError(rawParsed)) console.warn("⚠️  invalid subscriptionReserve disabled; Claude subscription routing remains available");

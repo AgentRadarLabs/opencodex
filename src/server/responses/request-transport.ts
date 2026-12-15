@@ -140,6 +140,7 @@ import { observeResponseSendReadings } from "../../lib/response-send-readings";
 import { observeResponseServedModel } from "../../lib/response-served-model";
 import { resolvePassiveRouteSubjectId } from "../passive-route-linker";
 import { anthropicPoolCooldownResponse, clientCancelledResponse } from "./core-errors";
+import { attachInheritedConfigurationUpdateReasoning } from "./configuration-update-effort";
 import { acquireAccountLease, KIRO_ACCOUNT_WAIT_MS } from "../../oauth/kiro-account-load";
 
 type CopilotInferenceReceipt = {
@@ -697,6 +698,7 @@ export async function prepareResponsesTransport(
     commitRoutedAttemptSend(estimate, recovery, identity);
     logCtx.providerAdapter = identity.adapter;
     logCtx.usageLogInputTokens = estimate;
+    attachInheritedConfigurationUpdateReasoning(logCtx, request);
     recordAdapterReasoning(logCtx, request);
     recordAdapterTier(logCtx, request);
   };
@@ -712,6 +714,7 @@ export async function prepareResponsesTransport(
       logCtx.providerAdapter = identity.adapter;
       logCtx.usageLogInputTokens = estimate;
       bindPassiveSubject(identity.adapter, identity.model);
+      attachInheritedConfigurationUpdateReasoning(logCtx, request);
       recordAdapterReasoning(logCtx, request);
       recordAdapterTier(logCtx, request);
       dispatched = true;

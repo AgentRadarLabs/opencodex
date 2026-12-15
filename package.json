@@ -1,6 +1,6 @@
 {
   "name": "@bitkyc08/opencodex",
-  "version": "2.100.17-vadymhimself.5",
+  "version": "2.100.25-vadymhimself.1",
   "description": "Universal provider proxy for OpenAI Codex & Claude Code — use any LLM with Codex CLI/App/SDK and Claude Code",
   "type": "module",
   "main": "./bin/package-main.mjs",
@@ -37,6 +37,7 @@
     "native/ocx-child/Cargo.toml",
     "native/ocx-child/Cargo.lock",
     "native/ocx-child/src",
+    "native/ocx-child/SHA256SUMS",
     "LICENSE"
   ],
   "engines": {

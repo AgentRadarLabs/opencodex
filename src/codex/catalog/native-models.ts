@@ -61,6 +61,9 @@ export const NATIVE_GPT61_TERRA_MODEL = "gpt-6.1-terra";
 export const NATIVE_GPT62_SOL_MODEL = "gpt-6.2-sol";
 export const NATIVE_GPT62_ASTRA_MODEL = "gpt-6.2-astra";
 
+/** Self-described flagship pinned from openai/codex #67276 (rust-v0.177.3). */
+export const NATIVE_GPT63_ASTRA_MODEL = "gpt-6.3-astra";
+
 /**
  * GPT-6.3 Astra, released 2026-12-11 (https://developers.openai.com/api/docs/models/gpt-6.3-astra).
  * Listed like GPT-6.2 Astra: self-described, ungated, Fast only. The model page lists no Ultrafast
