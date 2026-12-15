@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
   INBOUND_SIZE_LOG_THRESHOLD_BYTES,
+  logAnthropic429Kind,
   logOversizedInbound,
   logTranslationBufferLimit,
   logUpstreamRefusal,
@@ -254,5 +255,52 @@ describe("the fork's own size refusals", () => {
     expect(warnings).toEqual([]);
     logOversizedInbound("/v1/messages", INBOUND_SIZE_LOG_THRESHOLD_BYTES + 1);
     expect(warnings).toEqual([`[inbound-size] path="/v1/messages" bytes=${INBOUND_SIZE_LOG_THRESHOLD_BYTES + 1}`]);
+  });
+});
+
+// AGE-6145: the header names and status words are Anthropic's unified rate-limit headers, as the
+// 429 policy tests use them (tests/adapters/anthropic/anthropic-429-policy.test.ts).
+describe("[anthropic-429] kind line", () => {
+  const now = Date.parse("2026-12-15T02:03:00Z");
+  const lines = () => warnings.filter(line => line.startsWith("[anthropic-429]"));
+
+  test("names the kind, each window's status word and the waits in whole seconds", () => {
+    const headers = new Headers({
+      "anthropic-ratelimit-unified-status": "rejected",
+      "anthropic-ratelimit-unified-5h-status": "rejected",
+      "anthropic-ratelimit-unified-7d-status": "allowed",
+      "anthropic-ratelimit-unified-reset": String(now / 1000 + 1800),
+      "retry-after": "30",
+    });
+    logAnthropic429Kind("shared-quota", headers, { model: "claude-opus-5-5" }, now);
+    expect(lines()).toEqual([
+      '[anthropic-429] kind="shared-quota" model="claude-opus-5-5" unified=rejected w5h=rejected w7d=allowed w7d_oi=- retryAfterS=30 resetInS=1800',
+    ]);
+  });
+
+  test("a header-less 429 logs dashes, and a replay-blocked one says so", () => {
+    logAnthropic429Kind("shared-quota", new Headers(), { model: "claude-sonnet-5-5", replayBlocked: true }, now);
+    expect(lines()).toEqual([
+      '[anthropic-429] kind="shared-quota" model="claude-sonnet-5-5" unified=- w5h=- w7d=- w7d_oi=- retryAfterS=- resetInS=- replayBlocked=1',
+    ]);
+  });
+
+  test("a value that is not a status word is never copied", () => {
+    const headers = new Headers({
+      "anthropic-ratelimit-unified-status": `rejected ${API_KEY}`,
+      "retry-after": "Tue, 15 Dec 2026 02:04:00 GMT",
+      "anthropic-ratelimit-unified-reset": "soon",
+    });
+    logAnthropic429Kind("transient-rate", headers, {}, now);
+    expect(lines()).toEqual([
+      '[anthropic-429] kind="transient-rate" model="-" unified=other w5h=- w7d=- w7d_oi=- retryAfterS=60 resetInS=-',
+    ]);
+    expect(warnings.join("\n")).not.toContain(API_KEY);
+  });
+
+  test("writes nothing off an AgentRadar gateway", () => {
+    delete process.env.OPENCODEX_AGENTRADAR;
+    logAnthropic429Kind("shared-quota", new Headers({ "retry-after": "30" }), {}, now);
+    expect(lines()).toEqual([]);
   });
 });

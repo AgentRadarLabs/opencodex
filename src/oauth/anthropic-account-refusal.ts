@@ -4,6 +4,7 @@ import { anthropicModelFamily, anthropicModelQuotaFor } from "./anthropic-model-
 import { readBoundedResponseBody } from "../lib/bounded-body";
 import { anthropicClaimedFamily, classifyAnthropic429, anthropicRetryAfterMs, anthropicRatePolicyFor, ANTHROPIC_SHORT_RETRY_MS, ANTHROPIC_MAX_INLINE_THROTTLE_MS } from "./anthropic-rate-limit-policy";
 import { isAutomaticReplayBlocked, isNonReplayableResponse, sleepWithAbort } from "../lib/upstream-retry";
+import { logAnthropic429Kind } from "../lib/upstream-refusal-log";
 import { credentialGeneration, getAccountCredentialWithStatus, markAccountNeedsReauthIfGeneration } from "./store";
 import type { OAuthAccessSnapshot } from "./index";
 import type { OcxConfig } from "../types";
@@ -180,6 +181,7 @@ export async function rotateAnthropicAccountOnResponseForInstance(
     const current = ownedCurrent();
     if (!current) return null;
     if (replayBlocked) {
+      logAnthropic429Kind(classifyAnthropic429(response.headers, Date.now(), options.model), response.headers, { model: options.model, replayBlocked: true });
       // A genuine 429 can update its sending account without consulting recovery routing.
       recordAnthropicAccountRefusal(options.config, sent.accountId, 429,
         response.headers.get("retry-after"), Date.now(), response.headers);
@@ -187,6 +189,7 @@ export async function rotateAnthropicAccountOnResponseForInstance(
     }
     options.currentDecision?.();
     const kind = classifyAnthropic429(response.headers, Date.now(), options.model);
+    logAnthropic429Kind(kind, response.headers, { model: options.model });
     if (kind === "family-quota") {
       // A claimed family has no 7d_oi header for the response recorder: record its exclusion here.
       const claimed = anthropicClaimedFamily(response.headers, options.model);
