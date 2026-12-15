@@ -65,13 +65,6 @@ export const NATIVE_GPT62_ASTRA_MODEL = "gpt-6.2-astra";
 export const NATIVE_GPT63_ASTRA_MODEL = "gpt-6.3-astra";
 
 /**
- * GPT-6.3 Astra, released 2026-12-11 (https://developers.openai.com/api/docs/models/gpt-6.3-astra).
- * Listed like GPT-6.2 Astra: self-described, ungated, Fast only. The model page lists no Ultrafast
- * support, so it is not in NATIVE_ULTRAFAST_MODELS. No default or roster migration.
- */
-export const NATIVE_GPT63_ASTRA_MODEL = "gpt-6.3-astra";
-
-/**
  * Unreleased GPT-6 Astra variant. No public row exists anywhere — neither the codex-rs bundle nor
  * the 2026-09-23 main-account roster probe carries it — so it is ACCOUNT-GATED: hidden and
  * request-refused until an authenticated `/models` roster lists it for that account. Absence is
