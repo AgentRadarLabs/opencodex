@@ -45,7 +45,7 @@ export const AGENTRADAR_PINNED_HELPER_REFUSAL =
 
 const PICKED_AI_LABEL: Record<AgentRadarAccountPin["provider"], string> = { claude: "Claude", codex: "ChatGPT", grok: "Grok", kimi: "Kimi" };
 
-/** AGE-7734 (Lobster OK, 12-18): the same refusal for an account the server picked from the company's AI order says so, since that
+/** AGE-7734: the same refusal for an account the server picked from the company's AI order says so, since that
  * teammate has no pin to remove; a teammate's own pin keeps AGENTRADAR_PINNED_HELPER_REFUSAL word for word. */
 export function agentRadarHelperRefusal(pin: AgentRadarAccountPin): string {
   if (pin.pick !== true) return AGENTRADAR_PINNED_HELPER_REFUSAL;

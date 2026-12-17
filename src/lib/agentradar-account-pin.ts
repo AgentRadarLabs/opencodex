@@ -3,7 +3,7 @@ import { ADVISOR_INTERNAL_CAPABILITY_HEADER, isInternalCallCapability } from "./
 import { SIDECAR_INTERNAL_CAPABILITY_HEADER } from "../server/advisor-admission-scope";
 
 const ACCOUNT_PIN = Symbol.for("agentradar.accountPin");
-/** `pick`: the AgentRadar server chose this account from the company's AI order (or its warm or pool pick), not a teammate pin (AGE-7734). */
+/** `pick`: the AgentRadar server chose this account itself (the company's AI order), not a teammate pin (AGE-7734). */
 export interface AgentRadarAccountPin { provider: "claude" | "codex" | "grok" | "kimi"; accountId: string; pick?: true }
 type PinnedConfig = OcxConfig & { [ACCOUNT_PIN]?: AgentRadarAccountPin };
 const servedAccounts = new WeakMap<object, string>();
