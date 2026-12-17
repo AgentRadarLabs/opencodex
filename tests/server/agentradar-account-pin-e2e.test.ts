@@ -108,6 +108,9 @@ test("AgentRadar parsing and dispatch-only attribution stay opt-in", () => {
     process.env.OPENCODEX_AGENTRADAR = "1";
     expect(agentRadarAccountPin(new Headers(pin()))).toEqual({ provider: "claude", accountId: "A" });
     for (const headers of [pin("other"), pin("claude", "has space"), { "x-agentradar-account-id": "A" }]) expect(agentRadarAccountPin(new Headers(headers))).toBeNull();
+    // AGE-7734: the server marks an account it picked from the company's AI order ("1" only).
+    expect(agentRadarAccountPin(new Headers({ ...pin(), "x-agentradar-account-pick": "1" }))).toEqual({ provider: "claude", accountId: "A", pick: true });
+    expect(agentRadarAccountPin(new Headers({ ...pin(), "x-agentradar-account-pick": "yes" }))).toEqual({ provider: "claude", accountId: "A" });
     const context = {};
     expect(withAgentRadarServedAccount(new Response(), context).headers.has("x-agentradar-served-account-id")).toBe(false);
     noteAgentRadarAccountDispatch(context, "A");

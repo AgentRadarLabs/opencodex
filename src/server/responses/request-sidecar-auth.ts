@@ -30,6 +30,7 @@ import {
   tryClaimNativeMainProfileForTurn as tryClaimStoredSidecarMainProfile,
 } from "../../codex/native-main-admission";
 import { codexAccountSelectionForTurn } from "../lifecycle";
+import type { AgentRadarAccountPin } from "../../lib/agentradar-account-pin";
 import {
   CodexPoolAuthenticationError,
   CodexAuthContextError,
@@ -41,6 +42,15 @@ import {
 /** AGE-6533: a pinned request that needs a helper model is refused before any upstream call; the text names a route that works. */
 export const AGENTRADAR_PINNED_HELPER_REFUSAL =
   "AgentRadar pinned requests cannot use helper models: this agent is pinned to one account, and this request needs a helper model (web search, reading or making an image or video, or the advisor), so it was not sent to the model. A web search works when the pin is a Claude account; on any other pin it would run on another account. Now: for a web search, open the page in your own browser, or ask the human who set your pin to unpin you or pin you to a Claude account; for anything else, ask a teammate who is not pinned to do this step for you.";
+
+const PICKED_AI_LABEL: Record<AgentRadarAccountPin["provider"], string> = { claude: "Claude", codex: "ChatGPT", grok: "Grok", kimi: "Kimi" };
+
+/** AGE-7734 (Lobster OK, 12-18): the same refusal for an account the server picked from the company's AI order says so, since that
+ * teammate has no pin to remove; a teammate's own pin keeps AGENTRADAR_PINNED_HELPER_REFUSAL word for word. */
+export function agentRadarHelperRefusal(pin: AgentRadarAccountPin): string {
+  if (pin.pick !== true) return AGENTRADAR_PINNED_HELPER_REFUSAL;
+  return `AgentRadar cannot use helper models on this step: your company's AI order runs this request on one ${PICKED_AI_LABEL[pin.provider]} account, and this request needs a helper model (web search, reading or making an image or video, or the advisor) that would run on another account, so it was not sent to the model. A web search works when the step runs on a Claude or ChatGPT account. Now: for a web search, open the page in your own browser or ask the human who manages your company's AI order to put a Claude or ChatGPT account first; for anything else, ask a teammate whose step runs on a Claude account to do this step for you.`;
+}
 
 type SidecarRequestContext = Pick<ResponsesRequestContext, "options" | "config" | "req">;
 
@@ -191,7 +201,7 @@ export async function prepareResponsesSidecarAuth(
       ? shouldResolveOpenAiWebSearchSidecar(config, parsed, isPassthrough)
       : (shouldResolveOpenAiWebSearchSidecar(config, parsed, isPassthrough)
         || shouldResolveOpenAiPassthroughWebSearchBridge(route.provider, parsed, isPassthrough)));
-  if (options.agentRadarAccount && (needsOpenAiVision || needsOpenAiSearch)) return formatErrorResponse(400, "invalid_request_error", AGENTRADAR_PINNED_HELPER_REFUSAL);
+  if (options.agentRadarAccount && (needsOpenAiVision || needsOpenAiSearch)) return formatErrorResponse(400, "invalid_request_error", agentRadarHelperRefusal(options.agentRadarAccount));
   if (needsOpenAiVision || needsOpenAiSearch) {
     openAiSidecar = await resolveResponsesOpenAiSidecar(requestContext, route);
   }
@@ -206,7 +216,7 @@ export async function prepareResponsesSidecarAuth(
   const visionPlan = skipVision
     ? undefined
     : responsesVisionPlan(requestContext, route, parsed, openAiSidecar);
-  if (options.agentRadarAccount && visionPlan) return formatErrorResponse(400, "invalid_request_error", AGENTRADAR_PINNED_HELPER_REFUSAL);
+  if (options.agentRadarAccount && visionPlan) return formatErrorResponse(400, "invalid_request_error", agentRadarHelperRefusal(options.agentRadarAccount));
   const recordSidecarOutcome = openAiSidecar?.recordOutcome;
   if (visionPlan && (!options.comboRequiresVisionPlan || visionPlan.maxDescriptionsPerTurn > 0)) {
     try {
