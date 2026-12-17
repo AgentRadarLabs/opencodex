@@ -76,6 +76,14 @@ describe("parseCallbackInput kinds", () => {
     });
   });
 
+  // AGE-2982: the address Google Antigravity lands on, as a person copies it from the address bar: state first, an
+  // unencoded iss URL, and a code holding a slash.
+  test("Google Antigravity's real redirect (127.0.0.1:51121/callback, state before code, iss) -> kind url with code/state", () => {
+    expect(parseCallbackInput("http://127.0.0.1:51121/callback?state=s1&iss=https://accounts.google.com&code=4/0Ab-synthetic-code")).toEqual({
+      kind: "url", code: "4/0Ab-synthetic-code", state: "s1",
+    });
+  });
+
   test("redirect URL without state keeps kind url (state undefined)", () => {
     expect(parseCallbackInput("http://127.0.0.1:56121/callback?code=abc")).toEqual({
       kind: "url", code: "abc", state: undefined,
