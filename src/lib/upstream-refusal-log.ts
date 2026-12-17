@@ -182,3 +182,53 @@ export function logOversizedInbound(pathname: string, declaredBytes: number): vo
   if (!Number.isFinite(declaredBytes) || declaredBytes <= INBOUND_SIZE_LOG_THRESHOLD_BYTES) return;
   console.warn(`[inbound-size] path=${JSON.stringify(sanitizeLogMetadataString(pathname, REFUSAL_FIELD_MAX_CHARS) ?? "-")} bytes=${declaredBytes}`);
 }
+
+/** The status words Anthropic sends in its unified rate-limit headers; any other value is logged as `other`. */
+const ANTHROPIC_RATE_STATUS: ReadonlySet<string> = new Set(["allowed", "allowed_warning", "rejected"]);
+
+function anthropicRateStatus(value: string | null): string {
+  if (value === null) return "-";
+  const word = value.trim();
+  return ANTHROPIC_RATE_STATUS.has(word) ? word : "other";
+}
+
+/** Whole seconds from now to a Retry-After (delay-seconds or HTTP-date), or `-` when absent or unreadable. */
+function retryAfterSeconds(value: string | null, now: number): string {
+  if (value === null) return "-";
+  const text = value.trim();
+  if (/^\d+(\.\d+)?$/.test(text)) return String(Math.round(Number(text)));
+  const at = Date.parse(text);
+  return Number.isFinite(at) ? String(Math.max(0, Math.round((at - now) / 1000))) : "-";
+}
+
+/** Whole seconds from now to the unified reset (epoch seconds), or `-` when absent or unreadable. */
+function resetInSeconds(value: string | null, now: number): string {
+  const at = Number(value?.trim());
+  return value !== null && at > 0 && Number.isFinite(at) ? String(Math.max(0, Math.round(at - now / 1000))) : "-";
+}
+
+/**
+ * AGE-6145 (GigRadar2, 12-14 and 12-15): one line per Anthropic 429 the account path classifies, so an operator can tell a
+ * short admission pause from a spent 5-hour or 7-day window without the body. The 429 skips `[upstream-refusal]` (the
+ * rotation logs report it) and those logs never said which kind it was. Each header is logged only as one of Anthropic's
+ * status words (anything else is `other`); Retry-After and the unified reset only as whole seconds from now. No account id,
+ * body, message or any other header.
+ */
+export function logAnthropic429Kind(
+  kind: string,
+  headers: { get(name: string): string | null },
+  context: { model?: string; replayBlocked?: boolean },
+  now = Date.now(),
+): void {
+  if (!enabled()) return;
+  console.warn(
+    `[anthropic-429] kind=${idField(kind)} model=${idField(context.model)}`
+    + ` unified=${anthropicRateStatus(headers.get("anthropic-ratelimit-unified-status"))}`
+    + ` w5h=${anthropicRateStatus(headers.get("anthropic-ratelimit-unified-5h-status"))}`
+    + ` w7d=${anthropicRateStatus(headers.get("anthropic-ratelimit-unified-7d-status"))}`
+    + ` w7d_oi=${anthropicRateStatus(headers.get("anthropic-ratelimit-unified-7d_oi-status"))}`
+    + ` retryAfterS=${retryAfterSeconds(headers.get("retry-after"), now)}`
+    + ` resetInS=${resetInSeconds(headers.get("anthropic-ratelimit-unified-reset"), now)}`
+    + (context.replayBlocked ? " replayBlocked=1" : ""),
+  );
+}

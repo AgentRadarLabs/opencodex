@@ -41,7 +41,6 @@ import {
   upsertOAuthProvider,
 } from "../../oauth";
 import { commitProviderPatch } from "./provider-patch-transaction";
-import { captureConfigTopLevelRollback } from "../../config/rebase-provenance";
 import { applyProviderPinFields } from "./provider-pin-fields";
 import { releaseRemovedProviderCredentials } from "./provider-credential-release";
 import { captureModelsOAuthTarget, mayResolveModelsOAuth, modelsOAuthTargetMatches } from "../../oauth/model-discovery-auth";
@@ -90,7 +89,7 @@ import { probeJevDecisionProvider } from "../../combos/jev";
 import { comboDependsOnProviderRoute } from "./decision-model-validation";
 import { clearKeyCooldowns, forgetApiKeyRotationCursor } from "../../providers/key-failover";
 import { handleProviderKeyPacingRoutes } from "./provider-key-pacing-routes";
-import { CODEX_FORWARD_BASE_URL, isCanonicalOpenAiForwardProvider } from "../../providers/openai-tiers";
+import { CODEX_FORWARD_BASE_URL, isCanonicalOpenAiForwardProvider, supportsNativeResponsesCompactEndpoint, supportsNativeResponsesCompactionTrigger } from "../../providers/openai-tiers";
 import { codexAccountNamespaceProviderCollisionError } from "../../codex/account-namespace-match";
 import { clearThreadAccountMap } from "../../codex/routing";
 import { primeCodexPoolQuotas } from "../../codex/auth-api";
@@ -923,6 +922,9 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
       apiKeyTransport: p.apiKeyTransport,
       disabled: p.disabled === true,
       codexAccountMode: providerCodexAccountMode(name, p),
+      ...(supportsNativeResponsesCompactEndpoint(name, p) && supportsNativeResponsesCompactionTrigger(p)
+        ? { nativeOnlyCompaction: true }
+        : {}),
       ...codexDaybreakProviderSummary(name, p),
       ...(name === "xai" ? { xaiResponsesOptInState: xaiResponsesOptInState(p) } : {}),
       // Only opt-in Fast lanes (Anthropic fast mode bills usage credits) get a dashboard switch.
@@ -1337,9 +1339,6 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
     const latest = config.providers[name];
     const latestPinError = applyProviderPinFields(prov, body.provider, latest);
     if (latestPinError) return jsonResponse({ error: latestPinError }, 400);
-    const pinsOwned = Object.hasOwn(body.provider, "pinnedReasoningEffort")
-      || Object.hasOwn(body.provider, "modelPinnedReasoningEfforts")
-      || latest?.pinnedReasoningEffort !== undefined || latest?.modelPinnedReasoningEfforts !== undefined;
     // Stage new-registration discovery state in a draft until validation passes.
     const registrationDraft = !latest ? {
       ...config,
@@ -1347,8 +1346,6 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
     } : undefined;
     initializeProviderModelSelection(name, prov, latest, registrationDraft ?? config);
     const candidate = stripRegistryOnlyStaticHeaders(name, prov);
-    const previous = Object.getOwnPropertyDescriptor(config.providers, name);
-    const rollback = pinsOwned ? captureConfigTopLevelRollback(config, ["defaultProvider", "modelDiscovery", "disabledModels"]) : undefined;
     let validationError: string | undefined, removedCredentials: string[] = [];
     withConfigMutationLockSync(() => {
       validationError = anthropicInstancePublicationError(name, candidate, config.providers[name]);
@@ -1360,7 +1357,7 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
       preserveOmittedLiveProviderFields(candidate, rawProvider, config.providers[name]);
       const draft = { ...(registrationDraft ?? config), providers: { ...config.providers, [name]: candidate }, ...(body.setDefault === true ? { defaultProvider: name } : {}) };
       const validation = validateConfigCandidate(draft); if (!validation.ok) { validationError = validation.error; return; }
-      try {
+      commitProviderPatch(config, () => {
         if (registrationDraft) {
           for (const key of ["modelDiscovery", "disabledModels"] as const) {
             if (Object.hasOwn(registrationDraft, key)) Object.defineProperty(config, key, {
@@ -1371,15 +1368,7 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
         removedCredentials = snapshotProviderGcpCredentialMarkers(name, config.providers[name]);
         config.providers[name] = candidate;
         if (body.setDefault === true) config.defaultProvider = name;
-        (deps.saveConfigPreservingClaudeCode ?? save)(config);
-      } catch (error) {
-        if (rollback) {
-          if (previous) Object.defineProperty(config.providers, name, previous);
-          else delete config.providers[name];
-          rollback();
-        }
-        throw error;
-      }
+      }, deps.saveConfigPreservingClaudeCode ?? save);
     });
     if (validationError !== undefined) return jsonResponse({ error: validationError }, 400);
     clearPassiveKeyLimits(name);
