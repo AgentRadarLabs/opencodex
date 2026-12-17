@@ -17,6 +17,10 @@ function stream(events: [string, object][]) {
 }
 const fake = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
   if (req.method !== "POST") return Response.json({ data: [{ id: "claude-stub", type: "model" }, { id: "gpt-5.5", type: "model" }] });
+  if (new URL(req.url).pathname.includes("codex/images/")) {
+    seen.push({ auth: req.headers.get("authorization"), internal: [...req.headers.keys()].filter(key => key.startsWith("x-agentradar-")), search: false });
+    return Response.json({ created: 1, data: [{ b64_json: "aGk=" }] });
+  }
   if (new URL(req.url).pathname.includes("codex/responses")) {
     seen.push({ auth: req.headers.get("authorization"), internal: [...req.headers.keys()].filter(key => key.startsWith("x-agentradar-")), search: false });
     const item = { type: "message", id: "msg_codex", role: "assistant", status: "completed", content: [{ type: "output_text", text: "ok", annotations: [] }] };
@@ -51,7 +55,7 @@ const base = `http://127.0.0.1:${fake.port}`;
 const homes: string[] = [];
 const processes: Bun.Subprocess[] = [];
 const pin = (provider = "claude", id = "A") => ({ "x-agentradar-account-provider": provider, "x-agentradar-account-id": id });
-async function gateway(enabled = true, extra: object = {}) {
+async function gateway(enabled = true, extra: object = {}, env: Record<string, string> = {}) {
   const home = mkdtempSync(join(tmpdir(), "ocx-ar-port-")); homes.push(home);
   mkdirSync(join(home, ".codex"));
   writeFileSync(join(home, "codex-accounts.json"), JSON.stringify(Object.fromEntries(["acct1", "acct2"].map(id => [id, { credential: { accessToken: `fixture-codex-${id}`, refreshToken: `fixture-refresh-${id}`, expiresAt: Date.now() + 3_600_000, chatgptAccountId: `fixture-chatgpt-${id}` }, generation: 0 }]))), { mode: 0o600 });
@@ -66,7 +70,7 @@ async function gateway(enabled = true, extra: object = {}) {
   writeFileSync(join(home, "network.ts"), `const original = globalThis.fetch; globalThis.fetch = ((input, init) => { const u = new URL(input instanceof Request ? input.url : String(input)); if (u.hostname === "chatgpt.com") return original(new Request(${JSON.stringify(base)} + u.pathname + u.search, new Request(input, init))); if (u.hostname !== "127.0.0.1" && u.hostname !== "localhost") throw new Error("non-loopback fixture request refused"); return original(input, init); }) as typeof fetch;`);
   const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() }); const port = probe.port; probe.stop(true);
   const proc = Bun.spawn([process.execPath, "--preload", join(home, "network.ts"), repoPath("src/cli/index.ts"), "start", "--port", String(port)], {
-    cwd: repoPath(), env: { ...process.env, HOME: home, OPENCODEX_HOME: home, OPENCODEX_AGENTRADAR: enabled ? "1" : "0" }, stdout: "ignore", stderr: "pipe",
+    cwd: repoPath(), env: { ...process.env, HOME: home, OPENCODEX_HOME: home, OPENCODEX_AGENTRADAR: enabled ? "1" : "0", ...env }, stdout: "ignore", stderr: "pipe",
   }); processes.push(proc);
   let log = "";
   void (async () => { for await (const chunk of proc.stderr as ReadableStream<Uint8Array>) log += new TextDecoder().decode(chunk); })();
@@ -146,6 +150,40 @@ test("real gateway pins both ingresses, refuses escapes and helpers, and never r
   }
   const disabled = await gateway(false);
   const refused = await call(disabled, pin()); expect(refused.status).toBe(400); expect(refused.sends).toHaveLength(0);
+}, 45_000);
+
+// AGE-7846: the bridge pins image generation to a ChatGPT account; a pinned image is served by that account or refused, and a
+// pin-required gateway (off by default) refuses every unpinned model or image call.
+test("image generation honours a ChatGPT pin with no fall-over, and a pin-required gateway refuses unpinned calls", async () => {
+  const codexPool = { activeCodexAccountId: "acct2",
+    codexAccounts: ["acct1", "acct2"].map(id => ({ id, email: `${id}@example.invalid`, isMain: false, chatgptAccountId: `fixture-chatgpt-${id}` })),
+    providers: { anthropic: { adapter: "anthropic", baseUrl: base, authMode: "oauth", allowPrivateNetwork: true, models: ["claude-stub"] },
+      openai: { adapter: "openai-responses", baseUrl: "https://chatgpt.com/backend-api/codex", authMode: "forward", codexAccountMode: "pool" } } };
+  const image = { model: "gpt-image-2", prompt: "a cat", n: 1 };
+  const gw = await gateway(true, codexPool);
+  for (const id of ["acct1", "acct2", "acct1"]) {
+    const pinned = await call(gw, { ...pin("codex", id), authorization: "Bearer caller-must-not-forward" }, image, "/v1/images/generations");
+    expect(pinned.status, `${pinned.text}\n${gw.log()}`).toBe(200); expect(pinned.served).toBe(id);
+    expect(pinned.sends.map(send => send.auth)).toEqual([`Bearer fixture-codex-${id}`]);
+    expect(pinned.sends.every(send => send.internal.length === 0)).toBe(true);
+  }
+  const pool = await call(gw, {}, image, "/v1/images/generations");
+  expect(pool.status, pool.text).toBe(200); expect(pool.sends).toHaveLength(1); expect(pool.served).not.toBeNull();
+  for (const [headers, path] of [[pin("claude", "A"), "/v1/images/generations"], [pin("codex", "missing"), "/v1/images/generations"],
+    [pin("codex", "has space"), "/v1/images/generations"], [pin("codex", "acct1"), "/v1/images/edits"]] as const) {
+    const refused = await call(gw, headers, image, path);
+    expect(refused.status, `${path} ${refused.text}`).toBeGreaterThanOrEqual(400); expect(refused.sends).toHaveLength(0); expect(refused.served).toBeNull();
+  }
+  const required = await gateway(true, codexPool, { OPENCODEX_AGENTRADAR_PIN_REQUIRED: "1" });
+  for (const path of ["/v1/messages", "/v1/chat/completions", "/v1/responses", "/v1/images/generations"]) {
+    const refused = await call(required, {}, path === "/v1/images/generations" ? image : {}, path);
+    expect(refused.status, path).toBe(400); expect(refused.text).toContain("serves only calls pinned to an account"); expect(refused.sends).toHaveLength(0);
+  }
+  const pinnedMessage = await call(required, pin());
+  expect(pinnedMessage.status, pinnedMessage.text).toBe(200); expect(pinnedMessage.served).toBe("A");
+  const pinnedImage = await call(required, pin("codex", "acct2"), image, "/v1/images/generations");
+  expect(pinnedImage.status, pinnedImage.text).toBe(200); expect(pinnedImage.served).toBe("acct2");
+  expect((await fetch(`${required.url}/healthz`)).ok).toBe(true);
 }, 45_000);
 
 test("fresh and warm gateways agree on keyed hash seat independently of baseline and persisted affinity", async () => {

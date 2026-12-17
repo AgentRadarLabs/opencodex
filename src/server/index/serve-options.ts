@@ -230,6 +230,9 @@ import { agentAssertionUnsupportedResponse, hasAgentAssertionAuthorization } fro
 import { runTurnStateCallerScope } from "../turn-state-handles";
 import { classifyRequestPeer, currentRequestIsLocal, runWithRequestPeer } from "../../lib/request-peer-scope";
 import { interceptedRequestPeerAddress } from "../../claude/intercept/listener";
+import { AGENTRADAR_PIN_PATHS, agentRadarPinMissing } from "../../lib/agentradar-account-pin";
+import { ADVISOR_INTERNAL_CAPABILITY_HEADER, isInternalCallCapability } from "../../lib/local-internal-call-capability";
+import { SIDECAR_INTERNAL_CAPABILITY_HEADER } from "../advisor-admission-scope";
 
 export {
   claudeInterceptRouteAllowed,
@@ -288,8 +291,14 @@ export function createServeOptions(ctx: ServeOptionsContext) {
       else if (ingress === "public" && config.dashboardTrustedProxy !== undefined) markDashboardProxyPeer(req, requestServer.requestIP(req)?.address);
       const requestUrl = codexCompatibleUrl(req.url);
       if ((req.headers.has("x-agentradar-account-id") || req.headers.has("x-agentradar-account-provider"))
-        && !["/v1/messages", "/v1/messages/count_tokens", "/v1/chat/completions"].includes(requestUrl.pathname)) {
-        return formatErrorResponse(400, "invalid_request_error", "AgentRadar account pin is only honoured on /v1/messages, /v1/messages/count_tokens and /v1/chat/completions");
+        && !AGENTRADAR_PIN_PATHS.includes(requestUrl.pathname)) {
+        return formatErrorResponse(400, "invalid_request_error", "AgentRadar account pin is only honoured on /v1/messages, /v1/messages/count_tokens, /v1/chat/completions and /v1/images/generations");
+      }
+      // AGE-7846: a pin-required gateway refuses an unpinned call; this process's own advisor and sidecar calls are never refused.
+      if (agentRadarPinMissing(req.method, requestUrl.pathname, req.headers)
+        && !isInternalCallCapability(req.headers.get(ADVISOR_INTERNAL_CAPABILITY_HEADER))
+        && !isInternalCallCapability(req.headers.get(SIDECAR_INTERNAL_CAPABILITY_HEADER))) {
+        return formatErrorResponse(400, "invalid_request_error", "This AgentRadar gateway serves only calls pinned to an account");
       }
       const linkPolicyView = ingress === "hub-link" ? linkPolicy() : undefined;
       // The unauthenticated loopback listener (#1102) serves a fixed allowlist and nothing

@@ -15,6 +15,7 @@ import { isolateCodexPoolClientMetadata, mergeCodexSelectedHeaders } from "../co
  * error bodies into the model-visible failure, so upstream errors must stay legible.
  */
 import { formatErrorResponse } from "../bridge";
+import { agentRadarAccountPin, noteAgentRadarAccountDispatch } from "../lib/agentradar-account-pin";
 import {
   CodexAccountCooldownError,
   codexMainProfileDrainingResponse,
@@ -734,10 +735,20 @@ export async function handleImages(
   turnAdmissionLease?: AdmissionLease,
   admission?: DataPlaneAdmission,
 ): Promise<Response> {
+  // AGE-7846: the AgentRadar bridge may pin a ChatGPT account on image generation. A pinned call is served by that account or
+  // refused: never another account, the xAI bridge, a configured provider, an API key or the Antigravity fallback.
+  const agentRadarAccount = agentRadarAccountPin(req.headers);
+  if (agentRadarAccount === null) return formatErrorResponse(400, "invalid_request_error", "Invalid AgentRadar account pin");
+  if (agentRadarAccount && agentRadarAccount.provider !== "codex") {
+    return formatErrorResponse(400, "invalid_request_error", "An AgentRadar account pin on image generation must name a ChatGPT account");
+  }
   // The standalone bridge destination is selected by configuration before reading the body.
   // An explicit provider owns its route, including its own validation errors.
   const xai = config.images?.provider === undefined && config.images?.bridgeEnabled === true
     ? findXaiProvider(config) : undefined;
+  if (agentRadarAccount && (xai || config.images?.provider !== undefined)) {
+    return formatErrorResponse(400, "invalid_request_error", "A pinned image call needs the ChatGPT image route, and this gateway sends images to another provider");
+  }
   const configuredLimit = resolveInboundBodyLimitBytes(config.maxInboundBodyBytes);
   const fixedEditLimit = !!xai && endpoint === "edits" && configuredLimit >= XAI_EDIT_MAX_REQUEST_BYTES;
   const bodyLimit = fixedEditLimit ? XAI_EDIT_MAX_REQUEST_BYTES : configuredLimit;
@@ -778,7 +789,8 @@ export async function handleImages(
   const relaySelector = requestedImageSelector(body);
   let forwardScopeDenial: Response | undefined;
   const eligibleForwardCandidates = candidates.forwardCandidates.filter(candidate => {
-    if (!callerBearerMayBeForwarded && candidate.accountMode === "direct") return false;
+    // A pin resolves the stored credential itself (exactAccount), so a Direct candidate never forwards the caller's bearer then.
+    if (!agentRadarAccount && !callerBearerMayBeForwarded && candidate.accountMode === "direct") return false;
     const denial = admissionScopeDenial(config, admission, relaySelector, {
       providerName: candidate.providerName,
       modelId: relaySelector,
@@ -787,6 +799,9 @@ export async function handleImages(
     return denial === undefined;
   });
   const canUseOpenAiForward = eligibleForwardCandidates.length > 0;
+  if (agentRadarAccount && !canUseOpenAiForward) {
+    return forwardScopeDenial ?? formatErrorResponse(400, "invalid_request_error", "A pinned image call needs a ChatGPT sign-in on this gateway");
+  }
 
   if (!canUseOpenAiForward && !candidates.keyed) {
     const ccaResponse = await tryCcaImageGeneration(body, config, logCtx, req.signal, endpoint, admission);
@@ -815,6 +830,8 @@ export async function handleImages(
     try {
       forward = await resolveFirstUsableOpenAiSidecar(eligibleForwardCandidates, req.headers, config, {
         beginCodexAccountSelection: codexAccountSelectionForTurn(turnAdmissionLease),
+        // An empty model id keeps the unpinned path's quota scope (the shared pool) and no reserve gate.
+        ...(agentRadarAccount ? { exactAccount: { accountId: agentRadarAccount.accountId, modelId: "" } } : {}),
       });
       if (forward) logCtx.provider = formatCodexProviderForLog(forward.providerName, codexLogAccountId(forward.authContext), config);
     } catch (err) {
@@ -871,6 +888,11 @@ export async function handleImages(
     }
     // The ChatGPT codex backend takes bare paths (matches the adapter's `${baseUrl}/responses`).
     url = `${provider.baseUrl}/images/${endpoint}`;
+    // AGE-7846: the response names the account that served it (x-agentradar-served-account-id), as on the model routes.
+    if (forward.authContext.kind === "pool") noteAgentRadarAccountDispatch(logCtx, forward.authContext.accountId);
+  } else if (agentRadarAccount) {
+    // A pinned account that cannot serve answers with its own refusal; nothing else is tried.
+    return forwardAuthError ?? formatErrorResponse(401, "authentication_error", "Selected Codex account is unavailable");
   } else if (forwardAuthError) {
     // Before surfacing the OpenAI auth failure, try CCA — the user may have a
     // valid Google Antigravity login even though their OpenAI pool is broken.
