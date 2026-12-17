@@ -16,6 +16,7 @@ import { isolateCodexPoolClientMetadata, mergeCodexSelectedHeaders } from "../co
  */
 import { formatErrorResponse } from "../bridge";
 import { agentRadarAccountPin, noteAgentRadarAccountDispatch } from "../lib/agentradar-account-pin";
+import { MAIN_CODEX_ACCOUNT_ID } from "../codex/account-id";
 import {
   CodexAccountCooldownError,
   codexMainProfileDrainingResponse,
@@ -739,8 +740,9 @@ export async function handleImages(
   // refused: never another account, the xAI bridge, a configured provider, an API key or the Antigravity fallback.
   const agentRadarAccount = agentRadarAccountPin(req.headers);
   if (agentRadarAccount === null) return formatErrorResponse(400, "invalid_request_error", "Invalid AgentRadar account pin");
-  if (agentRadarAccount && agentRadarAccount.provider !== "codex") {
-    return formatErrorResponse(400, "invalid_request_error", "An AgentRadar account pin on image generation must name a ChatGPT account");
+  if (agentRadarAccount && (agentRadarAccount.provider !== "codex" || agentRadarAccount.accountId === MAIN_CODEX_ACCOUNT_ID
+    || endpoint !== "generations")) {
+    return formatErrorResponse(400, "invalid_request_error", "An AgentRadar account pin on images must name a ChatGPT pool account, on image generation only");
   }
   // The standalone bridge destination is selected by configuration before reading the body.
   // An explicit provider owns its route, including its own validation errors.
@@ -888,8 +890,11 @@ export async function handleImages(
     }
     // The ChatGPT codex backend takes bare paths (matches the adapter's `${baseUrl}/responses`).
     url = `${provider.baseUrl}/images/${endpoint}`;
-    // AGE-7846: the response names the account that served it (x-agentradar-served-account-id), as on the model routes.
-    if (forward.authContext.kind === "pool") noteAgentRadarAccountDispatch(logCtx, forward.authContext.accountId);
+    // A pin is served only by that stored pool account, never by this copy's own main login.
+    if (agentRadarAccount && forward.authContext.kind !== "pool") {
+      releaseForwardProbe();
+      return formatErrorResponse(401, "authentication_error", "Selected Codex account is unavailable");
+    }
   } else if (agentRadarAccount) {
     // A pinned account that cannot serve answers with its own refusal; nothing else is tried.
     return forwardAuthError ?? formatErrorResponse(401, "authentication_error", "Selected Codex account is unavailable");
@@ -994,6 +999,8 @@ export async function handleImages(
   const linkedSignal = signalWithTimeout(timeoutMs, req.signal);
   const sidecarExit = sidecarEnter("images");
   let upstreamResponse: Response | undefined;
+  // AGE-7846: the answer names the pool account it is sent to (x-agentradar-served-account-id), as the model routes do.
+  if (forward?.authContext.kind === "pool") noteAgentRadarAccountDispatch(logCtx, forward.authContext.accountId);
   try {
     // Images POSTs create paid, non-idempotent work. One fetch only: no reset retry without a
     // source-proven idempotency contract.

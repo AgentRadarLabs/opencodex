@@ -17,9 +17,11 @@ export function agentRadarAccountPin(headers: Headers): AgentRadarAccountPin | n
 /** The paths whose pin the bridge may send. AGE-7846: image generation takes a ChatGPT (codex) pin only. */
 export const AGENTRADAR_PIN_PATHS: readonly string[] = ["/v1/messages", "/v1/messages/count_tokens", "/v1/chat/completions", "/v1/images/generations"];
 
-/** AGE-7846: with OPENCODEX_AGENTRADAR_PIN_REQUIRED=1 (off by default) a gateway serves only calls pinned to an account, so no
- * call picks one from this copy's own account file. Paths that cannot carry a pin are refused there too. */
-const PIN_REQUIRED_PATHS: ReadonlySet<string> = new Set(["/v1/messages", "/v1/chat/completions", "/v1/responses", "/v1/images/generations", "/v1/images/edits"]);
+/** AGE-7846: with OPENCODEX_AGENTRADAR_PIN_REQUIRED=1 (off by default) a gateway refuses an unpinned POST to the model and image
+ * paths the AgentRadar bridge forwards or could forward, so none of those calls picks an account from this copy's own file. Paths on
+ * that list that cannot carry a pin are refused outright. */
+const PIN_REQUIRED_PATHS: ReadonlySet<string> = new Set(["/v1/messages", "/v1/chat/completions", "/v1/responses", "/v1/responses/compact",
+  "/v1/images/generations", "/v1/images/edits"]);
 export function agentRadarPinMissing(method: string, pathname: string, headers: Headers): boolean {
   return process.env.OPENCODEX_AGENTRADAR === "1" && process.env.OPENCODEX_AGENTRADAR_PIN_REQUIRED === "1"
     && method === "POST" && PIN_REQUIRED_PATHS.has(pathname) && !headers.has("x-agentradar-account-id");
