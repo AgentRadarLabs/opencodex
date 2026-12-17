@@ -1,4 +1,6 @@
 import type { OcxConfig } from "../types";
+import { ADVISOR_INTERNAL_CAPABILITY_HEADER, isInternalCallCapability } from "./local-internal-call-capability";
+import { SIDECAR_INTERNAL_CAPABILITY_HEADER } from "../server/advisor-admission-scope";
 
 const ACCOUNT_PIN = Symbol.for("agentradar.accountPin");
 export interface AgentRadarAccountPin { provider: "claude" | "codex" | "grok" | "kimi"; accountId: string }
@@ -25,6 +27,19 @@ const PIN_REQUIRED_PATHS: ReadonlySet<string> = new Set(["/v1/messages", "/v1/ch
 export function agentRadarPinMissing(method: string, pathname: string, headers: Headers): boolean {
   return process.env.OPENCODEX_AGENTRADAR === "1" && process.env.OPENCODEX_AGENTRADAR_PIN_REQUIRED === "1"
     && method === "POST" && PIN_REQUIRED_PATHS.has(pathname) && !headers.has("x-agentradar-account-id");
+}
+
+/** The request listener's one pin gate: a pin on a path that cannot honour it, or (pin-required) a call without one. This
+ * process's own advisor and sidecar calls are never refused for a missing pin. Undefined = go on. */
+export function agentRadarPinRefusal(method: string, pathname: string, headers: Headers): string | undefined {
+  if ((headers.has("x-agentradar-account-id") || headers.has("x-agentradar-account-provider")) && !AGENTRADAR_PIN_PATHS.includes(pathname)) {
+    return "AgentRadar account pin is only honoured on /v1/messages, /v1/messages/count_tokens, /v1/chat/completions and /v1/images/generations";
+  }
+  if (agentRadarPinMissing(method, pathname, headers) && !isInternalCallCapability(headers.get(ADVISOR_INTERNAL_CAPABILITY_HEADER))
+    && !isInternalCallCapability(headers.get(SIDECAR_INTERNAL_CAPABILITY_HEADER))) {
+    return "This AgentRadar gateway serves only calls pinned to an account";
+  }
+  return undefined;
 }
 
 export function agentRadarPin(config: OcxConfig): AgentRadarAccountPin | undefined {
