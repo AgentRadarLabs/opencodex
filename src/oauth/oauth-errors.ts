@@ -17,6 +17,19 @@ export class OAuthLoginRequiredError extends Error {
   }
 }
 
+/** AGE-8447 (AgentRadar gateways): the pinned Claude account is held only because its weekly window is spent.
+ * Same 401 as a missing login (Lobster 29034: status unchanged), but the text names the limit and its reset. */
+export class AgentRadarPinnedWeeklySpentError extends OAuthLoginRequiredError {
+  readonly resetAt: number;
+
+  constructor(provider: string, resetAt: number) {
+    super(provider);
+    this.name = "AgentRadarPinnedWeeklySpentError";
+    this.resetAt = resetAt;
+    this.message = `The Claude account this step is pinned to has used its weekly limit; it resets at ${new Date(resetAt).toISOString().slice(0, 16).replace("T", " ")} UTC. Nothing was sent. Now: wait for the reset, or ask the human who manages your company's AI order to pin you to another account.`;
+  }
+}
+
 /** A usable-account caller found needsReauth under the refresh lock; unrestricted joiners retry alone. */
 export class OAuthAccountUnusableError extends OAuthLoginRequiredError {}
 

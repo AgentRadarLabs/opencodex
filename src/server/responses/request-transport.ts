@@ -320,7 +320,7 @@ export async function prepareResponsesTransport(
       if (anthropicInstance) {
         requireAnthropicAdmission();
         anthropicRouteDecision = currentAnthropicRouteDecision();
-        if (!routeCandidates(anthropicRouting!.getEligibleAnthropicAccounts(Date.now(), route.modelId), anthropicRouteDecision).includes(pin.accountId)) throw new OAuthLoginRequiredError(route.providerName);
+        if (!routeCandidates(anthropicRouting!.getEligibleAnthropicAccounts(Date.now(), route.modelId), anthropicRouteDecision).includes(pin.accountId)) throw anthropicRouting!.anthropicPinnedRefusal(pin.accountId);
       }
       servingOAuthSnapshot = candidate;
       return candidate;

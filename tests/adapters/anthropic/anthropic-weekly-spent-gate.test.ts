@@ -7,8 +7,12 @@ import { join } from "node:path";
 import { clearPoolRotationState } from "../../../src/codex/pool-rotation";
 import {
   anthropicPoolCooldownError, bindAnthropicSessionAffinity, clearAnthropicAccountPoolState,
-  getEligibleAnthropicAccounts, recordAnthropicAccountRefusal, resolveAnthropicAccountForSession,
+  anthropicPinnedRefusal, getEligibleAnthropicAccounts, recordAnthropicAccountRefusal, resolveAnthropicAccountForSession,
 } from "../../../src/oauth/anthropic-routing";
+import { formatErrorResponse } from "../../../src/bridge/errors";
+import { markProxyError } from "../../../src/lib/client-error-body";
+import { normalizeMessagesProxyRefusal } from "../../../src/lib/messages-error-body";
+import { AgentRadarPinnedWeeklySpentError, OAuthLoginRequiredError, publicOAuthAuthenticationErrorMessage, publicOAuthErrorPresentation } from "../../../src/oauth";
 import { getAccountSet, saveCredential, setActiveAccount } from "../../../src/oauth/store";
 import { clearAccountQuotaCache, getCachedProviderAccountQuota, setCachedProviderAccountQuotaForTests } from "../../../src/providers/quota";
 import type { OcxConfig } from "../../../src/types";
@@ -84,4 +88,31 @@ test("a rejected seven-day refusal persists the spent window, so a fresh process
   expect(getCachedProviderAccountQuota("anthropic", aId)).toMatchObject({ weeklyPercent: 100, weeklyResetAt: resetSeconds * 1000 });
   clearAnthropicAccountPoolState(); // the per-process cooldown is gone; the quota cache remains
   expect(getEligibleAnthropicAccounts()).toEqual([bId]);
+});
+
+test("AGE-8447: a pin held only by a spent weekly window names the limit and its reset, still as a 401", async () => {
+  const { aId, bId } = await seed();
+  const reset = Date.UTC(2026, 11, 21, 11, 0, 0);
+  const now = reset - 86_400_000;
+  setCachedProviderAccountQuotaForTests("anthropic", aId, { weeklyPercent: 100, weeklyResetAt: reset, updatedAt: now });
+  setCachedProviderAccountQuotaForTests("anthropic", bId, { weeklyPercent: 20, weeklyResetAt: reset, updatedAt: now });
+  const text = "The Claude account this step is pinned to has used its weekly limit; it resets at 2026-12-21 11:00 UTC. Nothing was sent. Now: wait for the reset, or ask the human who manages your company's AI order to pin you to another account.";
+  const refusal = anthropicPinnedRefusal(aId, now);
+  expect(refusal).toBeInstanceOf(AgentRadarPinnedWeeklySpentError);
+  expect(refusal).toBeInstanceOf(OAuthLoginRequiredError);
+  expect(publicOAuthErrorPresentation(refusal)).toBe("pinned_limit");
+  expect(publicOAuthAuthenticationErrorMessage(refusal)).toBe(text);
+  // The Messages surface keeps the per-refusal text, the 401 and the authentication_error type.
+  const local = markProxyError(formatErrorResponse(401, "authentication_error", publicOAuthAuthenticationErrorMessage(refusal)), publicOAuthErrorPresentation(refusal));
+  const out = await normalizeMessagesProxyRefusal(new Request("http://127.0.0.1/v1/messages", { method: "POST" }), local);
+  expect(out.status).toBe(401);
+  expect(out.headers.get("retry-after")).toBeNull();
+  expect((await out.json() as { error: { type: string; message: string } }).error).toMatchObject({ type: "authentication_error", message: text });
+  // Any other cause keeps the sign-in refusal: an account with room, a missing account, ordinary installs.
+  for (const other of [anthropicPinnedRefusal(bId, now), anthropicPinnedRefusal("missing", now)]) {
+    expect(other).not.toBeInstanceOf(AgentRadarPinnedWeeklySpentError);
+    expect(publicOAuthErrorPresentation(other)).toBe("oauth_login");
+  }
+  delete process.env.OPENCODEX_AGENTRADAR;
+  expect(anthropicPinnedRefusal(aId, now)).not.toBeInstanceOf(AgentRadarPinnedWeeklySpentError);
 });

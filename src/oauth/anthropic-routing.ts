@@ -24,6 +24,7 @@ import { getAnthropicResetNearQuota } from "../providers/quota/account-cache";
 import { clearAllAnthropicRatePauses, anthropicRatePolicyFor, classifyAnthropic429, anthropicRetryAfterMs } from "./anthropic-rate-limit-policy";
 import { REFRESH_SKEW_MS } from "./refresh-policy";
 import { captureOAuthAccountSelection, commitOAuthAccountSelection, credentialGeneration, getAccountSet, getAccountCredential, getAccountCredentialWithStatus } from "./store";
+import { AgentRadarPinnedWeeklySpentError, OAuthLoginRequiredError } from "./oauth-errors";
 import type { OAuthAccessSnapshot } from "./index";
 import { getCachedProviderAccountQuota } from "../providers/quota";
 import { recordAnthropicAccountQuotaFromHeadersForInstance } from "../providers/quota/account-cache";
@@ -385,7 +386,8 @@ type RoutingFacadeSymbol =
   | "flushAnthropicAccountPause"
   | "getAnthropicPoolAccessToken"
   | "getAnthropicPoolAccessSnapshot"
-  | "canRefreshAnthropicPoolAccount";
+  | "canRefreshAnthropicPoolAccount"
+  | "anthropicPinnedRefusal";
 export type AnthropicRouting = Readonly<{ instance: AnthropicInstanceId } & Pick<typeof import("./anthropic-routing"), RoutingFacadeSymbol>>;
 type RoutingHandlers = { onPause(): void; onPolicy: Parameters<typeof subscribeOAuthAccountRoutingPolicyChanges>[0]; onSelection: Parameters<typeof subscribeAccountSelections>[0]; reconcile(context: GenerationContext, config?: OcxConfig): number };
 const instances = new Map<AnthropicInstanceId, AnthropicRouting>();
@@ -604,6 +606,14 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     const resetAt = quota?.weeklyResetAt;
     return typeof quota?.weeklyPercent === "number" && quota.weeklyPercent >= 100
       && typeof resetAt === "number" && resetAt > now ? resetAt : undefined;
+  }
+
+  /** AGE-8447: why a trusted AgentRadar pin cannot serve. A pin held only by a spent weekly window names that
+   * window and its reset; every other cause keeps the sign-in refusal. The status (401) is the same for both. */
+  function anthropicPinnedRefusal(accountId: string, now = Date.now()): OAuthLoginRequiredError {
+    const row = getAccountCredentialWithStatus(PROVIDER, accountId);
+    const resetAt = row && !row.paused && !row.needsReauth ? weeklySpentUntil(accountId, now) : undefined;
+    return resetAt === undefined ? new OAuthLoginRequiredError(PROVIDER) : new AgentRadarPinnedWeeklySpentError(PROVIDER, resetAt);
   }
 
   function fiveHourKnown(accountId: string): boolean {
@@ -1594,7 +1604,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     clearAnthropicSessionAffinityForAccount, rotateAnthropicAccountOn429, rotateAnthropicAccountOnRefusal,
     recordAnthropicAccount429, recordAnthropicAccountRefusal, promoteAnthropicActiveAccount,
     commitAnthropicSelectionRouting, resetAnthropicRoutingForManualSelection, flushAnthropicManualSelectionReset, resetAnthropicSessionAffinityConfirmed, flushAnthropicAccountPause, getAnthropicPoolAccessToken,
-    getAnthropicPoolAccessSnapshot, canRefreshAnthropicPoolAccount,
+    getAnthropicPoolAccessSnapshot, canRefreshAnthropicPoolAccount, anthropicPinnedRefusal,
   });
 }
 export function anthropicRoutingFor(instance: AnthropicInstanceId): AnthropicRouting {
@@ -1693,6 +1703,10 @@ export function anthropicSessionAffinitySizeForTests(): number {
 
 export function getEligibleAnthropicAccounts(now = Date.now(), model?: string): string[] {
   return anthropicRoutingFor("anthropic").getEligibleAnthropicAccounts(now, model);
+}
+
+export function anthropicPinnedRefusal(accountId: string, now = Date.now()): OAuthLoginRequiredError {
+  return anthropicRoutingFor("anthropic").anthropicPinnedRefusal(accountId, now);
 }
 
 export function hasAnthropicFailoverQuorum(now = Date.now()): boolean {

@@ -147,9 +147,9 @@ export async function resolveNativeOAuthBindingForInstance(
     const routeDecision = currentRoute(instance, config, model);
     const usable = () => {
       const row = getAccountCredentialWithStatus(instance, pin.accountId);
-      if (!row || row.paused || row.needsReauth
-        || !routeCandidates(routing.getEligibleAnthropicAccounts(Date.now(), model), routeDecision).includes(pin.accountId)) {
-        throw new OAuthLoginRequiredError(instance);
+      if (!row || row.paused || row.needsReauth) throw new OAuthLoginRequiredError(instance);
+      if (!routeCandidates(routing.getEligibleAnthropicAccounts(Date.now(), model), routeDecision).includes(pin.accountId)) {
+        throw routing.anthropicPinnedRefusal(pin.accountId);
       }
       return row;
     };
