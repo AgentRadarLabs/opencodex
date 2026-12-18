@@ -740,9 +740,10 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
   // AgentRadar hosted gateways keep the .27 source-replay contract for canonical Anthropic only:
   // caller bytes out, upstream bytes back. Other Messages-compatible destinations keep upstream's lane.
   const hosted = process.env.OPENCODEX_AGENTRADAR === "1" && isCanonicalAnthropicMessagesUrl(route.provider);
-  // The Anthropic account a signed thinking block is bound to: read at build and at response
-  // time, so every rebuild (initial, dispatch re-resolve, rotation) judges the account it sends on.
-  const thinkingMintOwner = () => oauthBinding ? oauthBinding.providerAccountUuid ?? oauthBinding.snapshot.accountId : undefined;
+  // The account slot a signed thinking block is bound to (always set and stable across token
+  // refresh, unlike the provider uuid): read at build and at response time, so every rebuild
+  // (initial, dispatch re-resolve, rotation) judges the account it sends on.
+  const thinkingMintOwner = () => oauthBinding?.snapshot.accountId;
   const buildActiveRequest = () => {
     // Exact combo replay preserves TTL-less breakpoints; an explicit operator TTL still wins.
     const wireConfig = options.sendBudget && config.cacheRetention === undefined ? { ...config, cacheRetention: "short" as const } : config;

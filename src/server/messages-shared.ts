@@ -189,7 +189,8 @@ export function tapAnthropicSseForLog(
       return;
     }
     recordGenerationEvent(logCtx, data.type);
-    onEvent?.(data);
+    // Bookkeeping only: a failing observer must never cut the relay.
+    try { onEvent?.(data); } catch { /* ignored */ }
     if (data.type === "message_start" && isRec(data.message) && isRec(data.message.usage)) {
       usageAcc = { ...usageAcc, ...data.message.usage };
     } else if (data.type === "message_delta" && isRec(data.usage)) {
