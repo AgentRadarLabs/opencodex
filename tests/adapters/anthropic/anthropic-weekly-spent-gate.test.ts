@@ -139,6 +139,14 @@ test("AGE-8447: the weekly text needs a signed-in pin on its route; every other 
   expect(recordAnthropicAccountRefusal(config(), aId, 429, "120", Date.now())).toBe(true);
   expect(anthropicPinnedRefusal(aId, Date.now())).toBeInstanceOf(AgentRadarPinnedWeeklySpentError);
   clearAnthropicAccountPoolState();
+  // A cooldown that outlasts the weekly reset would make the printed time wrong, so it keeps the sign-in text.
+  const soon = Date.now() + 600_000;
+  setCachedProviderAccountQuotaForTests("anthropic", aId, { weeklyPercent: 100, weeklyResetAt: soon, updatedAt: Date.now() });
+  expect(anthropicPinnedRefusal(aId, Date.now())).toBeInstanceOf(AgentRadarPinnedWeeklySpentError);
+  expect(recordAnthropicAccountRefusal(config(), aId, 429, "3600", Date.now())).toBe(true);
+  signIn(anthropicPinnedRefusal(aId, Date.now()));
+  clearAnthropicAccountPoolState();
+  setCachedProviderAccountQuotaForTests("anthropic", aId, { weeklyPercent: 100, weeklyResetAt: reset, updatedAt: now });
   // Paused, or signed out, with a spent window.
   await setAccountPaused("anthropic", aId, true);
   signIn(anthropicPinnedRefusal(aId, now));
