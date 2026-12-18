@@ -146,6 +146,13 @@ test("AGE-8447: the weekly text needs a signed-in pin on its route; every other 
   expect(recordAnthropicAccountRefusal(config(), aId, 429, "3600", Date.now())).toBe(true);
   signIn(anthropicPinnedRefusal(aId, Date.now()));
   clearAnthropicAccountPoolState();
+  // A Retry-After counted to the reset itself (it may end a second after it) stays inside the printed minute: weekly text.
+  const resetSeconds = Math.ceil(soon / 1000);
+  expect(recordAnthropicAccountRefusal(config(), aId, 429, String(resetSeconds - Math.floor(Date.now() / 1000)), Date.now(), new Headers({
+    "anthropic-ratelimit-unified-status": "rejected", "anthropic-ratelimit-unified-7d-status": "rejected",
+    "anthropic-ratelimit-unified-7d-reset": String(resetSeconds) }))).toBe(true);
+  expect(anthropicPinnedRefusal(aId, Date.now() + 50)).toBeInstanceOf(AgentRadarPinnedWeeklySpentError);
+  clearAnthropicAccountPoolState();
   setCachedProviderAccountQuotaForTests("anthropic", aId, { weeklyPercent: 100, weeklyResetAt: reset, updatedAt: now });
   // Paused, or signed out, with a spent window.
   await setAccountPaused("anthropic", aId, true);

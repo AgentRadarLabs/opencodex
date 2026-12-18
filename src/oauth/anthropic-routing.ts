@@ -609,8 +609,8 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
   }
 
   /** AGE-8447: why a trusted AgentRadar pin cannot serve. A pin that is signed in, usable and on its route, but whose
-   * weekly window is spent, names that window and its reset, unless another hold outlasts that reset. A model-family hold has its own reset, so it keeps the old text, as does every other
-   * cause. The caller passes the `now` of its own eligibility check. The status (401) is the same for both. */
+   * weekly window is spent, names that window and its reset, unless another hold outlasts that reset. A model-family
+   * hold has its own reset, so it keeps the old text, as does every other cause. The caller passes the `now` of its own eligibility check. The status (401) is the same for both. */
   function anthropicPinnedRefusal(accountId: string, now: number, model?: string, decision: AnthropicRouteDecision | null = null): OAuthLoginRequiredError {
     const row = getAccountCredentialWithStatus(PROVIDER, accountId);
     // On its route = what the route would pick if this pin were eligible, so a fallback rule is judged as the live check judges it.
@@ -618,11 +618,15 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     const weeklyBlocks = !!row && !row.paused && !row.needsReauth && isPoolCredentialUsable(accountId, now)
       && routeCandidates([...others, accountId], decision).includes(accountId) && !anthropicFamilyRejected(accountId, model, now);
     const resetAt = weeklyBlocks ? weeklySpentUntil(accountId, now) : undefined;
-    // Another hold (a cooldown, a rate pause) that outlasts the weekly reset would make the printed time wrong: keep
-    // the sign-in text then. So does a reset that does not print as a four-digit year (rounded up to the minute).
-    const outlasted = resetAt !== undefined && (anthropicAccountHold(accountId, now, model)?.until ?? 0) > resetAt;
-    return resetAt === undefined || outlasted || Math.ceil(resetAt / 60_000) * 60_000 > 253_402_300_799_999
-      ? new OAuthLoginRequiredError(PROVIDER) : new AgentRadarPinnedWeeklySpentError(PROVIDER, resetAt);
+    // Another hold (a cooldown, a rate pause) that ends more than a minute after the weekly reset is a different cause:
+    // keep the sign-in text. One that ends within that minute (a Retry-After counted to the reset) is the same event,
+    // so the text prints the later of the two, rounded up to the minute. A time that does not print as a four-digit
+    // year keeps the sign-in text too.
+    if (resetAt === undefined) return new OAuthLoginRequiredError(PROVIDER);
+    const until = anthropicAccountHold(accountId, now, model)?.until ?? 0;
+    const at = Math.max(resetAt, until);
+    return until > resetAt + 60_000 || Math.ceil(at / 60_000) * 60_000 > 253_402_300_799_999
+      ? new OAuthLoginRequiredError(PROVIDER) : new AgentRadarPinnedWeeklySpentError(PROVIDER, at);
   }
 
   function fiveHourKnown(accountId: string): boolean {
