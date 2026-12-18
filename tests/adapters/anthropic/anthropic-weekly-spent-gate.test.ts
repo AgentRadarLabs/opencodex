@@ -115,7 +115,7 @@ test("AGE-8447: a pin held only by a spent weekly window names the limit and its
   setCachedProviderAccountQuotaForTests("anthropic", aId, { weeklyPercent: 100, weeklyResetAt: reset, updatedAt: now });
 });
 
-test("AGE-8447: every other reason a pin cannot serve keeps the sign-in refusal", async () => {
+test("AGE-8447: the weekly text needs a signed-in pin on its route; every other cause keeps the sign-in refusal", async () => {
   const { aId, bId } = await seed();
   const reset = Date.UTC(2026, 11, 21, 11, 0, 0);
   const now = reset - 86_400_000;
@@ -130,9 +130,14 @@ test("AGE-8447: every other reason a pin cannot serve keeps the sign-in refusal"
   signIn(anthropicPinnedRefusal("missing", now));
   signIn(anthropicPinnedRefusal(aId, now, undefined, { position: 1, accounts: [bId], fallback: false }));
   expect(anthropicPinnedRefusal(aId, now, undefined, { position: 1, accounts: [aId], fallback: false })).toBeInstanceOf(AgentRadarPinnedWeeklySpentError);
-  // Also held by a 429 cooldown: the weekly window is not the only cause.
+  // A fallback rule is judged as the live check judges it: an eligible routed account keeps the pin off its route...
+  signIn(anthropicPinnedRefusal(aId, now, undefined, { position: 1, accounts: [bId], fallback: true }));
+  // ...and with the routed account spent too, the rule widens to the pin, so its weekly window is the cause.
+  setCachedProviderAccountQuotaForTests("anthropic", bId, { weeklyPercent: 100, weeklyResetAt: reset, updatedAt: now });
+  expect(anthropicPinnedRefusal(aId, now, undefined, { position: 1, accounts: [bId], fallback: true })).toBeInstanceOf(AgentRadarPinnedWeeklySpentError);
+  // A shorter 429 cooldown on top does not change the cause: the spent window alone holds the pin until its reset.
   expect(recordAnthropicAccountRefusal(config(), aId, 429, "120", Date.now())).toBe(true);
-  signIn(anthropicPinnedRefusal(aId, Date.now()));
+  expect(anthropicPinnedRefusal(aId, Date.now())).toBeInstanceOf(AgentRadarPinnedWeeklySpentError);
   clearAnthropicAccountPoolState();
   // Paused, or signed out, with a spent window.
   await setAccountPaused("anthropic", aId, true);
@@ -141,8 +146,10 @@ test("AGE-8447: every other reason a pin cannot serve keeps the sign-in refusal"
   await markAccountNeedsReauth("anthropic", aId, true);
   signIn(anthropicPinnedRefusal(aId, now));
   // A reset beyond Date's range, and an ordinary install.
-  setCachedProviderAccountQuotaForTests("anthropic", bId, { weeklyPercent: 100, weeklyResetAt: 9e15, updatedAt: now });
-  signIn(anthropicPinnedRefusal(bId, now));
+  for (const unprintable of [253_402_300_800_000, 9e15]) {
+    setCachedProviderAccountQuotaForTests("anthropic", bId, { weeklyPercent: 100, weeklyResetAt: unprintable, updatedAt: now });
+    signIn(anthropicPinnedRefusal(bId, now));
+  }
   setCachedProviderAccountQuotaForTests("anthropic", bId, { weeklyPercent: 100, weeklyResetAt: reset, updatedAt: now });
   delete process.env.OPENCODEX_AGENTRADAR;
   signIn(anthropicPinnedRefusal(bId, now));

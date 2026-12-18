@@ -608,17 +608,20 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
       && typeof resetAt === "number" && resetAt > now ? resetAt : undefined;
   }
 
-  /** AGE-8447: why a trusted AgentRadar pin cannot serve. A pin held ONLY by a spent weekly window (signed in, usable,
-   * on its route, no other hold) names that window and its reset; every other cause keeps the sign-in refusal. The
-   * caller passes the `now` of its own eligibility check. The status (401) is the same for both. */
+  /** AGE-8447: why a trusted AgentRadar pin cannot serve. A pin that is signed in, usable and on its route, but whose
+   * weekly window is spent, names that window and its reset: the spent window alone keeps it out until then, whatever
+   * shorter cooldown sits on top. A model-family hold has its own reset, so it keeps the old text, as does every other
+   * cause. The caller passes the `now` of its own eligibility check. The status (401) is the same for both. */
   function anthropicPinnedRefusal(accountId: string, now: number, model?: string, decision: AnthropicRouteDecision | null = null): OAuthLoginRequiredError {
     const row = getAccountCredentialWithStatus(PROVIDER, accountId);
-    const weeklyOnly = !!row && !row.paused && !row.needsReauth && isPoolCredentialUsable(accountId, now)
-      && routeCandidates([accountId], decision).length > 0 && getAnthropicAccountHealthSnapshot(accountId, now) === null
-      && !anthropicRatePauseUntil(accountId, now) && !anthropicFamilyRejected(accountId, model, now);
-    const resetAt = weeklyOnly ? weeklySpentUntil(accountId, now) : undefined;
-    // An unprintable reset (beyond Date's range) proves nothing a client can wait for: keep the sign-in text.
-    return resetAt === undefined || resetAt > 8.64e15 ? new OAuthLoginRequiredError(PROVIDER) : new AgentRadarPinnedWeeklySpentError(PROVIDER, resetAt);
+    // On its route = what the route would pick if this pin were eligible, so a fallback rule is judged as the live check judges it.
+    const others = getEligibleAnthropicAccounts(now, model).filter(id => id !== accountId);
+    const weeklyBlocks = !!row && !row.paused && !row.needsReauth && isPoolCredentialUsable(accountId, now)
+      && routeCandidates([...others, accountId], decision).includes(accountId) && !anthropicFamilyRejected(accountId, model, now);
+    const resetAt = weeklyBlocks ? weeklySpentUntil(accountId, now) : undefined;
+    // A reset that does not print as a four-digit year (rounded up to the minute) keeps the sign-in text.
+    return resetAt === undefined || Math.ceil(resetAt / 60_000) * 60_000 > 253_402_300_799_999
+      ? new OAuthLoginRequiredError(PROVIDER) : new AgentRadarPinnedWeeklySpentError(PROVIDER, resetAt);
   }
 
   function fiveHourKnown(accountId: string): boolean {
