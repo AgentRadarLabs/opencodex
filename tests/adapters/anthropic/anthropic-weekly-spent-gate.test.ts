@@ -13,7 +13,7 @@ import { formatErrorResponse } from "../../../src/bridge/errors";
 import { markProxyError } from "../../../src/lib/client-error-body";
 import { normalizeMessagesProxyRefusal } from "../../../src/lib/messages-error-body";
 import { AgentRadarPinnedWeeklySpentError, OAuthLoginRequiredError, publicOAuthAuthenticationErrorMessage, publicOAuthErrorPresentation } from "../../../src/oauth";
-import { getAccountSet, saveCredential, setActiveAccount } from "../../../src/oauth/store";
+import { getAccountSet, markAccountNeedsReauth, saveCredential, setAccountPaused, setActiveAccount } from "../../../src/oauth/store";
 import { clearAccountQuotaCache, getCachedProviderAccountQuota, setCachedProviderAccountQuotaForTests } from "../../../src/providers/quota";
 import type { OcxConfig } from "../../../src/types";
 import { removeTreeWithRetry } from "../../helpers/remove-tree";
@@ -100,6 +100,7 @@ test("AGE-8447: a pin held only by a spent weekly window names the limit and its
   const refusal = anthropicPinnedRefusal(aId, now);
   expect(refusal).toBeInstanceOf(AgentRadarPinnedWeeklySpentError);
   expect(refusal).toBeInstanceOf(OAuthLoginRequiredError);
+  expect(refusal.stack?.includes(text)).toBe(true);
   expect(publicOAuthErrorPresentation(refusal)).toBe("pinned_limit");
   expect(publicOAuthAuthenticationErrorMessage(refusal)).toBe(text);
   // The Messages surface keeps the per-refusal text, the 401 and the authentication_error type.
@@ -108,11 +109,41 @@ test("AGE-8447: a pin held only by a spent weekly window names the limit and its
   expect(out.status).toBe(401);
   expect(out.headers.get("retry-after")).toBeNull();
   expect((await out.json() as { error: { type: string; message: string } }).error).toMatchObject({ type: "authentication_error", message: text });
-  // Any other cause keeps the sign-in refusal: an account with room, a missing account, ordinary installs.
-  for (const other of [anthropicPinnedRefusal(bId, now), anthropicPinnedRefusal("missing", now)]) {
-    expect(other).not.toBeInstanceOf(AgentRadarPinnedWeeklySpentError);
-    expect(publicOAuthErrorPresentation(other)).toBe("oauth_login");
-  }
+  // A reset inside a minute prints the next minute, so waiting until the printed time is enough.
+  setCachedProviderAccountQuotaForTests("anthropic", aId, { weeklyPercent: 100, weeklyResetAt: reset + 30_000, updatedAt: now });
+  expect(anthropicPinnedRefusal(aId, now).message).toContain("resets at 2026-12-21 11:01 UTC.");
+  setCachedProviderAccountQuotaForTests("anthropic", aId, { weeklyPercent: 100, weeklyResetAt: reset, updatedAt: now });
+});
+
+test("AGE-8447: every other reason a pin cannot serve keeps the sign-in refusal", async () => {
+  const { aId, bId } = await seed();
+  const reset = Date.UTC(2026, 11, 21, 11, 0, 0);
+  const now = reset - 86_400_000;
+  for (const id of [aId, bId]) setCachedProviderAccountQuotaForTests("anthropic", id, { weeklyPercent: 100, weeklyResetAt: reset, updatedAt: now });
+  const signIn = (error: OAuthLoginRequiredError) => {
+    expect(error).not.toBeInstanceOf(AgentRadarPinnedWeeklySpentError);
+    expect(publicOAuthErrorPresentation(error)).toBe("oauth_login");
+  };
+  // Not spent, missing, or off the pin's model route.
+  setCachedProviderAccountQuotaForTests("anthropic", bId, { weeklyPercent: 20, weeklyResetAt: reset, updatedAt: now });
+  signIn(anthropicPinnedRefusal(bId, now));
+  signIn(anthropicPinnedRefusal("missing", now));
+  signIn(anthropicPinnedRefusal(aId, now, undefined, { position: 1, accounts: [bId], fallback: false }));
+  expect(anthropicPinnedRefusal(aId, now, undefined, { position: 1, accounts: [aId], fallback: false })).toBeInstanceOf(AgentRadarPinnedWeeklySpentError);
+  // Also held by a 429 cooldown: the weekly window is not the only cause.
+  expect(recordAnthropicAccountRefusal(config(), aId, 429, "120", Date.now())).toBe(true);
+  signIn(anthropicPinnedRefusal(aId, Date.now()));
+  clearAnthropicAccountPoolState();
+  // Paused, or signed out, with a spent window.
+  await setAccountPaused("anthropic", aId, true);
+  signIn(anthropicPinnedRefusal(aId, now));
+  await setAccountPaused("anthropic", aId, false);
+  await markAccountNeedsReauth("anthropic", aId, true);
+  signIn(anthropicPinnedRefusal(aId, now));
+  // A reset beyond Date's range, and an ordinary install.
+  setCachedProviderAccountQuotaForTests("anthropic", bId, { weeklyPercent: 100, weeklyResetAt: 9e15, updatedAt: now });
+  signIn(anthropicPinnedRefusal(bId, now));
+  setCachedProviderAccountQuotaForTests("anthropic", bId, { weeklyPercent: 100, weeklyResetAt: reset, updatedAt: now });
   delete process.env.OPENCODEX_AGENTRADAR;
-  expect(anthropicPinnedRefusal(aId, now)).not.toBeInstanceOf(AgentRadarPinnedWeeklySpentError);
+  signIn(anthropicPinnedRefusal(bId, now));
 });

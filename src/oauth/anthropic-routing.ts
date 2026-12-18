@@ -608,12 +608,17 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
       && typeof resetAt === "number" && resetAt > now ? resetAt : undefined;
   }
 
-  /** AGE-8447: why a trusted AgentRadar pin cannot serve. A pin held only by a spent weekly window names that
-   * window and its reset; every other cause keeps the sign-in refusal. The status (401) is the same for both. */
-  function anthropicPinnedRefusal(accountId: string, now = Date.now()): OAuthLoginRequiredError {
+  /** AGE-8447: why a trusted AgentRadar pin cannot serve. A pin held ONLY by a spent weekly window (signed in, usable,
+   * on its route, no other hold) names that window and its reset; every other cause keeps the sign-in refusal. The
+   * caller passes the `now` of its own eligibility check. The status (401) is the same for both. */
+  function anthropicPinnedRefusal(accountId: string, now: number, model?: string, decision: AnthropicRouteDecision | null = null): OAuthLoginRequiredError {
     const row = getAccountCredentialWithStatus(PROVIDER, accountId);
-    const resetAt = row && !row.paused && !row.needsReauth ? weeklySpentUntil(accountId, now) : undefined;
-    return resetAt === undefined ? new OAuthLoginRequiredError(PROVIDER) : new AgentRadarPinnedWeeklySpentError(PROVIDER, resetAt);
+    const weeklyOnly = !!row && !row.paused && !row.needsReauth && isPoolCredentialUsable(accountId, now)
+      && routeCandidates([accountId], decision).length > 0 && getAnthropicAccountHealthSnapshot(accountId, now) === null
+      && !anthropicRatePauseUntil(accountId, now) && !anthropicFamilyRejected(accountId, model, now);
+    const resetAt = weeklyOnly ? weeklySpentUntil(accountId, now) : undefined;
+    // An unprintable reset (beyond Date's range) proves nothing a client can wait for: keep the sign-in text.
+    return resetAt === undefined || resetAt > 8.64e15 ? new OAuthLoginRequiredError(PROVIDER) : new AgentRadarPinnedWeeklySpentError(PROVIDER, resetAt);
   }
 
   function fiveHourKnown(accountId: string): boolean {
@@ -1705,8 +1710,8 @@ export function getEligibleAnthropicAccounts(now = Date.now(), model?: string): 
   return anthropicRoutingFor("anthropic").getEligibleAnthropicAccounts(now, model);
 }
 
-export function anthropicPinnedRefusal(accountId: string, now = Date.now()): OAuthLoginRequiredError {
-  return anthropicRoutingFor("anthropic").anthropicPinnedRefusal(accountId, now);
+export function anthropicPinnedRefusal(accountId: string, now: number, model?: string, decision: AnthropicRouteDecision | null = null): OAuthLoginRequiredError {
+  return anthropicRoutingFor("anthropic").anthropicPinnedRefusal(accountId, now, model, decision);
 }
 
 export function hasAnthropicFailoverQuorum(now = Date.now()): boolean {
