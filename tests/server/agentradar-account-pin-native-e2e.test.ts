@@ -234,6 +234,11 @@ test("an AgentRadar account pin serves exactly its own stored account (pin.check
     // Grok and Codex have no helper that can run on their pin: still refused.
     r = await call(ocx, "/v1/chat/completions", { model: "xai/grok-stub", messages: [{ role: "user", content: "hi" }], tools: [{ type: "web_search" }] }, pin("grok", "gA"));
     assert.equal(r.status, 400, r.text); assert.match(r.text, /cannot use helper models/); assert.deepEqual(inference(r), []);
+    assert.match(r.text, /this agent is pinned to one account/);
+    // AGE-7734: the same refusal on an account the server picked from the company's AI order names the order, not a pin to remove.
+    r = await call(ocx, "/v1/chat/completions", { model: "xai/grok-stub", messages: [{ role: "user", content: "hi" }], tools: [{ type: "web_search" }] }, { ...pin("grok", "gA"), "x-agentradar-account-pick": "1" });
+    assert.equal(r.status, 400, r.text); assert.match(r.text, /cannot use helper models on this step: your company's AI order runs this request on one Grok account/);
+    assert.doesNotMatch(r.text, /pinned|unpin/); assert.deepEqual(inference(r), []);
     assert.equal((await accounts(ocx, "anthropic")).activeAccountId, "B", "pins never move the active account");
 
     // Claude 429 on the pinned account: returned as is, cooldown recorded, no switch to B.

@@ -3,7 +3,8 @@ import { ADVISOR_INTERNAL_CAPABILITY_HEADER, isInternalCallCapability } from "./
 import { SIDECAR_INTERNAL_CAPABILITY_HEADER } from "../server/advisor-admission-scope";
 
 const ACCOUNT_PIN = Symbol.for("agentradar.accountPin");
-export interface AgentRadarAccountPin { provider: "claude" | "codex" | "grok" | "kimi"; accountId: string }
+/** `pick`: the AgentRadar server chose this account itself (the company's AI order), not a teammate pin (AGE-7734). */
+export interface AgentRadarAccountPin { provider: "claude" | "codex" | "grok" | "kimi"; accountId: string; pick?: true }
 type PinnedConfig = OcxConfig & { [ACCOUNT_PIN]?: AgentRadarAccountPin };
 const servedAccounts = new WeakMap<object, string>();
 
@@ -13,7 +14,8 @@ export function agentRadarAccountPin(headers: Headers): AgentRadarAccountPin | n
   const provider = headers.get("x-agentradar-account-provider");
   if (accountId === null && provider === null) return undefined;
   if (process.env.OPENCODEX_AGENTRADAR !== "1" || !accountId || !/^[!-~]{1,256}$/.test(accountId)) return null;
-  return provider === "claude" || provider === "codex" || provider === "grok" || provider === "kimi" ? { provider, accountId } : null;
+  if (provider !== "claude" && provider !== "codex" && provider !== "grok" && provider !== "kimi") return null;
+  return headers.get("x-agentradar-account-pick") === "1" ? { provider, accountId, pick: true } : { provider, accountId };
 }
 
 /** The paths whose pin the bridge may send. AGE-7846: image generation takes a ChatGPT (codex) pin only. */
