@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isLoggableAnthropicBeta } from "../adapters/anthropic/beta-allowlist";
 import { sanitizeLogMetadataString } from "./redact";
 
 /**
@@ -6,9 +7,11 @@ import { sanitizeLogMetadataString } from "./redact";
  * a provider refuses without reading anything a client sent.
  *
  * The line carries only the HTTP status, the provider and model ids, the `type` / `code` / `param`
- * of the provider's JSON error envelope, and the outgoing body size. It never carries the envelope's
- * `message`, a request or response body, a header, a credential or an account id: `message` is free
- * text that providers echo client content into, so no code path here ever reads it. `type`, `code`
+ * of the provider's JSON error envelope, a fixed error `class`, the recognized `anthropic-beta` flag
+ * names and the outgoing body size. It never carries the envelope's `message`, a request or response
+ * body, a header value, a credential or an account id: `message` is free text that providers echo
+ * client content into. It is read only to be matched against {@link REFUSAL_CLASS_TABLE}, and the
+ * line carries the matching row's fixed word (or `other`), never a matched substring. `type`, `code`
  * and `param` are provider strings too, so each is logged verbatim only when it is a short
  * identifier (`invalid_request_error`, `reasoning.effort`, `tools[3].name`); anything else is
  * logged as `#` plus 8 hex of SHA-256 over its redacted value, which still groups repeats.
@@ -33,6 +36,45 @@ export interface RefusalEnvelopeFields {
   type?: string;
   code?: string;
   param?: string;
+  /** Fixed word from {@link REFUSAL_CLASS_TABLE}, or `other`; present only when the envelope had a text message. */
+  class?: string;
+}
+
+/** Only the start of a message is matched; a longer text is never scanned further. */
+const CLASS_MESSAGE_SCAN_CHARS = 400;
+/** Anthropic prefixes some messages with a field path (`messages.3.content.0.type: `, `max_tokens: `). */
+const FIELD_PATH_PREFIX = String.raw`(?:[A-Za-z_][\w.\[\]]{0,80}: )?`;
+const anchored = (body: string) => new RegExp(`^${FIELD_PATH_PREFIX}(?:${body})`, "i");
+
+/**
+ * Closed table of Anthropic `invalid_request_error` messages (wording published in Anthropic's API
+ * docs and seen from the API), first match wins. Each pattern is anchored at the start of the message;
+ * the row's word is all that is ever logged, so nothing the message echoes can reach the log.
+ */
+export const REFUSAL_CLASS_TABLE: ReadonlyArray<readonly [word: string, pattern: RegExp]> = [
+  ["prompt_too_long", anchored("prompt is too long")],
+  ["context_window_exceeded", anchored("input length and `?max_tokens`? exceed context limit")],
+  ["max_tokens_over_limit", anchored("\\d+ > \\d+, which is the maximum allowed number of output tokens")],
+  ["thinking_signature_invalid", anchored("invalid `?signature`? in `?thinking`? block")],
+  ["thinking_block_order", anchored("expected `?thinking`? or `?redacted_thinking`?, but found")],
+  ["tool_use_without_result", anchored("`?tool_use`? ids were found without `?tool_result`? blocks")],
+  ["tool_result_without_use", anchored("unexpected `?tool_use_id`? found in `?tool_result`? blocks")],
+  ["too_many_images", anchored("too many images")],
+  ["image_too_large", anchored("image (?:exceeds|dimensions exceed)")],
+  ["assistant_prefill", anchored("this model does not support assistant message prefill")],
+  ["invalid_beta", anchored("unexpected value\\(s\\) `[^`]{0,100}` for the `?anthropic-beta`? header")],
+  ["request_too_large", anchored("request (?:exceeds the maximum|too large)")],
+  ["unsupported_content_type", anchored("(?:unsupported (?:content|media) type|input should be 'image/)")],
+  // Recorded from real answers (tests/fixtures/anthropic-extra-usage-thirdparty-400.txt, anthropic-identity-verification-400.txt).
+  ["third_party_extra_usage", anchored("third-party apps now draw from your extra usage")],
+  ["identity_verification", anchored("identity verification is required")],
+];
+
+/** The fixed class word for a provider message; `other` when no row matches. The message is not returned or logged. */
+export function refusalMessageClass(message: string): string {
+  const head = message.slice(0, CLASS_MESSAGE_SCAN_CHARS).trim();
+  for (const [word, pattern] of REFUSAL_CLASS_TABLE) if (pattern.test(head)) return word;
+  return "other";
 }
 
 /** A short identifier; a 20+ character alphanumeric run (request id, token) is not one. */
@@ -49,8 +91,8 @@ function envelopeScalar(value: unknown): string | undefined {
 
 /**
  * Read `type`, `code` and `param` from a provider's JSON error envelope (`error.*`, or the top level
- * of a flat envelope). Anything else, including `message`, is left unread. A body that is not
- * JSON yields no fields.
+ * of a flat envelope), plus the fixed class of its `message` (the text is matched, never returned).
+ * A body that is not JSON yields no fields.
  */
 export function refusalEnvelopeFields(text: string): RefusalEnvelopeFields {
   let parsed: unknown;
@@ -66,7 +108,7 @@ export function refusalEnvelopeFields(text: string): RefusalEnvelopeFields {
   // level and no `error` object; an `error` that is a bare string is that flat shape too.
   const nested = (root as { error?: unknown }).error;
   const source = nested !== null && typeof nested === "object" && !Array.isArray(nested) ? nested : root;
-  const { type, code, param } = source as { type?: unknown; code?: unknown; param?: unknown };
+  const { type, code, param, message } = source as { type?: unknown; code?: unknown; param?: unknown; message?: unknown };
   const fields: RefusalEnvelopeFields = {};
   const t = envelopeScalar(type);
   const c = envelopeScalar(code);
@@ -74,6 +116,7 @@ export function refusalEnvelopeFields(text: string): RefusalEnvelopeFields {
   if (t !== undefined) fields.type = t;
   if (c !== undefined) fields.code = c;
   if (p !== undefined) fields.param = p;
+  if (typeof message === "string" && message.trim() !== "") fields.class = refusalMessageClass(message);
   return fields;
 }
 
@@ -92,6 +135,29 @@ export interface UpstreamRefusal extends RefusalEnvelopeFields {
   model?: string;
   /** Outgoing request body size in bytes, when known. */
   bytes?: number;
+  /** Recognized `anthropic-beta` flag names the request carried (sorted, allow-listed). */
+  betas?: string[];
+  /** `anthropic-beta` values that are not on the allow-list: counted, never printed. */
+  betasOther?: number;
+}
+
+/** A caller header longer than this is not parsed and counts as one unnamed value. */
+const MAX_BETA_HEADER_CHARS = 2048;
+const MAX_LOGGED_BETAS = 16;
+
+/** Split an `anthropic-beta` header into allow-listed names and a count of every other value. */
+export function summarizeBetaHeader(header: string | null | undefined): { names: string[]; other: number } {
+  if (typeof header !== "string" || header.trim() === "") return { names: [], other: 0 };
+  if (header.length > MAX_BETA_HEADER_CHARS) return { names: [], other: 1 };
+  const names = new Set<string>();
+  let other = 0;
+  for (const part of header.split(",")) {
+    const token = part.trim().toLowerCase();
+    if (!token) continue;
+    if (isLoggableAnthropicBeta(token) && names.size < MAX_LOGGED_BETAS) names.add(token);
+    else other++;
+  }
+  return { names: [...names].sort(), other };
 }
 
 function idField(value: string | undefined): string {
@@ -109,6 +175,9 @@ export function logUpstreamRefusal(refusal: UpstreamRefusal): void {
   console.warn(
     `[upstream-refusal] status=${refusal.status} provider=${idField(refusal.provider)} model=${idField(refusal.model)}`
     + envelopeField("type", refusal.type) + envelopeField("code", refusal.code) + envelopeField("param", refusal.param)
+    + envelopeField("class", refusal.class)
+    + (refusal.betas && refusal.betas.length > 0 ? ` betas=${JSON.stringify(refusal.betas.join(","))}` : "")
+    + (refusal.betasOther ? ` betasOther=${refusal.betasOther}` : "")
     + ` bytes=${refusal.bytes ?? "-"}`,
   );
 }
@@ -140,7 +209,7 @@ async function readEnvelopeText(response: Response): Promise<string> {
  */
 export function observeUpstreamRefusal(
   response: Response,
-  context: { provider?: string; model?: string; body?: unknown },
+  context: { provider?: string; model?: string; body?: unknown; headers?: HeadersInit },
 ): void {
   const { status } = response;
   if (!enabled()) return;
@@ -148,6 +217,11 @@ export function observeUpstreamRefusal(
   const base: UpstreamRefusal = { status, provider: context.provider, model: context.model };
   const bytes = outgoingBodyBytes(context.body);
   if (bytes !== undefined) base.bytes = bytes;
+  try {
+    const beta = summarizeBetaHeader(context.headers === undefined ? null : new Headers(context.headers).get("anthropic-beta"));
+    if (beta.names.length > 0) base.betas = beta.names;
+    if (beta.other > 0) base.betasOther = beta.other;
+  } catch { /* an unreadable header set adds nothing to the line */ }
   let copy: Response;
   try {
     copy = response.clone();

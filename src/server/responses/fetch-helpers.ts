@@ -433,7 +433,12 @@ export function providerFetch(
   const dispatch = markEgressTransparentExecutor(Object.assign(
     async (input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit) => {
       const response = await sendWithConnectionPolicy(transport, input, init, egressBinding);
-      observeUpstreamRefusal(response, { provider: options.providerName, model: options.modelId, body: init?.body });
+      observeUpstreamRefusal(response, {
+        provider: options.providerName,
+        model: options.modelId,
+        body: init?.body,
+        headers: init?.headers ?? (input instanceof Request ? input.headers : undefined),
+      });
       return response;
     },
     { preconnect },
