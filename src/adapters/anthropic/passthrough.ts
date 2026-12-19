@@ -18,6 +18,7 @@
  * for every destination decides from the full source again.
  */
 import { mergeAnthropicBetaHeader } from "../../providers/anthropic-fast";
+import { applyCommandCodeProviderSessionHeader, claudeMetadataCacheKey } from "../../providers/command-code-session";
 import { ANTHROPIC_OAUTH_BETA, applyClaudeToolPrefix, CLAUDE_CODE_SYSTEM_INSTRUCTION } from "../../oauth/anthropic";
 import { credentialDomainFor, opaqueStateForDestination } from "../../protocols/opaque-state";
 import type { OcxConfig, OcxProviderConfig } from "../../types";
@@ -93,6 +94,8 @@ export interface AnthropicMessagesPassthroughOptions {
   clientIdentity?: AnthropicClientIdentity;
   /** Optional conversation/session key for deterministic per-conversation X-Claude-Code-Session-Id. */
   sessionKey?: string | null;
+  incomingHeaders?: Headers | null;
+  clientPrincipalId?: string | null;
   /**
    * AgentRadar hosted contract, first-party Anthropic only: send the caller's body as sent (wire
    * model, plus the OAuth identity line when no identity block exists) and every caller beta. No
@@ -340,6 +343,12 @@ export function buildAnthropicMessagesPassthroughRequest(
     for (const name of Object.keys(headers)) if (configured.has(name.toLowerCase())) delete headers[name];
     Object.assign(headers, provider.headers);
   }
+  applyCommandCodeProviderSessionHeader(headers, url, {
+    incomingHeaders: options.incomingHeaders,
+    metadataSessionKey: claudeMetadataCacheKey(body.metadata),
+    sessionKey: resolvedSessionKey,
+    clientPrincipalId: options.clientPrincipalId,
+  });
   if (oauth) {
     const wireHeaders = new Headers(headers);
     if (wireHeaders.get("authorization") !== `Bearer ${provider.apiKey}` || wireHeaders.has("x-api-key")) {

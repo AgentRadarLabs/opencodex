@@ -6,6 +6,7 @@ import { withAnthropicProgressUpdates } from "./anthropic-progress";
 import type { IncomingMeta, ProviderAdapter } from "./base";
 import { createAdapterTierMetadata, type AdapterTierMetadata } from "../providers/fastwire";
 import { ANTHROPIC_FAST_MODE_BETA, mergeAnthropicBetaHeader } from "../providers/anthropic-fast";
+import { applyCommandCodeProviderSessionHeader } from "../providers/command-code-session";
 import { createToolCallIdAllocator, type ToolCallIdAllocator } from "./tool-call-id";
 import { debugDroppedFrame } from "../lib/debug";
 import { reportResponseServedModel } from "../lib/response-served-model";
@@ -847,7 +848,20 @@ function messagesToAnthropicFormat(
     undefined,
     tool => toolNames.toWire(namespacedToolName(tool.namespace, tool.name)),
   );
-  const { systemPrompt = [], proxySystemPrompt = [] } = parsed.context;
+  const { systemPrompt: originalSystem = [], proxySystemPrompt: originalOwned = [] } = parsed.context;
+  // Translate only the name in the runtime-owned notice, using the same mapping as the tool catalog.
+  const systemPrompt = [...originalSystem];
+  const proxySystemPrompt = originalOwned.map(part => {
+    if (part.advisorToolName === undefined || systemPrompt[part.blockIndex] !== part.suffix) return part;
+    const wireName = toolNames.toWire(part.advisorToolName);
+    const suffix = wireName === part.advisorToolName
+      ? part.suffix
+      : part.suffix
+        .split("`" + part.advisorToolName + "`").join("`" + wireName + "`")
+        .split("`tools." + part.advisorToolName + "`").join("`tools." + wireName + "`");
+    systemPrompt[part.blockIndex] = suffix;
+    return { ...part, suffix };
+  });
   const promptParts = relocateCallerSystem && proxySystemPrompt.length > 0
     ? systemPrompt.flatMap((text, blockIndex) => {
       const owned = proxySystemPrompt.find(part => part.blockIndex === blockIndex);
@@ -1336,6 +1350,7 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
           : { header: "x-api-key" as const, value: headers["x-api-key"]! }
         : undefined;
       if (provider.headers) Object.assign(headers, provider.headers);
+      applyCommandCodeProviderSessionHeader(headers, url, { parsed, incomingHeaders: incoming?.headers });
       mergeAnthropicBetaHeader(headers, [...(fastSpeed?.betas ?? []), ...(progressUpdates ? ["thinking-display-updates-2026-08-18"] : []), ...serverToolPlan.betas]);
 
       // Prompt caching: native Anthropic supports top-level automatic caching, which

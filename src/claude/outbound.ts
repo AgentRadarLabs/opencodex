@@ -452,9 +452,19 @@ export function responsesSseToAnthropicSse(
      */
     inputTokenFloor?: number;
     nativeReasoningTagFor?: (blob: string) => string | undefined;
+    /** Called once per visible text delta enqueued for the client (#9692); never sees the text. */
+    onTextDelta?: () => void;
+    /** Called once when this stream stops translating: upstream end, failure, or client cancel (#9692). */
+    onSettled?: () => void;
   },
 ): ReadableStream<Uint8Array> {
   const translatorBudget = opts.translatorBudget;
+  let settledReported = false;
+  const reportSettled = () => {
+    if (settledReported) return;
+    settledReported = true;
+    try { opts.onSettled?.(); } catch { /* an observer never breaks the stream */ }
+  };
   const pingIntervalMs = opts?.pingIntervalMs ?? 20_000;
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
@@ -680,6 +690,7 @@ export function responsesSseToAnthropicSse(
               type: "content_block_delta", index: active.index,
               delta: { type: "text_delta", text: data.delta },
             });
+            opts.onTextDelta?.();
             break;
           }
           case "response.reasoning_summary_text.delta":
@@ -1067,6 +1078,7 @@ export function responsesSseToAnthropicSse(
           if (pingTimer !== undefined) clearInterval(pingTimer);
           reader.releaseLock();
           if (!cancelled) controller.close();
+          reportSettled();
         }
       })();
     },
@@ -1079,6 +1091,7 @@ export function responsesSseToAnthropicSse(
       releaseThinkingBuffer(open);
       if (open?.callId) translatorBudget.closeCall(open.callId);
       if (pingTimer !== undefined) clearInterval(pingTimer);
+      reportSettled();
       return reader?.cancel(reason);
     },
   });
