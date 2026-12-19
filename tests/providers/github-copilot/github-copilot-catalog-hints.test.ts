@@ -80,3 +80,54 @@ describe("Copilot catalog configuration projection", () => {
     expectHints(result.models[0]!, "Configured live");
   });
 });
+
+describe("Copilot catalog context window fallback (AGE-7856)", () => {
+  /** Gather one synthetic Copilot list with no configured windows and no context cap, so only the fallback decides. */
+  async function gatherUncapped(rows: CopilotModel[], models: string[] = []) {
+    const provider = { adapter: "openai-chat", authMode: "key", baseUrl: "https://api.githubcopilot.com", models,
+      fetch: (async () => Response.json({ data: rows })) as typeof fetch } as OcxProviderConfig;
+    const captured = captureProviderGather("github-copilot", provider, auth, new Set());
+    return (await fetchProviderModelsWithAuth(captured, 60_000, undefined, auth)).models;
+  }
+  const limits = (tokens: number) => ({ limits: { max_context_window_tokens: tokens } });
+
+  test("a live row without the limits field takes the bundled window of its base model, the live field still wins", async () => {
+    const models = await gatherUncapped([
+      { id: "gpt-5.6-sol", model_picker_enabled: true },
+      { id: "gpt-5.3-codex", model_picker_enabled: true, capabilities: limits(200_000) },
+      { id: "unknown-copilot-model", model_picker_enabled: true },
+    ]);
+    expect(models.find(model => model.id === "gpt-5.6-sol")?.contextWindow).toBe(373_000);
+    expect(models.find(model => model.id === "gpt-5.3-codex")?.contextWindow).toBe(200_000);
+    expect(models.find(model => model.id === "unknown-copilot-model")?.contextWindow).toBeUndefined();
+  });
+
+  test("a seed row the live list lacks takes the bundled window", async () => {
+    const provider = { adapter: "openai-chat", authMode: "key", baseUrl: "https://api.githubcopilot.com",
+      models: ["gpt-5.6-sol"], retainModels: ["gpt-5.6-sol"],
+      fetch: (async () => Response.json({ data: [{ id: "gpt-5.3-codex", model_picker_enabled: true }] })) as typeof fetch } as OcxProviderConfig;
+    const captured = captureProviderGather("github-copilot", provider, auth, new Set());
+    const { models } = await fetchProviderModelsWithAuth(captured, 60_000, undefined, auth);
+    expect(models.find(model => model.id === "gpt-5.6-sol")?.contextWindow).toBe(373_000);
+  });
+
+  test("Auto takes the smallest window among the listed models, picker-disabled rows included", async () => {
+    const models = await gatherUncapped([
+      { id: "model-a", model_picker_enabled: false, capabilities: limits(400_000) },
+      { id: "model-b", model_picker_enabled: false, capabilities: limits(128_000) },
+      { id: "model-c", model_picker_enabled: false },
+    ]);
+    expect(models.map(model => model.id)).toEqual(["auto"]);
+    expect(models[0]?.contextWindow).toBe(128_000);
+  });
+
+  test("Auto keeps a configured window and stays windowless when no listed model has one", async () => {
+    const none = await gatherUncapped([{ id: "model-c", model_picker_enabled: false }]);
+    expect(none[0]?.contextWindow).toBeUndefined();
+    const { provider } = fixture([{ id: "model-a", model_picker_enabled: false, capabilities: limits(400_000) }]);
+    const captured = captureProviderGather("github-copilot", provider, auth, new Set());
+    const configured = (await fetchProviderModelsWithAuth(captured, 60_000, undefined, auth)).models;
+    expect(configured[0]?.contextWindow).toBe(48_000);
+  });
+});
+

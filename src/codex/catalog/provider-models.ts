@@ -1,4 +1,5 @@
 import { isXaiGrokOAuth, readXaiLegacyPrivacyError, XAI_LEGACY_PRIVACY_MESSAGE } from "../../providers/xai-privacy-mode";
+import { githubCopilotAutoContextWindow, githubCopilotFallbackContextWindow } from "../../providers/github-copilot-context";
 import { fetchCopilotAutoModels, copilotPickerModels, copilotRequiresAuto } from "../../providers/github-copilot-auto";
 import { resolveGithubCopilotTransport } from "../../providers/github-copilot-transport";
 import { resolveCopilotApiBaseUrl } from "../../oauth/github-copilot";
@@ -407,16 +408,29 @@ async function fetchProviderModelsUncached(
       ? resolveCopilotApiBaseUrl(auth.oauthApiBaseUrl) : undefined);
     try {
       const models = await fetchCopilotAutoModels(transport, AbortSignal.timeout(8_000), undefined, ttlMs);
+      // `auto` can route to any listed model (also the picker-disabled ones), so it gets the smallest window among them.
+      const autoWindow = githubCopilotAutoContextWindow(models.map(model => ({ id: model.id,
+        contextWindow: catalogHintsFromModelsApiItem(name, model as ProviderModelsApiItem).contextWindow
+          ?? githubCopilotFallbackContextWindow(name, model.id) })));
+      const autoHint = (id: string, own?: number): Partial<CatalogModel> =>
+        id === "auto" && own === undefined && autoWindow !== undefined ? { contextWindow: autoWindow } : {};
       const picker = copilotPickerModels(prov, models).map(/** Apply configured hints to the permission-filtered account catalog without changing upstream metadata. */
-        model => applyProviderConfigHints(name, prov, {
-        id: model.id, provider: name,
-        ...catalogHintsFromModelsApiItem(name, model as ProviderModelsApiItem),
-      }, contextCap, metadataModelIdCaseFold, captured.effectiveAlias, undefined, false));
+        model => {
+          const hints = catalogHintsFromModelsApiItem(name, model as ProviderModelsApiItem);
+          return applyProviderConfigHints(name, prov, {
+            id: model.id, provider: name, ...hints, ...autoHint(model.id, hints.contextWindow),
+          }, contextCap, metadataModelIdCaseFold, captured.effectiveAlias, undefined, false);
+        });
       if (!isCurrentCacheGeneration()) return observed(configured, "degraded");
       // Retain callable manual/combo selectors, but do not advertise named selection
       // for an Auto-only account even when its saved configuration still contains it.
-      const returned = copilotRequiresAuto(prov, models)
+      const retained = copilotRequiresAuto(prov, models)
         ? picker : withConfiguredRetention(picker, { warnDrops: true });
+      // A saved `auto` selector the live list lacks is a seed row built before the list was read; rebuild it with the window.
+      const returned = retained.map(row => row.id === "auto" && !picker.some(live => live.id === "auto") && autoWindow !== undefined
+        ? applyProviderConfigHints(name, prov, { id: "auto", provider: name, contextWindow: autoWindow },
+          contextCap, metadataModelIdCaseFold, captured.effectiveAlias, metadataConfigDir, false)
+        : row);
       if (!claimPublication()) return supersededSuccess(returned);
       markProviderDiscoveryOk(name, picker.length);
       return observed(returned, "authoritative");
