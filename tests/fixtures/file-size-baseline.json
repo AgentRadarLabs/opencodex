@@ -49,7 +49,6 @@
     "src/config.ts": 460,
     "src/providers/quota.ts": 558,
     "src/providers/registry.ts": 232,
-    "src/providers/registry/entries-extended.ts": 2001,
     "src/responses/state.ts": 1371,
     "src/server/index.ts": 893,
     "src/server/index/serve-options.ts": 2002,
