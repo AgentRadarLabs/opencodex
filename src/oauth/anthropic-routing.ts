@@ -1,5 +1,6 @@
 import { agentRadarPin } from "../lib/agentradar-account-pin";
 import { setComboPoolEligibilityProbe } from "../combos/failover";
+import { anthropicModelFamily } from "./anthropic-model-family";
 import { clearAllAnthropicFamilyQuota, anthropicModelQuotaFor, anthropicModelPercents, anthropicModelRankPercent, anthropicModelWeeklyPercent } from "./anthropic-model-quota";
 import { resetNearWeightOf } from "../routing/machine-weighted-routing";
 import { getAnthropicResetNearQuota } from "../providers/quota/account-cache";
@@ -91,6 +92,12 @@ export class AnthropicAccountCooldownError extends Error {
      * is a transient throttle or an entitlement refusal, which a client retry may outlast.
      */
     readonly usageLimit: { readonly resetsAt: number | null } | null = null,
+    /**
+     * AGE-4873: set only on a usage limit where every held account is out on the Fable family's own weekly
+     * limit and nothing else (no 5h or shared-weekly hold). `resetsAt` is the earliest family reset (epoch
+     * ms) or null when unknown. It lets the client answer carry the 7d_oi headers; it changes no routing.
+     */
+    readonly fableLimit: { readonly resetsAt: number | null } | null = null,
   ) {
     const scope = routePosition === undefined ? "All Anthropic OAuth accounts" : "Anthropic OAuth accounts for this model route";
     const retryable = `${scope} are temporarily rate-limited`;
@@ -853,11 +860,15 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     let allQuota = true;
     let earliestReset: number | null = null;
     let resetsKnown = true;
+    // AGE-4873: a Fable request whose every hold is the Fable family exclusion alone (the same hold read without
+    // the model finds nothing). Read-only: it only labels the refusal below, never picks or skips an account.
+    let fableOnly = anthropicModelFamily(model) === "Fable";
     for (const account of set.accounts) {
       if (account.paused === true || account.needsReauth === true || !isPoolCredentialUsable(account.id, now)) continue;
       if (decision && !fallbackExpanded && !decision.accounts.includes(account.id)) continue;
       const hold = anthropicAccountHold(account.id, now, model);
       if (!hold) continue;
+      if (fableOnly && anthropicAccountHold(account.id, now) !== null) fableOnly = false;
       if (!hold.quota) allQuota = false;
       else if (hold.resetAt === undefined) resetsKnown = false;
       else if (earliestReset === null || hold.resetAt < earliestReset) earliestReset = hold.resetAt;
@@ -866,7 +877,8 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     if (earliest === null) return new AnthropicAccountCooldownError(null, decision?.position);
     const exhausted = allQuota && routeCandidates(getEligibleAnthropicAccounts(now, model), decision).length === 0;
     return new AnthropicAccountCooldownError(Math.max(1, Math.ceil((earliest - now) / 1000)), decision?.position,
-      exhausted ? { resetsAt: resetsKnown ? earliestReset : null } : null);
+      exhausted ? { resetsAt: resetsKnown ? earliestReset : null } : null,
+      exhausted && fableOnly ? { resetsAt: resetsKnown ? earliestReset : null } : null);
   }
 
   /**
