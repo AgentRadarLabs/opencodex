@@ -22,6 +22,9 @@ type Seen = { path: string; auth: string | null; account: string | null; interna
 const seen: Seen[] = [];
 const limited = new Set<string>();
 const denied = new Set<string>();
+// AGE-8447: tokens whose account answers a 429 with the seven-day window rejected (reset `weeklyReset`, epoch seconds).
+const weekly = new Set<string>();
+const weeklyReset = Math.ceil((Date.now() + 3 * 86_400_000) / 1000);
 const enc = new TextEncoder();
 const sse = (events: [string, object][]) => new Response(new ReadableStream({
   start(c) { for (const [type, data] of events) c.enqueue(enc.encode(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`)); c.close(); },
@@ -42,6 +45,8 @@ const fake = Bun.serve({
     }
     if (path === "/v1/messages") {
       if (auth && limited.has(auth)) return rateLimited(retryAfter);
+      if (auth && weekly.has(auth)) return Response.json({ type: "error", error: { type: "rate_limit_error", message: "slow down" } }, { status: 429, headers: {
+        "anthropic-ratelimit-unified-status": "rejected", "anthropic-ratelimit-unified-7d-status": "rejected", "anthropic-ratelimit-unified-7d-reset": String(weeklyReset) } });
       if (auth && denied.has(auth)) return Response.json({ type: "error", error: { type: "oauth_org_not_allowed",
         message: "Your organization has disabled Claude subscription access for Claude Code. Use an Anthropic API key instead, or ask your admin to enable access." } }, { status: 403 });
       if (!search && tools.some(t => t.name === "web_search") && !body.includes('"tool_result"')) return sse([
@@ -350,5 +355,33 @@ test("pooled turns log and answer their served account hashed; one request walks
     expect(new Set(tokens(grok, "/xai/")).size).toBe(8);
   } finally {
     ocx.proc.kill();
+  }
+}, 120_000);
+
+test("AGE-8447: a pin whose weekly window is spent is refused with that limit and its reset, still a 401, nothing sent", async () => {
+  limited.clear(); denied.clear(); weekly.clear(); retryAfter = "30";
+  const ocx = await startOcx({ anthropic: { activeAccountId: "A", accounts: ["A", "B"].map(id => ({ id, credential: cred(`at${id}`) })) } }, {
+    defaultProvider: "anthropic", clientIntegrations: { codex: false },
+    providers: { anthropic: { adapter: "anthropic", baseUrl: "https://api.anthropic.com", authMode: "oauth", allowPrivateNetwork: true, models: ["claude-stub"] } },
+  });
+  try {
+    weekly.add("Bearer atA");
+    // The provider's own answer records the spent window (the call itself is the provider's refusal, served as is).
+    let r = await msg(ocx, pin("claude", "A"));
+    assert.equal(r.status, 429, r.text); assert.deepEqual(tokens(r, "/v1/messages"), ["Bearer atA"]);
+    // The next pinned call is refused locally: same 401 authentication_error, the weekly text, no retry hint, nothing sent.
+    r = await msg(ocx, pin("claude", "A"));
+    assert.equal(r.status, 401, r.text); assert.deepEqual(inference(r), []);
+    const body = JSON.parse(r.text) as { error: { type: string; message: string } };
+    const at = new Date(Math.ceil(weeklyReset * 1000 / 60_000) * 60_000).toISOString().slice(0, 16).replace("T", " ");
+    expect(body.error).toEqual({ type: "authentication_error", message: `The Claude account this step is pinned to has used its weekly limit; it resets at ${at} UTC. Nothing was sent. Now: wait for the reset, or ask the human who manages your company's AI order to pin you to another account.` });
+    // The other account still serves its own pin; a missing pin keeps the sign-in refusal.
+    r = await msg(ocx, pin("claude", "B"));
+    assert.equal(r.status, 200, r.text); assert.deepEqual(tokens(r, "/v1/messages"), ["Bearer atB"]);
+    r = await msg(ocx, pin("claude", "missing"));
+    assert.equal(r.status, 401, r.text); expect(r.text).not.toContain("weekly limit");
+  } finally {
+    ocx.proc.kill();
+    weekly.clear();
   }
 }, 120_000);
