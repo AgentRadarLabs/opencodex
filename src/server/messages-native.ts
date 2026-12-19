@@ -101,6 +101,7 @@ import { stampApiKeyAccountLabel } from "../providers/label";
 import { affinityLaneFromRequest } from "./request-log-conversation";
 import { publicOAuthErrorPresentation, OAuthAccountPausedError, OAuthLoginRequiredError, publicOAuthAuthenticationErrorMessage } from "../oauth";
 import { AnthropicAccountCooldownError, anthropicRoutingFor, stampAnthropicAccountForLog } from "../oauth/anthropic-routing";
+import { fableLimitRateLimitHeaders } from "./anthropic-rate-limit-headers";
 import { configuredAnthropicInstance } from "../providers/anthropic-instance";
 import { resolveProtocolSettings } from "../protocols/settings";
 import { addProtocolEntryReason, markProtocolBlocked } from "../protocols/trace";
@@ -605,7 +606,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
   // After preflight, first output waits for a content frame the log tap has seen.
   const watchFirstOutput = (body: ReadableStream<Uint8Array>) => onFirstOutput
     ? observeNativeMessagesChunks(body, onFirstOutput, () => logCtx.generationStartedAt !== undefined) : body;
-  const localOAuthFailure = (error: unknown): Response | null => {
+  const localOAuthFailure = (error: unknown, upstream?: Headers): Response | null => {
     if (error instanceof AnthropicAccountCooldownError) {
       const scope = error.routePosition === undefined ? "All Anthropic OAuth accounts" : "Anthropic OAuth accounts for this model route";
       const reset = error.usageLimit?.resetsAt;
@@ -615,6 +616,8 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
         : `${scope} have reached their usage limit${date ? `; the first one resets at ${date}` : ""}`;
       finishLog(429, error.message);
       const response = markProxyError(fail(429, message, "rate_limit_error"), date === undefined ? undefined : "usage");
+      // AGE-4873: the Fable family's own weekly limit also carries its three 7d_oi headers. Retry-After is unchanged.
+      for (const [name, value] of Object.entries(fableLimitRateLimitHeaders(error.fableLimit, upstream))) response.headers.set(name, value);
       const advice = error.retryAfterSeconds !== null ? formatClientRetryAfter(error.retryAfterSeconds) : undefined;
       if (advice !== undefined) response.headers.set("retry-after", advice);
       return error.usageLimit !== null && logCtx.comboQuotaOnlyFallback ? markProxyQuotaExhaustion(response) : response;
@@ -1207,7 +1210,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
     discard(response);
     cleanupAbort();
     logCtx.errorCode = "usage_limit_reached";
-    return retainUpstreamMessagesRequestId(localOAuthFailure(poolUsageLimit)!, response.headers);
+    return retainUpstreamMessagesRequestId(localOAuthFailure(poolUsageLimit, response.headers)!, response.headers);
   }
   if (!response.ok && hosted && !isReplayRefusalResponse(response)) {
     // Hosted .27 contract: the client (and a combo, which judges and may return it) gets Anthropic's

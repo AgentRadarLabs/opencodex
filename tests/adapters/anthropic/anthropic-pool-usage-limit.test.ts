@@ -5,7 +5,7 @@
  * kept only where a retry can succeed: a transient throttle, an entitlement refusal, a family
  * revalidation in flight, or a combo child whose combo owns the next hop.
  */
-import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { acquireOwnedSpendHome } from "../../helpers/owned-spend-home";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -462,4 +462,98 @@ test("a combo child keeps the retryable form and wording so its combo still owns
   const direct = anthropicPoolCooldownResponse(refusal, { logCtx });
   expect(await errorOf(direct)).toMatchObject({ type: "usage_limit_reached", resets_at: Math.ceil((now + MINUTE) / 1000) });
   expect(logCtx.errorCode).toBe("usage_limit_reached");
+});
+
+/**
+ * AGE-4873: the pool lane answers the Fable family's own weekly limit with its own 429, and the app can only tell
+ * "that model is spent, the account is not" from the 7d_oi headers. Header values follow the recorded 11-26 incident
+ * shape (paperclip model-scoped-limit-realpg.test.ts): 5h and 7d allowed, 7d_oi rejected with a reset. No raw capture
+ * exists, so the upstream answer below is reconstructed from that test, not captured.
+ */
+const FABLE = "claude-fable-5";
+const admission = { kind: "loopback", source: "loopback" } as const;
+// The hosted pool lane: a canonical api.anthropic.com route is sent natively (messages-native.ts) on an AgentRadar gateway.
+const hostedPoolLane = (config: OcxConfig): OcxConfig => {
+  config.providers.anthropic!.baseUrl = "https://api.anthropic.com";
+  return config;
+};
+const fableCall = (config: OcxConfig, model = FABLE) => handleClaudeMessages(new Request("http://localhost/v1/messages", {
+  method: "POST", headers: { "content-type": "application/json", "anthropic-version": "2023-06-01" },
+  body: JSON.stringify({ model, messages: [{ role: "user", content: "fixture" }], max_tokens: 16, stream: false }),
+}), config, { model: "", provider: "" }, { admission, requestId: "fixture", start: Date.now() });
+const sevenDayOi = (name: string, headers: Headers | Response) => headers instanceof Response ? headers.headers.get(`anthropic-ratelimit-unified-7d_oi-${name}`) : headers.get(`anthropic-ratelimit-unified-7d_oi-${name}`);
+
+let hostedBefore: string | undefined;
+describe("AGE-4873 hosted pool lane", () => {
+  beforeEach(() => { hostedBefore = process.env.OPENCODEX_AGENTRADAR; process.env.OPENCODEX_AGENTRADAR = "1"; });
+  afterEach(() => { if (hostedBefore === undefined) delete process.env.OPENCODEX_AGENTRADAR; else process.env.OPENCODEX_AGENTRADAR = hostedBefore; });
+  test("AGE-4873: a cooled Fable family answers its 429 with the 7d_oi headers and an unchanged Retry-After, with no send", async () => {
+    const ids = await seed(1);
+    const config = hostedPoolLane(configFor(true));
+    const now = Date.now();
+    const resetAt = Math.floor(now / 1000) * 1000 + 5 * 24 * 60 * MINUTE;
+    observeAnthropicFamilyQuota(ids[0]!, [{ label: "Fable", scope: "model", percent: 100, rejected: true, resetAt }], now, true);
+    expect(anthropicPoolCooldownError(now, null, FABLE).fableLimit).toEqual({ resetsAt: resetAt });
+    // Only the Fable family labels it: Opus and Sonnet holds, and a Fable hold next to a shared window, do not.
+    expect(anthropicPoolCooldownError(now, null, "claude-sonnet-4-5").fableLimit).toBeNull();
+
+    const response = await fableCall(config);
+    expect(response.status).toBe(429);
+    expect(sent).toHaveLength(0);
+    expect(sevenDayOi("status", response)).toBe("rejected");
+    expect(sevenDayOi("utilization", response)).toBe("1");
+    expect(sevenDayOi("reset", response)).toBe(String(resetAt / 1000));
+    // Retry-After is exactly what the cooldown error already gave (the family hold's 30-minute admission deadline).
+    expect(response.headers.get("retry-after")).toBe(String(anthropicPoolCooldownError(Date.now(), null, FABLE).retryAfterSeconds));
+    expect(response.headers.get("retry-after")).toBe("1800");
+    // The shared windows stay unmentioned: the app must not read the whole account as spent.
+    for (const window of ["5h", "7d"]) expect(response.headers.get(`anthropic-ratelimit-unified-${window}-status`)).toBeNull();
+  });
+
+  test("AGE-4873: a Fable family hold beside a shared-window hold, and an account-wide hold, carry no 7d_oi headers", async () => {
+    const ids = await seed(1);
+    const config = hostedPoolLane(configFor(true));
+    const now = Date.now();
+    observeAnthropicFamilyQuota(ids[0]!, [{ label: "Fable", scope: "model", percent: 100, rejected: true, resetAt: now + 90 * MINUTE }], now, true);
+    holdOnQuota(config, ids[0]!, 20 * 60, now);
+    expect(anthropicPoolCooldownError(now, null, FABLE).fableLimit).toBeNull();
+    for (const model of [FABLE, "claude-sonnet-4-5"]) {
+      const response = await fableCall(config, model);
+      expect(response.status).toBe(429);
+      expect(sevenDayOi("status", response)).toBeNull();
+      expect(sevenDayOi("reset", response)).toBeNull();
+      expect(sevenDayOi("utilization", response)).toBeNull();
+    }
+    expect(sent).toHaveLength(0);
+  });
+
+  test("AGE-4873: the first Fable refusal is answered with the upstream 7d_oi values, after one send and no other account", async () => {
+    await seed(1);
+    const resetEpoch = Math.floor(Date.now() / 1000) + 5 * 24 * 3600;
+    const config = hostedPoolLane(configFor(true, () => Response.json({ type: "error", error: { type: "rate_limit_error",
+      message: "This request would exceed your account's rate limit. Please try again later." } }, { status: 429, headers: {
+      "retry-after": "4069",
+      "anthropic-ratelimit-unified-status": "rejected",
+      "anthropic-ratelimit-unified-5h-status": "allowed", "anthropic-ratelimit-unified-5h-utilization": "0.12",
+      "anthropic-ratelimit-unified-5h-reset": String(Math.floor(Date.now() / 1000) + 4069),
+      "anthropic-ratelimit-unified-7d-status": "allowed", "anthropic-ratelimit-unified-7d-utilization": "0.74",
+      "anthropic-ratelimit-unified-7d-reset": String(resetEpoch + 2 * 86_400),
+      "anthropic-ratelimit-unified-7d_oi-status": "rejected", "anthropic-ratelimit-unified-7d_oi-utilization": "1.01",
+      "anthropic-ratelimit-unified-7d_oi-reset": String(resetEpoch),
+    } })));
+    const first = await fableCall(config);
+    expect(first.status).toBe(429);
+    expect(sent).toHaveLength(1);
+    expect(sevenDayOi("status", first)).toBe("rejected");
+    expect(sevenDayOi("utilization", first)).toBe("1.01");
+    expect(sevenDayOi("reset", first)).toBe(String(resetEpoch));
+    expect(first.headers.get("retry-after")).toBe("1800");
+    expect(first.headers.get("anthropic-ratelimit-unified-7d-status")).toBeNull();
+    // The later call is answered locally from the cooldown record: same headers, still one send in total.
+    const second = await fableCall(config);
+    expect(second.status).toBe(429);
+    expect(sent).toHaveLength(1);
+    expect(sevenDayOi("status", second)).toBe("rejected");
+    expect(sevenDayOi("reset", second)).toBe(String(resetEpoch));
+  });
 });
