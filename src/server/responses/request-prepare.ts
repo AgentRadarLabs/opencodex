@@ -1,6 +1,8 @@
-import { isCodexDaybreakAlias, prepareCodexDaybreakWire } from "./codex-daybreak-wire";
+import { CodexDaybreakGrantError } from "../../codex/daybreak-model-choice";
+import { applyJevQuotaPacing } from "./jev-quota-pacing-apply";
+import { blueAccountSelection, prepareCodexDaybreakWire, prepareDaybreakSelection } from "./codex-daybreak-wire";
 import { reconcileMainCodexAccountRuntimeState } from "../../codex/account-lifecycle";
-import { acpResumeOwner, selectResponseReplayOwner } from "./replay-owner";
+import { acpResumeOwner, httpAcpResumeOwner, selectResponseReplayOwner } from "./replay-owner";
 import { isPlaintextV2AgentMessagesEnabled } from "../../config/multi-agent-surface";
 import { attributePhysicalAttempt } from "../request-log-failure-attribution";
 import { failLinkTurnExpansion, markLinkTurnMissing, observeLinkTurnExpansion } from "../link-turn";
@@ -9,17 +11,12 @@ import { clientFacingModelLabel, clientFacingModelText } from "../../lib/error-d
 import { markProxyError } from "../../lib/client-error-body";
 import { completeClaudeBridgePoolIdentity } from "../claude-bridge-pool-session";
 import type { HandleResponsesOptions, ResponsesRequestContext, ResponsesAdmissionState, ResponsesDispatchers } from "./core-options";
-import type { RequestLogContext } from "../request-log";
 import { addProtocolEntryReason } from "../../protocols/trace";
 import { admitsHostedAdvisor, scopedAnthropicServerTools } from "../messages-native-scope";
 import { advisorServerToolDestination } from "../../adapters/anthropic/advisor-tool";
 import { leaveDirectLaneIfRerouted, restoreDirectRequestConversation, routeEvidence } from "./request-prepare-direct-lane";
 import { capturePolicyRequestRoute, assertPolicyNormalizedRoute, recordPolicyPreparedDestination, policyCandidateRefusalResponse, markPolicyCandidateRefusal, MandatoryToolChoiceUnavailableError, mandatoryToolChoiceUnavailableResponse } from "./policy-request-scope";
-import {
-  agentTaskRecoveryConfig,
-  restoreCachedEncryptedAgentTasks,
-  recoverEncryptedAgentTaskWithResult,
-} from "./agent-task-recovery";
+import { agentTaskRecoveryConfig, restoreCachedEncryptedAgentTasks, recoverEncryptedAgentTaskWithResult } from "./agent-task-recovery";
 import { admitParsedJsonRequestBody, readJsonRequestBody, resolveInboundBodyLimitBytes, takeParsedRequestBody } from "../request-decompress";
 import {
   clientCancelledResponse,
@@ -101,7 +98,7 @@ import { anthropicSessionKeyFromParts } from "../../oauth/anthropic-routing";
 import { configuredAnthropicInstance } from "../../providers/anthropic-instance";
 import { isTranslatorBudgetExceededError } from "../../lib/translator-budget";
 import { bindTurnTerminationScope, rememberDeliveredFinalAnswer } from "../../responses/turn-termination";
-import { beginRequestAttempt, finishRequestAttempt, markLocalRequestLogRefusal, noteAttemptSend, noteCodexSelectionAffinity, observeCacheDiagnosticInbound, rebindCacheDiagnosticBody, requestLogSpeedLabel, readConfiguredCodexServiceTier, usageFromResponsesPayload } from "../request-log";
+import { type RequestLogContext, beginRequestAttempt, finishRequestAttempt, markLocalRequestLogRefusal, noteAttemptSend, noteCodexSelectionAffinity, observeCacheDiagnosticInbound, rebindCacheDiagnosticBody, requestLogSpeedLabel, readConfiguredCodexServiceTier, usageFromResponsesPayload } from "../request-log";
 import type { PersistedUsageAttempt } from "../../usage/log";
 import type { RouteResult } from "../../router";
 import {
@@ -193,7 +190,8 @@ import {
 import { acquireUpstreamHostAdmission } from "../../codex/upstream-host-health";
 import { applyCompactionRoutingOverride, compactionRoutingKeepsProviderIdentity } from "./compaction-routing";
 import { applyMainHardLockFallbackOverride } from "./main-hard-lock-routing";
-import { captureSessionProvenance, recordSessionSelection } from "./hard-lock-session-provenance";
+import { rememberSessionInspectorIngress } from "../../session-inspector/request-log-hook";
+import { captureSessionProvenance, recordSessionSelection, requestTurnMetadata } from "./hard-lock-session-provenance";
 import { hardLockSideRerouteForResponses } from "./hard-lock-side-reroute";
 import { FallbackRefusedError, guardFallbackHop } from "../../routing/fallback-policy";
 import { codexAuthContextLogLabel } from "../../codex/account-label";
@@ -203,7 +201,7 @@ import {
   accountChangeFileReferenceRefusal,
   conversationCarriesUploadedFiles,
 } from "./account-change-state";
-
+import { applyAgentRadarPinToRoute } from "../../lib/agentradar-account-pin";
 import { redactHostedImageDisplayPaths } from "../responses-hosted-image-display";
 import { eagerCodexToolCatalogSurface, warnEagerCodexToolCatalog } from "./codex-tool-catalog";
 import { codexTurnStartsNewHistory } from "../../adapters/anthropic/per-message-effort";
@@ -253,12 +251,14 @@ export async function prepareResponsesRequest(
     contextPrincipalIdOf(options.admission),
   );
   // After the diagnostic above: a body prompt_cache_key stands in for a missing session header (#9137).
-  if (inboundWire === "responses" && options.promptCacheKeyIsSharedCohort !== true) {
-    promotePromptCacheKeySession(req.headers, body, options.admission);
-  }
+  const promotedSessionId = inboundWire === "responses" && options.promptCacheKeyIsSharedCohort !== true
+    ? (options.promotedPromptCacheSessionId ?? promotePromptCacheKeySession(req.headers, body, options.admission)) : undefined;
   // Hard-lock side reroutes need the caller's own selection before any step rewrites it.
   const hardLockProvenance = !concreteSelection && !options.internalDecisionCall && inboundWire === "responses"
     ? captureSessionProvenance(req, config, options, body) : undefined;
+  rememberSessionInspectorIngress(logCtx, req.headers,
+    () => hardLockProvenance?.metadata ?? requestTurnMetadata(body, req.headers, options.inboundTransport),
+    promotedSessionId);
   recordSessionSelection(hardLockProvenance, config, (body as { model?: unknown } | null)?.model);
   if (!concreteSelection && !options.compactionRoutingOverride && inboundWire === "responses") {
     options.compactionRoutingOverride = applyCompactionRoutingOverride(body, req.headers, config, {
@@ -413,6 +413,7 @@ export async function prepareResponsesRequest(
     restoreDirectRequestConversation(options, body, logCtx);
     return requestDispatchers.handleComboResponses(req, body, comboId, config, logCtx, {
       ...options,
+      ...(promotedSessionId ? { promotedPromptCacheSessionId: promotedSessionId } : {}),
       ...(shadowLocalScope ? { shadowFollowLocalScope: shadowLocalScope } : {}),
       // Concrete combo child selectors no longer match the shadow source model. Carry the
       // interception decision explicitly so provider-specific helper isolation still applies.
@@ -543,7 +544,9 @@ export async function prepareResponsesRequest(
     if (options.directRequest) parsed = options.directRequest.decode(parsed);
     parsed._nativeReasoningRetention = resolveNativeReasoningRetention(config);
     parsed._admissionPrincipalId = replayPrincipal;
-    parsed._acpResumeOwner = acpResumeOwner(replayPrincipal, inboundOwnThreadId, options.acpResumeConnection, config);
+    parsed._acpResumeOwner = options.inboundTransport === "websocket"
+      ? acpResumeOwner(replayPrincipal, inboundOwnThreadId, options.acpResumeConnection, config)
+      : httpAcpResumeOwner(replayPrincipal, inboundOwnThreadId, config, originalBody);
     // Capture before route rewrites or hosted sidecars can add tools; replayed catalogs are history.
     // Direct decoders already own current function names (including legacy Chat functions).
     // Project only those names; bridging the conversation would retain its reasoning twice.
@@ -581,9 +584,8 @@ export async function prepareResponsesRequest(
     // Codex's own "new" turn metadata, for the experimental Anthropic perMessageEffort option (#6895).
     parsed._codexNewHistory = codexTurnStartsNewHistory(body, req.headers, options.inboundTransport);
     parsed._promptCacheKeyIsSharedCohort = options.promptCacheKeyIsSharedCohort;
-    // The body may have been rebuilt since the inbound observation (previous-response
-    // expansion); alias the parsed raw body to the same draft so the outbound
-    // observation at the adapter seam still finds it.
+    if (promotedSessionId && options.promptCacheKeyIsSharedCohort !== false) parsed._promotedPromptCacheSessionId = promotedSessionId;
+    // Alias any rebuilt raw body back to the same cache-diagnostic draft for the adapter seam.
     rebindCacheDiagnosticBody(parsed._rawBody, logCtx.cacheDiagnosticDraft);
     // Captured before any parser mutates it, so both grammars see the client's id.
     const { fastRow, effortRow } = parseSyntheticRowId(parsed.modelId, config);
@@ -872,15 +874,7 @@ export async function prepareResponsesRequest(
     // captured where it becomes the request's route. A declined policy target
     // must not lend its eligibility or "policy" route kind to the request.
     if (captureRequestPolicy) capturePolicyRequestRoute(policyScope, candidate);
-    const pin = options.agentRadarAccount;
-    if (pin) {
-      const allowed = !candidate.combo && (pin.provider === "codex"
-        ? candidate.providerName === OPENAI_CODEX_PROVIDER_ID && candidate.codexAccountMode !== undefined && pin.accountId !== "__main__"
-        : candidate.provider.authMode === "oauth"
-          && candidate.providerName === (pin.provider === "claude" ? "anthropic" : pin.provider === "grok" ? "xai" : "kimi"));
-      if (!allowed) throw new Error("AgentRadar pinned account cannot serve this route");
-      if (pin.provider === "codex") Object.assign(candidate, { codexAccountMode: "pool", codexAccountId: pin.accountId, codexAccountNamespace: undefined });
-    }
+    if (options.agentRadarAccount) applyAgentRadarPinToRoute(options.agentRadarAccount, candidate);
     candidate.staticPolicy = captureRouteStaticPolicy(
       candidate.providerName,
       candidate.modelId,
@@ -1363,7 +1357,7 @@ export async function prepareResponsesRequest(
             "_cursorConversationId",
             "_clientThreadId",
             "_codexOwnThreadId",
-            "_promptCacheKeyIsSharedCohort",
+            "_promptCacheKeyIsSharedCohort", "_promotedPromptCacheSessionId",
             "_cursorClientThreadId",
             "_reasoningReplayScope",
             "_admissionPrincipalId",
@@ -1792,6 +1786,13 @@ export async function prepareResponsesRequest(
     admissionState.pendingHostAdmissionLease = admission.lease;
   }
 
+  const { aliasBlue, nativeBlue, restored } = prepareDaybreakSelection(req, route, config, logCtx, parsed._rawBody,
+    inboundWire === "responses" && options.admission?.kind === "loopback" && !credentialDomainWasRewritten
+    && !options.compactionRoutingOverride && !options.mainHardLockFallbackOverride ? originalSelector : undefined);
+  if (restored) {
+    parsed._rawBody = { ...parsed._rawBody as object, access_programs: restored };
+    rebindCacheDiagnosticBody(parsed._rawBody, logCtx.cacheDiagnosticDraft);
+  }
   let substituteMainCredential = false;
   let callerAuthHeaders: Headers;
   {
@@ -1807,6 +1808,8 @@ export async function prepareResponsesRequest(
       credentialDomainWasRewritten,
       conversationCarriesUploadedFiles(parsed._rawBody),
       parsed.options.serviceTier,
+      nativeBlue || aliasBlue
+        ? blueAccountSelection(nativeBlue ? route.modelId : route.provider.codexDaybreakModel, nativeBlue, logCtx) : undefined,
     );
     if (!finalAuth.ok) return finalAuth.response;
     admissionState.authCtx = finalAuth.authCtx;
@@ -1824,9 +1827,9 @@ export async function prepareResponsesRequest(
     if (mapped) return mapped;
     throw error;
   }
-  if (isCanonicalOpenAiForwardProvider(route.provider) && isCodexDaybreakAlias(route.modelId)) {
+  if (nativeBlue || aliasBlue) {
     try {
-      await prepareCodexDaybreakWire(parsed, route.provider, selectedForwardHeaders, logCtx, admissionState.authCtx, substituteMainCredential);
+      await prepareCodexDaybreakWire(parsed, route.provider, selectedForwardHeaders, logCtx, admissionState.authCtx, substituteMainCredential, nativeBlue ? route.modelId : undefined);
       daybreakDestination = { providerName: route.providerName, modelId: parsed.modelId };
       if (!routeAllowedByScope(admissionScope, daybreakDestination)) {
         releaseCodexAuthContextProbeLease(admissionState.authCtx);
@@ -1839,11 +1842,14 @@ export async function prepareResponsesRequest(
       }
     } catch (error) {
       releaseCodexAuthContextProbeLease(admissionState.authCtx);
+      if (error instanceof CodexDaybreakGrantError) logCtx.daybreakProgramReason = "no_eligible_account";
       const refusal = mapCodexAuthContextErrorToResponse(error, { now: Date.now() });
       if (refusal) return refusal;
       throw error;
     }
   }
+  // Account-bound aliases must have their concrete model before Auto looks up a rate.
+  applyJevQuotaPacing(parsed, route, admissionState.authCtx, Date.now(), config, selectedForwardHeaders, options.codexAuthPolicy);
   const wireDestination = { providerName: route.providerName, modelId: parsed._wireModelOverride ?? parsed.modelId };
   try {
     assertModelNotDenied(config.deniedModels, clientFacingModelText(inboundSelector), wireDestination);

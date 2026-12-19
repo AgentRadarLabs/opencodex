@@ -1,3 +1,4 @@
+import { normalizeJevQuotaPacingReport } from "../lib/jev-quota-pacing-report";
 import type { FailureDetail } from "../lib/failure-detail";
 import { boundedModelIdentity, knownModelIdentity } from "../lib/model-identity";
 import { daybreakProgramFields, type DaybreakProgramFields } from "./daybreak-program";
@@ -32,11 +33,15 @@ import type { AttemptTierOutcome, CacheAffinityLogReason, CacheAffinityOutcome, 
 import { normalizeRouteDecisionTrace, type RouteDecisionTraceV1 } from "../routing/trace";
 import { parseProtocolTraceV1, type ProtocolTraceV1 } from "../protocols/dto";
 import { requestBodyField, type RequestBodyFacts } from "./request-body";
+import { clientDeliveryField, type ClientDeliveryFacts } from "./client-delivery";
+import { inferenceProviderField, type InferenceProviderFields } from "./inference-provider";
 import { ACCOUNT_LOG_LABEL_RE, CODEX_ACCOUNT_LOG_LABEL_RE } from "../codex/account-label";
 import { claudeCompatibilityReason, normalizeClaudeFeatureCodes, type ClaudeFeatureCode } from "../claude/compatibility";
 import type { UpstreamCondition } from "../lib/upstream-condition";
 import { errorDetailFor, normalizeLogErrorCode } from "./error-detail";
+import { validProviderCost } from "./provider-cost";
 import type { CodexWsStageRecord, CodexWsTerminalEvent } from "../server/responses/codex-ws-wire";
+import { attemptWireField, type AttemptWire } from "./attempt-wire";
 import {
   ATTEMPT_RECOVERY_KIND_ROSTER,
   ATTEMPT_RECOVERY_WITHHELD_ROSTER,
@@ -119,7 +124,7 @@ export function isKnownCacheTelemetryProvenance(value: unknown): value is CacheT
   return typeof value === "string" && KNOWN_CACHE_PROVENANCE.has(value as CacheTelemetryProvenance);
 }
 
-export interface PersistedUsageAttempt {
+export interface PersistedUsageAttempt extends InferenceProviderFields {
   ordinal: number;
   provider: string;
   /** Absent on historic attempts and routes whose subscription attribution is unknown. */
@@ -185,6 +190,8 @@ export interface PersistedUsageAttempt {
    * account identifiers.
    */
   codexWsStage?: CodexWsStageRecord;
+  /** #9434: transport, pacing wait, time to headers or first event, and bytes of the send that served it. */
+  wire?: AttemptWire;
   /**
    * What this attempt delivered, as five bounded counts (#3983). Absent on attempts whose
    * transport does not pass through the Responses bridge and on pre-instrumentation rows.
@@ -290,7 +297,7 @@ export function normalizeRequestSpend(value: unknown): PersistedRequestSpend | u
   };
 }
 
-export interface PersistedUsageEntry extends LinkRequestLogCarrier, DaybreakProgramFields {
+export interface PersistedUsageEntry extends LinkRequestLogCarrier, DaybreakProgramFields, InferenceProviderFields {
   requestedAlias?: string;
   requestId: string;
   /** Best-effort classified client; absent only for records predating attribution. */
@@ -421,6 +428,8 @@ export interface PersistedUsageEntry extends LinkRequestLogCarrier, DaybreakProg
   protocolTrace?: ProtocolTraceV1;
   /** The request body as received (#3023): wire bytes, Content-Encoding, decoded bytes. Absent on older rows. */
   requestBody?: RequestBodyFacts;
+  /** How a Claude Messages response reached the client (#9692): counters and offsets only. */
+  clientDelivery?: ClientDeliveryFacts;
   /**
    * How far this request got and why it failed (#2366). Projected from the attempt that ended
    * the request so every surface reads the answer off the same row. Absent on a completed
@@ -609,6 +618,7 @@ export function usageStatusForFinalLog(usage: OcxUsage | undefined): UsageStatus
 function normalizeUsageValue(usage: OcxUsage | undefined): OcxUsage | undefined {
   if (!usage) return undefined;
   const anthropicServerToolUse = normalizeServerToolUsage(usage.anthropicServerToolUse);
+  const providerCost = validProviderCost(usage.providerCost);
   return {
     inputTokens: usage.inputTokens,
     outputTokens: usage.outputTokens,
@@ -629,6 +639,7 @@ function normalizeUsageValue(usage: OcxUsage | undefined): OcxUsage | undefined 
     // indistinguishable from a missing reading after serialization.
     ...(usage.providerCredits !== undefined ? { providerCredits: isNonNegativeFiniteNumber(usage.providerCredits) ? usage.providerCredits : -1 } : {}),
     ...(anthropicServerToolUse ? { anthropicServerToolUse } : {}),
+    ...(providerCost ? { providerCost } : {}),
     ...(usage.estimated ? { estimated: true } : {}),
   };
 }
@@ -709,7 +720,9 @@ function normalizeAttemptTierOutcome(raw: unknown): AttemptTierOutcome | null {
   if ("responseTierAuthoritative" in outcome && typeof outcome.responseTierAuthoritative !== "boolean") return null;
   const wireValue = sanitizeLogMetadataString(outcome.wireValue);
   const responseServiceTier = boundedServiceTier(outcome.responseServiceTier);
+  const jevQuotaPacing = normalizeJevQuotaPacingReport(outcome.jevQuotaPacing);
   return {
+    ...(jevQuotaPacing ? { jevQuotaPacing } : {}),
     ...(outcome.canonical === "priority" ? { canonical: "priority" as const } : {}),
     ...(outcome.wireKind === null
       || outcome.wireKind === "service-tier"
@@ -840,6 +853,8 @@ function normalizeUsageAttempt(raw: unknown): PersistedUsageAttempt | null {
       : {}),
     ...(tierOutcome ? { tierOutcome } : {}),
     ...(codexWsStage ? { codexWsStage } : {}),
+    ...attemptWireField(attempt.wire),
+    ...inferenceProviderField(attempt),
     ...(deliverySummary ? { deliverySummary } : {}),
     ...normalizeRequestFailureAttribution(attempt),
   };
@@ -1125,6 +1140,7 @@ function normalizeUsageEntry(entry: PersistedUsageEntry): PersistedUsageEntry {
       : {}),
     ...(responseServiceTier ? { responseServiceTier } : {}),
     ...(tierOutcome ? { tierOutcome } : {}),
+    ...inferenceProviderField(entry),
     status: entry.status,
     durationMs: entry.durationMs,
     ...(isNonNegativeFiniteNumber(entry.firstOutputMs)
@@ -1163,7 +1179,7 @@ function normalizeUsageEntry(entry: PersistedUsageEntry): PersistedUsageEntry {
     ...(jevDecision ? { jevDecision } : {}),
     ...(claudeCompatibility ? { claudeCompatibility } : {}),
     ...(protocolTrace ? { protocolTrace } : {}),
-    ...requestBodyField(entry.requestBody),
+    ...requestBodyField(entry.requestBody), ...clientDeliveryField(entry.clientDelivery),
     ...normalizeRequestFailureAttribution(entry),
   };
   if (normalized.attemptNormalizationDropped !== true && (entry.attemptNormalizationDropped === true

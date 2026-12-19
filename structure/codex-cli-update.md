@@ -53,7 +53,10 @@ provider/engine search variables; proxy settings and `NODE_EXTRA_CA_CERTS` remai
 Ambient NODE_COMPILE_CACHE is replaced with an owned path inside the isolation directory because
 npm's own enableCompileCache() otherwise recreates a default cache outside that directory.
 Distinct npm config files, npm/Node caches and logs stay under the owned temporary root with best-effort
-cleanup; a cleanup error does not replace the computed plan/refusal. Registry metadata
+cleanup; a cleanup error does not replace the computed plan/refusal. Both resolvers remove the root
+through `removeNpmConfigIsolation`, which retries only `EBUSY`, `EPERM` and `ENOTEMPTY` (a Windows
+scanner or indexer still holding a file npm just wrote) over `NPM_ISOLATION_REMOVE_BACKOFF_MS` (about
+3 s), because Bun ignores `rmSync`'s `maxRetries`; any other error leaves the root at once. Registry metadata
 and the request-path process-table scan wait off the server event loop: the bounded npm
 children and the darwin/Windows enumerations resolve asynchronously while keeping the
 per-query deadline, bounded output, termination and status-null refusal lanes of the
@@ -85,6 +88,7 @@ package plus native backing are observed together. Backing lookup follows the
 nearest-first Node lanes and is repeated while the files and ancestors remain held.
 Native handles refuse reparse points, writers and rename/delete sharing; initial
 manifest and Node identities must match the final observation. Plan paths and configured manager roots must match their held handles' normalized long DOS names; unresolvable or aliased roots refuse management.
+A sharing violation (`STATUS_SHARING_VIOLATION`, reason `sharing-violation`) means another opener holds write or delete access at that moment, such as a rename into a shared ancestor. The reader repeats the whole observation from scratch after 25, 75 and 200 ms, only while no finalize callback has run, and still refuses if the conflict outlasts those waits (#9365).
 Manager roots remain held through inspection and metadata queries. Text stays bounded to 256 KiB and Node to 128 MiB. The native backing uses the same finite 1 GiB
 `MAX_NATIVE_BACKING_BYTES` as POSIX, defined in `src/codex/cli-installation-limits.ts`.
 The native reader bounds aggregate requests to that backing plus 128 MiB Node

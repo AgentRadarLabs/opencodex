@@ -1,6 +1,6 @@
 [package]
 name = "opencodex-desktop"
-version = "2.100.25-vadymhimself.6"
+version = "2.100.29-vadymhimself.7"
 description = "OpenCodex desktop shell"
 authors = ["OpenCodex contributors"]
 license = "MIT"
@@ -41,6 +41,11 @@ dbus = "=0.9.12"
 # Already present in the lock graph; only Windows writes its quoted Run command.
 [target.'cfg(target_os = "windows")'.dependencies]
 winreg = "=0.55.0"
+
+[profile.dev]
+# Tests inherit this profile. Avoid debug bundles and incremental state per worktree.
+debug = false
+incremental = false
 
 [profile.release]
 codegen-units = 1

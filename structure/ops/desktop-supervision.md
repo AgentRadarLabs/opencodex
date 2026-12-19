@@ -8,6 +8,11 @@ durable ownership and consent remain with the owners described below.
 
 ## Runtime ownership, from the app's side
 
+When Desktop spawns the bundled proxy, `desktop/src-tauri/src/sidecar.rs` sets
+`OCX_AGY_ACP_DELEGATION` to `1` only for an exact `1` in the desktop process environment.
+It passes `0` otherwise, reserving the decision before Bun loads project settings.
+Attaching to an existing proxy or resuming a separately managed service leaves its environment intact.
+
 `desktop/src-tauri/src/identity.rs` holds this installation's own install id: an opaque value minted
 once into the app's config directory and never rewritten, exclusively so two launches racing each
 other answer to the same one. It exists because the recorded claim names the owning *installation*,
@@ -92,6 +97,17 @@ live also removes the marker, so a later deliberate `ocx service stop` stays sto
 `service.desktop-runtime/1` contract promises. On Windows a Task Scheduler service on the package moves onto
 the bundled runtime with `"<ocx>" service install` (the remedy the warning names); the native backend
 and other platforms keep the exact-version package update.
+
+On macOS, startup also handles a proxy left running after an app bundle replacement.
+`ocx resolve --json` sets `restartBundledService` only when the older listener is attested to
+the resolved home and is not a connected client, the service registration names this bundle's
+executable directly (a launcher install never qualifies), and the live launchd job's command,
+compared with the homes the registration records rather than the per-user plist, and its
+process tree bind it to that listener. A normal launch runs the
+bundled `ocx service restart` for that home once. It attaches as a guest once resolve reports
+a new attested PID serving the bundle version on the original home and port. A failed
+restart or verification leaves startup on the diagnostic page with the manual recovery
+command.
 
 Both `ocx stop` children Desktop runs — this guarded takeover and the exit/restart drain — receive
 their deadline as `OCX_STOP_DEADLINE_MS` (decimal milliseconds from the child's start), computed in
