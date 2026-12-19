@@ -6,7 +6,7 @@ import { isPassiveKeyDeferred, isPassiveKeyTransparent, PASSIVE_KEY_SEND } from 
 import { isKeychainReference, passiveKeychainGeneration, peekResolvedProviderKey, resolveProviderApiKeyPassively } from "./api-key-resolve";
 import { passiveKeyLimits, type PassiveKeyProvider } from "./quota/passive-key-limits";
 import { extractPassiveWireModel } from "./quota/passive-wire-model";
-import { originalUpstreamBody } from "../server/responses/request-compression";
+import { originalUpstreamBody } from "../lib/coded-upstream-body";
 import { isReplayRefusalResponse } from "../lib/upstream-retry";
 
 const destinations = new Map<string, PassiveKeyProvider>([
