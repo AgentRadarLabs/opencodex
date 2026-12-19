@@ -1,6 +1,7 @@
 import type { OcxConfig } from "../types";
 import { ADVISOR_INTERNAL_CAPABILITY_HEADER, isInternalCallCapability } from "./local-internal-call-capability";
 import { SIDECAR_INTERNAL_CAPABILITY_HEADER } from "../server/advisor-admission-scope";
+import { OPENAI_CODEX_PROVIDER_ID } from "../providers/openai-tiers-destination";
 
 const ACCOUNT_PIN = Symbol.for("agentradar.accountPin");
 /** `pick`: the AgentRadar server chose this account itself (the company's AI order), not a teammate pin (AGE-7734). */
@@ -42,6 +43,18 @@ export function agentRadarPinRefusal(method: string, pathname: string, headers: 
     return "This AgentRadar gateway serves only calls pinned to an account";
   }
   return undefined;
+}
+
+/** A pinned call takes only its own provider's sign-in route, never a combo; a ChatGPT (codex) pin moves the route onto that pool account. */
+export function applyAgentRadarPinToRoute(pin: AgentRadarAccountPin, candidate: {
+  combo?: unknown; providerName: string; codexAccountMode?: unknown; provider: { authMode?: string };
+}): void {
+  const allowed = !candidate.combo && (pin.provider === "codex"
+    ? candidate.providerName === OPENAI_CODEX_PROVIDER_ID && candidate.codexAccountMode !== undefined && pin.accountId !== "__main__"
+    : candidate.provider.authMode === "oauth"
+      && candidate.providerName === (pin.provider === "claude" ? "anthropic" : pin.provider === "grok" ? "xai" : "kimi"));
+  if (!allowed) throw new Error("AgentRadar pinned account cannot serve this route");
+  if (pin.provider === "codex") Object.assign(candidate, { codexAccountMode: "pool", codexAccountId: pin.accountId, codexAccountNamespace: undefined });
 }
 
 export function agentRadarPin(config: OcxConfig): AgentRadarAccountPin | undefined {

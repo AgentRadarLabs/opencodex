@@ -11,7 +11,6 @@ import { clientFacingModelLabel, clientFacingModelText } from "../../lib/error-d
 import { markProxyError } from "../../lib/client-error-body";
 import { completeClaudeBridgePoolIdentity } from "../claude-bridge-pool-session";
 import type { HandleResponsesOptions, ResponsesRequestContext, ResponsesAdmissionState, ResponsesDispatchers } from "./core-options";
-import type { RequestLogContext } from "../request-log";
 import { addProtocolEntryReason } from "../../protocols/trace";
 import { admitsHostedAdvisor, scopedAnthropicServerTools } from "../messages-native-scope";
 import { advisorServerToolDestination } from "../../adapters/anthropic/advisor-tool";
@@ -99,7 +98,7 @@ import { anthropicSessionKeyFromParts } from "../../oauth/anthropic-routing";
 import { configuredAnthropicInstance } from "../../providers/anthropic-instance";
 import { isTranslatorBudgetExceededError } from "../../lib/translator-budget";
 import { bindTurnTerminationScope, rememberDeliveredFinalAnswer } from "../../responses/turn-termination";
-import { beginRequestAttempt, finishRequestAttempt, markLocalRequestLogRefusal, noteAttemptSend, noteCodexSelectionAffinity, observeCacheDiagnosticInbound, rebindCacheDiagnosticBody, requestLogSpeedLabel, readConfiguredCodexServiceTier, usageFromResponsesPayload } from "../request-log";
+import { type RequestLogContext, beginRequestAttempt, finishRequestAttempt, markLocalRequestLogRefusal, noteAttemptSend, noteCodexSelectionAffinity, observeCacheDiagnosticInbound, rebindCacheDiagnosticBody, requestLogSpeedLabel, readConfiguredCodexServiceTier, usageFromResponsesPayload } from "../request-log";
 import type { PersistedUsageAttempt } from "../../usage/log";
 import type { RouteResult } from "../../router";
 import {
@@ -202,7 +201,7 @@ import {
   accountChangeFileReferenceRefusal,
   conversationCarriesUploadedFiles,
 } from "./account-change-state";
-
+import { applyAgentRadarPinToRoute } from "../../lib/agentradar-account-pin";
 import { redactHostedImageDisplayPaths } from "../responses-hosted-image-display";
 import { eagerCodexToolCatalogSurface, warnEagerCodexToolCatalog } from "./codex-tool-catalog";
 import { codexTurnStartsNewHistory } from "../../adapters/anthropic/per-message-effort";
@@ -875,15 +874,7 @@ export async function prepareResponsesRequest(
     // captured where it becomes the request's route. A declined policy target
     // must not lend its eligibility or "policy" route kind to the request.
     if (captureRequestPolicy) capturePolicyRequestRoute(policyScope, candidate);
-    const pin = options.agentRadarAccount;
-    if (pin) {
-      const allowed = !candidate.combo && (pin.provider === "codex"
-        ? candidate.providerName === OPENAI_CODEX_PROVIDER_ID && candidate.codexAccountMode !== undefined && pin.accountId !== "__main__"
-        : candidate.provider.authMode === "oauth"
-          && candidate.providerName === (pin.provider === "claude" ? "anthropic" : pin.provider === "grok" ? "xai" : "kimi"));
-      if (!allowed) throw new Error("AgentRadar pinned account cannot serve this route");
-      if (pin.provider === "codex") Object.assign(candidate, { codexAccountMode: "pool", codexAccountId: pin.accountId, codexAccountNamespace: undefined });
-    }
+    if (options.agentRadarAccount) applyAgentRadarPinToRoute(options.agentRadarAccount, candidate);
     candidate.staticPolicy = captureRouteStaticPolicy(
       candidate.providerName,
       candidate.modelId,
