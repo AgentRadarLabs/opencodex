@@ -1456,6 +1456,12 @@ export interface OcxConfig extends OcxLinkHomeConfig, CodexAccountLoginConfig {
    */
   upstreamRequestCompression?: "off" | "gzip" | "zstd";
   /**
+   * AgentRadar fork: opt-in gzip of Anthropic Messages HTTP request bodies (`https://api.anthropic.com/v1/messages`).
+   * Omitted, "off", or any other value = identity, the default. Same size window and final-send rule as
+   * `upstreamRequestCompression`; Anthropic accepts only gzip, so there is no zstd option.
+   */
+  anthropicRequestCompression?: "off" | "gzip";
+  /**
    * Answer an ambiguous reset this proxy refuses to replay with a retryable 502 instead of 429.
    * Codex retries 5xx but never 429; enabling this accepts a possible duplicate inference.
    */

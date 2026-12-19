@@ -200,6 +200,8 @@ export const configSchema = z.object({
   // Opt-in outbound request compression (#7247). An unknown codec degrades to identity, matching
   // the guards above: a hand-edit typo must not change what the proxy sends or refuse traffic.
   upstreamRequestCompression: z.enum(["off", "gzip", "zstd"]).optional().catch(undefined),
+  // AgentRadar fork: opt-in gzip of Anthropic Messages request bodies; anything else degrades to identity.
+  anthropicRequestCompression: z.enum(["off", "gzip"]).optional().catch(undefined),
   // Opt-in retryable status for an ambiguous reset this proxy refuses to replay. Codex
   // retries 5xx but never 429; enabling this accepts a possible duplicate inference.
   replayRefusalRetryable: z.boolean().optional().catch(undefined),

@@ -327,6 +327,14 @@ function upstreamRequestCompressionError(value: unknown): string | null {
   return "schema_invalid: upstreamRequestCompression: must be \"off\", \"gzip\" or \"zstd\"";
 }
 
+function anthropicRequestCompressionError(value: unknown): string | null {
+  const raw = rawConfigRecord(value);
+  if (!raw || !Object.hasOwn(raw, "anthropicRequestCompression")) return null;
+  const mode = raw.anthropicRequestCompression;
+  if (mode === undefined || mode === "off" || mode === "gzip") return null;
+  return "schema_invalid: anthropicRequestCompression: must be \"off\" or \"gzip\"";
+}
+
 function upstreamHistorySlimConfigError(value: unknown): string | null {
   const raw = rawConfigRecord(value);
   if (!raw || !Object.hasOwn(raw, "upstreamHistorySlim")) return null;
@@ -871,6 +879,7 @@ export function validateConfigCandidate(value: unknown): { ok: true; config: Ocx
     ?? appOwnedMemoryBudgetError(value)
     ?? upstreamHostCircuitThresholdError(value)
     ?? upstreamRequestCompressionError(value)
+    ?? anthropicRequestCompressionError(value)
     ?? upstreamHistorySlimConfigError(value)
     ?? plaintextV2AgentMessagesError(value)
     ?? multiAgentModeByModelError(value)
