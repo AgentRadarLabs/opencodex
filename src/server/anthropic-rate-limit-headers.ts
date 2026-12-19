@@ -81,15 +81,15 @@ export function anthropicRateLimitHeaders(upstream: Headers): Record<string, str
 /**
  * AGE-4873: the 7d_oi headers for the proxy's own 429 on the Fable family's weekly limit, so the app can read
  * "that model is spent, the account is not" as it does on a relayed upstream refusal. Values come from the
- * upstream refusal when this request just met it, else from the recorded family hold (rejected, utilization 1,
- * its reset). Only the 7d_oi trio, never the 5h or 7d windows, which are open. Headers only: no routing effect.
+ * upstream refusal when this request just met it (status, utilization and reset each from upstream when it sent them),
+ * else from the recorded family hold (rejected, utilization 1, its reset; no reset header when none is known). Only the 7d_oi trio, never the 5h or 7d windows, which are open. Headers only: no routing effect.
  */
 export function fableLimitRateLimitHeaders(limit: { readonly resetsAt: number | null } | null | undefined, upstream?: Headers): Record<string, string> {
   if (!limit) return {};
   const seen = upstream ? anthropicRateLimitHeaders(upstream) : {};
   const from = (name: string, fallback: string | undefined) => seen[`anthropic-ratelimit-unified-7d_oi-${name}`] ?? fallback;
   const entries: [string, string | undefined][] = [
-    ["anthropic-ratelimit-unified-7d_oi-status", "rejected"],
+    ["anthropic-ratelimit-unified-7d_oi-status", from("status", "rejected")],
     ["anthropic-ratelimit-unified-7d_oi-utilization", from("utilization", "1")],
     ["anthropic-ratelimit-unified-7d_oi-reset", from("reset", limit.resetsAt === null ? undefined : String(Math.floor(limit.resetsAt / 1000)))],
   ];

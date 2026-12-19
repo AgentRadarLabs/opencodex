@@ -22,6 +22,7 @@ import { clearAccountQuotaCache, resetProviderQuotaReconcileStateForTests } from
 import { clearResponseStateForTests } from "../../../src/responses/state";
 import { handleResponses } from "../../../src/server/responses";
 import { handleClaudeMessages } from "../../../src/server/claude-messages";
+import { fableLimitRateLimitHeaders } from "../../../src/server/anthropic-rate-limit-headers";
 import { anthropicPoolCooldownResponse } from "../../../src/server/responses/core-errors";
 import type { OcxConfig, OcxProviderConfig } from "../../../src/types";
 import { removeTreeWithRetry } from "../../helpers/remove-tree";
@@ -467,8 +468,9 @@ test("a combo child keeps the retryable form and wording so its combo still owns
 /**
  * AGE-4873: the pool lane answers the Fable family's own weekly limit with its own 429, and the app can only tell
  * "that model is spent, the account is not" from the 7d_oi headers. Header values follow the recorded 11-26 incident
- * shape (paperclip model-scoped-limit-realpg.test.ts): 5h and 7d allowed, 7d_oi rejected with a reset. No raw capture
- * exists, so the upstream answer below is reconstructed from that test, not captured.
+ * shape (paperclip model-scoped-limit-realpg.test.ts): 5h and 7d allowed, 7d_oi rejected with a reset. No real Fable 429
+ * recording exists in paperclip or in this fork, so the upstream answer below is RECONSTRUCTED from that test and from
+ * messages-header-normalization.test.ts (utilization 1.01), not captured.
  */
 const FABLE = "claude-fable-5";
 const admission = { kind: "loopback", source: "loopback" } as const;
@@ -494,8 +496,11 @@ describe("AGE-4873 hosted pool lane", () => {
     const resetAt = Math.floor(now / 1000) * 1000 + 5 * 24 * 60 * MINUTE;
     observeAnthropicFamilyQuota(ids[0]!, [{ label: "Fable", scope: "model", percent: 100, rejected: true, resetAt }], now, true);
     expect(anthropicPoolCooldownError(now, null, FABLE).fableLimit).toEqual({ resetsAt: resetAt });
-    // Only the Fable family labels it: Opus and Sonnet holds, and a Fable hold next to a shared window, do not.
-    expect(anthropicPoolCooldownError(now, null, "claude-sonnet-4-5").fableLimit).toBeNull();
+    // Only a Fable request is labelled: Sonnet and Opus are not held by the Fable family hold, so no cooldown (and no label) at all.
+    for (const other of ["claude-sonnet-4-5", "claude-opus-5-5"]) {
+      expect(anthropicPoolCooldownError(now, null, other).fableLimit).toBeNull();
+      expect(anthropicPoolCooldownError(now, null, other).usageLimit).toBeNull();
+    }
 
     const response = await fableCall(config);
     expect(response.status).toBe(429);
@@ -555,5 +560,53 @@ describe("AGE-4873 hosted pool lane", () => {
     expect(sent).toHaveLength(1);
     expect(sevenDayOi("status", second)).toBe("rejected");
     expect(sevenDayOi("reset", second)).toBe(String(resetEpoch));
+  });
+
+  test("AGE-4873: two accounts, each held only by the Fable family, carry the headers; one on a 5h or shared hold clears them", async () => {
+    const ids = await seed(2);
+    const config = hostedPoolLane(configFor(true));
+    const now = Date.now();
+    const resetAt = Math.floor(now / 1000) * 1000 + 3 * 24 * 60 * MINUTE;
+    const fable = (at: number) => [{ label: "Fable", scope: "model" as const, percent: 100, rejected: true, resetAt: at }];
+    observeAnthropicFamilyQuota(ids[0]!, fable(resetAt), now, true);
+    observeAnthropicFamilyQuota(ids[1]!, fable(resetAt + 60_000), now, true);
+    // Both Fable-only: labelled, with the earlier reset.
+    expect(anthropicPoolCooldownError(now, null, FABLE).fableLimit).toEqual({ resetsAt: resetAt });
+    const both = await fableCall(config);
+    expect(both.status).toBe(429);
+    expect(sevenDayOi("status", both)).toBe("rejected");
+    expect(sevenDayOi("reset", both)).toBe(String(resetAt / 1000));
+    expect(both.headers.get("retry-after")).toBe("1800");
+    // Account B also on a shared 7d hold: the pool is held by more than the Fable family, so no 7d_oi headers.
+    holdOnQuota(config, ids[1]!, 20 * 60, now);
+    expect(anthropicPoolCooldownError(now, null, FABLE).fableLimit).toBeNull();
+    const mixed = await fableCall(config);
+    expect(mixed.status).toBe(429);
+    for (const name of ["status", "utilization", "reset"]) expect(sevenDayOi(name, mixed)).toBeNull();
+    expect(sent).toHaveLength(0);
+  });
+
+  test("AGE-4873: an unknown family reset leaves the reset header off, and the first refusal keeps the upstream status", async () => {
+    const ids = await seed(1);
+    const config = hostedPoolLane(configFor(true));
+    const now = Date.now();
+    // No resetAt on the hold: usageLimit.resetsAt is null, so the answer carries status and utilization only.
+    observeAnthropicFamilyQuota(ids[0]!, [{ label: "Fable", scope: "model", percent: 100, rejected: true }], now, true);
+    expect(anthropicPoolCooldownError(now, null, FABLE).fableLimit).toEqual({ resetsAt: null });
+    const unknown = await fableCall(config);
+    expect(unknown.status).toBe(429);
+    expect(sevenDayOi("status", unknown)).toBe("rejected");
+    expect(sevenDayOi("utilization", unknown)).toBe("1");
+    expect(sevenDayOi("reset", unknown)).toBeNull();
+    // fableLimitRateLimitHeaders directly: upstream values win per field, "rejected" and "1" only fill gaps.
+    const limit = { resetsAt: now + 60_000 };
+    expect(fableLimitRateLimitHeaders(limit, new Headers({ "anthropic-ratelimit-unified-7d_oi-status": "allowed",
+      "anthropic-ratelimit-unified-7d_oi-utilization": "0.9" }))).toEqual({
+      "anthropic-ratelimit-unified-7d_oi-status": "allowed", "anthropic-ratelimit-unified-7d_oi-utilization": "0.9",
+      "anthropic-ratelimit-unified-7d_oi-reset": String(Math.floor(limit.resetsAt / 1000)) });
+    expect(fableLimitRateLimitHeaders(limit, new Headers({ "anthropic-ratelimit-unified-7d-status": "allowed" }))).toEqual({
+      "anthropic-ratelimit-unified-7d_oi-status": "rejected", "anthropic-ratelimit-unified-7d_oi-utilization": "1",
+      "anthropic-ratelimit-unified-7d_oi-reset": String(Math.floor(limit.resetsAt / 1000)) });
+    expect(fableLimitRateLimitHeaders(null)).toEqual({});
   });
 });
