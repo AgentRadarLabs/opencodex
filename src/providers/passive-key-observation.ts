@@ -6,6 +6,7 @@ import { isPassiveKeyDeferred, isPassiveKeyTransparent, PASSIVE_KEY_SEND } from 
 import { isKeychainReference, passiveKeychainGeneration, peekResolvedProviderKey, resolveProviderApiKeyPassively } from "./api-key-resolve";
 import { passiveKeyLimits, type PassiveKeyProvider } from "./quota/passive-key-limits";
 import { extractPassiveWireModel } from "./quota/passive-wire-model";
+import { originalUpstreamBody } from "../server/responses/request-compression";
 import { isReplayRefusalResponse } from "../lib/upstream-retry";
 
 const destinations = new Map<string, PassiveKeyProvider>([
@@ -166,7 +167,8 @@ export function passiveKeyPhysicalFetch(
       catch { owned = false; /* An unprovable owner cannot receive a passive observation. */ }
     }
     const wireBody = init?.body;
-    const model = owned ? extractPassiveWireModel(wireBody) : undefined;
+    // A compressed send (anthropicRequestCompression) carries coded bytes; the model is read from the string they encode.
+    const model = owned ? extractPassiveWireModel(originalUpstreamBody(wireBody)) : undefined;
     const delayed = isPassiveKeyDeferred(physicalFetch);
     const generation = isKeychainReference(snapshot._apiKeyAttempt!.reference!) ? passiveKeychainGeneration(snapshot._apiKeyAttempt!.reference!, key) : undefined;
     let reservation: ReturnType<typeof passiveKeyLimits.reserve>;

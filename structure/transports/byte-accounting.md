@@ -100,6 +100,9 @@ returns a Buffer view of the coded output, without an explicit full-input UTF-8 
 Zstd still encodes a UTF-8 input buffer that briefly overlaps its coded output for that send.
 Neither codec retains these bytes beyond the send. Admission limits and every byte observation
 still measure the uncompressed body; native codec workspace is not a counted JavaScript copy.
+The fork's opt-in `anthropicRequestCompression` (gzip only) codes Anthropic Messages sends the same way; a
+weak map from the coded bytes to their source string lets the passive key observation read the model
+without another copy.
 Optional [history slimming](upload-reduction.md#historical-image-and-tool-context) can shorten a
 native Responses create before this encoding step. Native `/responses/compact` is encoded from
 the complete context.

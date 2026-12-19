@@ -5,7 +5,9 @@ import { configSchema } from "../../src/config/schema/config-schema";
 import { sendWithConnectionPolicy } from "../../src/server/responses/fetch-helpers";
 import {
   bindUpstreamRequestCompressionConfig,
+  compressUpstreamRequestBody,
   currentAnthropicRequestCompression,
+  originalUpstreamBody,
   isCanonicalAnthropicMessagesUrl,
   setUpstreamRequestCompressionForTests,
 } from "../../src/server/responses/request-compression";
@@ -109,5 +111,26 @@ describe("anthropicRequestCompression", () => {
       expect(result.ok).toBe(false);
       if (!result.ok) expect(result.error).toContain("anthropicRequestCompression");
     }
+  });
+
+  test("a wrapper below the final send can still read the JSON it would have seen uncompressed", async () => {
+    bindUpstreamRequestCompressionConfig({ anthropicRequestCompression: "gzip" });
+    const capture = captureFetch();
+    const body = json(4096);
+    await sendWithConnectionPolicy(capture.execute, messages, { method: "POST", body });
+    const sent = capture.calls[0]!.init!.body;
+    expect(typeof sent).not.toBe("string");
+    expect(originalUpstreamBody(sent)).toBe(body);
+    expect(originalUpstreamBody(body)).toBe(body);
+    expect(originalUpstreamBody(new Uint8Array([1, 2, 3]))).toBeInstanceOf(Uint8Array);
+  });
+
+  test("an explicit codec argument follows the same destination rules: gzip for Anthropic, nothing else there", () => {
+    const body = json(4096);
+    expect(compressUpstreamRequestBody(messages, body, new Headers(), "gzip")?.encoding).toBe("gzip");
+    expect(compressUpstreamRequestBody(messages, body, new Headers(), "zstd")).toBeNull();
+    expect(compressUpstreamRequestBody(messages, body, new Headers(), "off")).toBeNull();
+    expect(compressUpstreamRequestBody("https://api.openai.com/v1/responses", body, new Headers(), "gzip")).toBeNull();
+    expect(compressUpstreamRequestBody(codex, body, new Headers(), "zstd")?.encoding).toBe("zstd");
   });
 });

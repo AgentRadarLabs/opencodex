@@ -93,6 +93,15 @@ export function setUpstreamRequestCompressionForTests(next: { compressor?: Compr
   if (next.maxBodyBytes !== undefined) maxBodyBytes = next.maxBodyBytes ?? MAX_COMPRESSIBLE_BODY_BYTES;
 }
 
+// Coded bytes -> the string they encode, so a wrapper below the final send that reads the wire body (the passive key
+// observation reads its model) still sees the JSON it would have seen without compression. Weak: dropped with the bytes.
+const originals = new WeakMap<object, string>();
+
+/** The uncompressed string for bytes this module coded; any other body is returned unchanged. */
+export function originalUpstreamBody<T>(body: T): T | string {
+  return body !== null && typeof body === "object" ? originals.get(body) ?? body : body;
+}
+
 export interface CompressedUpstreamBody {
   body: CodedBytes;
   encoding: Exclude<UpstreamRequestCompression, "off">;
@@ -125,7 +134,9 @@ export function compressUpstreamRequestBody(
   const size = Buffer.byteLength(body, "utf8");
   if (size < MIN_COMPRESSIBLE_BODY_BYTES || size > maxBodyBytes) return null;
   try {
-    return { body: compressor(mode, body), encoding: mode };
+    const coded = compressor(mode, body);
+    originals.set(coded, body);
+    return { body: coded, encoding: mode };
   } catch {
     // Deliberately silent: the error could only describe the body, and identity is still correct.
     return null;
