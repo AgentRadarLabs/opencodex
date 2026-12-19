@@ -10,10 +10,23 @@ export class UnsupportedOAuthProviderError extends Error {
 export class OAuthLoginRequiredError extends Error {
   readonly provider: string;
 
-  constructor(provider: string) {
-    super(`Not logged in to ${errorDestinationText(providerErrorDestinationLabel(provider))}. Run: ocx login ${errorDestinationText(providerErrorDestinationLabel(provider))}`);
+  constructor(provider: string, message?: string) {
+    super(message ?? `Not logged in to ${errorDestinationText(providerErrorDestinationLabel(provider))}. Run: ocx login ${errorDestinationText(providerErrorDestinationLabel(provider))}`);
     this.name = "OAuthLoginRequiredError";
     this.provider = provider;
+  }
+}
+
+/** AGE-8447 (AgentRadar gateways): the pinned Claude account is held only because its weekly window is spent.
+ * Same 401 as a missing login (Lobster 29034: status unchanged), but the text names the limit and its reset. */
+export class AgentRadarPinnedWeeklySpentError extends OAuthLoginRequiredError {
+  readonly resetAt: number;
+
+  constructor(provider: string, resetAt: number) {
+    // The minute is rounded up, so a client that waits until the printed time is past the reset.
+    super(provider, `The Claude account this step is pinned to has used its weekly limit; it resets at ${new Date(Math.ceil(resetAt / 60_000) * 60_000).toISOString().slice(0, 16).replace("T", " ")} UTC. Nothing was sent. Now: wait for the reset, or ask the human who manages your company's AI order to pin you to another account.`);
+    this.name = "AgentRadarPinnedWeeklySpentError";
+    this.resetAt = resetAt;
   }
 }
 

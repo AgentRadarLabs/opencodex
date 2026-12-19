@@ -170,7 +170,8 @@ export async function normalizeMessagesProxyRefusal(req: Request, response: Resp
   if (kind === undefined) return response;
   const original = await response.clone().json() as Rec;
   const error = original.error as Rec;
-  const message = kind === "hard_lock" && typeof error.message === "string" ? error.message : FIXED_MESSAGES.get(kind);
+  // hard_lock and pinned_limit (AGE-8447) carry a reset time, so their text is built per refusal, not fixed.
+  const message = (kind === "hard_lock" || kind === "pinned_limit") && typeof error.message === "string" ? error.message : FIXED_MESSAGES.get(kind);
   if (message === undefined) throw new Error("Unknown local Messages presentation");
   // A combo refusal keeps the earliest recovery the Responses body names; the header is already clamped seconds.
   const presented = kind === "combo" ? appendClientRetryIn(message, response.headers.get("retry-after")) : message;

@@ -7,9 +7,13 @@ import { join } from "node:path";
 import { clearPoolRotationState } from "../../../src/codex/pool-rotation";
 import {
   anthropicPoolCooldownError, bindAnthropicSessionAffinity, clearAnthropicAccountPoolState,
-  getEligibleAnthropicAccounts, recordAnthropicAccountRefusal, resolveAnthropicAccountForSession,
+  anthropicPinnedRefusal, getEligibleAnthropicAccounts, recordAnthropicAccountRefusal, resolveAnthropicAccountForSession,
 } from "../../../src/oauth/anthropic-routing";
-import { getAccountSet, saveCredential, setActiveAccount } from "../../../src/oauth/store";
+import { formatErrorResponse } from "../../../src/bridge/errors";
+import { markProxyError } from "../../../src/lib/client-error-body";
+import { normalizeMessagesProxyRefusal } from "../../../src/lib/messages-error-body";
+import { AgentRadarPinnedWeeklySpentError, OAuthLoginRequiredError, publicOAuthAuthenticationErrorMessage, publicOAuthErrorPresentation } from "../../../src/oauth";
+import { getAccountSet, markAccountNeedsReauth, saveCredential, setAccountPaused, setActiveAccount } from "../../../src/oauth/store";
 import { clearAccountQuotaCache, getCachedProviderAccountQuota, setCachedProviderAccountQuotaForTests } from "../../../src/providers/quota";
 import type { OcxConfig } from "../../../src/types";
 import { removeTreeWithRetry } from "../../helpers/remove-tree";
@@ -84,4 +88,84 @@ test("a rejected seven-day refusal persists the spent window, so a fresh process
   expect(getCachedProviderAccountQuota("anthropic", aId)).toMatchObject({ weeklyPercent: 100, weeklyResetAt: resetSeconds * 1000 });
   clearAnthropicAccountPoolState(); // the per-process cooldown is gone; the quota cache remains
   expect(getEligibleAnthropicAccounts()).toEqual([bId]);
+});
+
+test("AGE-8447: a pin held only by a spent weekly window names the limit and its reset, still as a 401", async () => {
+  const { aId, bId } = await seed();
+  const reset = Date.UTC(2026, 11, 21, 11, 0, 0);
+  const now = reset - 86_400_000;
+  setCachedProviderAccountQuotaForTests("anthropic", aId, { weeklyPercent: 100, weeklyResetAt: reset, updatedAt: now });
+  setCachedProviderAccountQuotaForTests("anthropic", bId, { weeklyPercent: 20, weeklyResetAt: reset, updatedAt: now });
+  const text = "The Claude account this step is pinned to has used its weekly limit; it resets at 2026-12-21 11:00 UTC. Nothing was sent. Now: wait for the reset, or ask the human who manages your company's AI order to pin you to another account.";
+  const refusal = anthropicPinnedRefusal(aId, now);
+  expect(refusal).toBeInstanceOf(AgentRadarPinnedWeeklySpentError);
+  expect(refusal).toBeInstanceOf(OAuthLoginRequiredError);
+  expect(refusal.stack?.includes(text)).toBe(true);
+  expect(publicOAuthErrorPresentation(refusal)).toBe("pinned_limit");
+  expect(publicOAuthAuthenticationErrorMessage(refusal)).toBe(text);
+  // The Messages surface keeps the per-refusal text, the 401 and the authentication_error type.
+  const local = markProxyError(formatErrorResponse(401, "authentication_error", publicOAuthAuthenticationErrorMessage(refusal)), publicOAuthErrorPresentation(refusal));
+  const out = await normalizeMessagesProxyRefusal(new Request("http://127.0.0.1/v1/messages", { method: "POST" }), local);
+  expect(out.status).toBe(401);
+  expect(out.headers.get("retry-after")).toBeNull();
+  expect((await out.json() as { error: { type: string; message: string } }).error).toMatchObject({ type: "authentication_error", message: text });
+  // A reset inside a minute prints the next minute, so waiting until the printed time is enough.
+  setCachedProviderAccountQuotaForTests("anthropic", aId, { weeklyPercent: 100, weeklyResetAt: reset + 30_000, updatedAt: now });
+  expect(anthropicPinnedRefusal(aId, now).message).toContain("resets at 2026-12-21 11:01 UTC.");
+  setCachedProviderAccountQuotaForTests("anthropic", aId, { weeklyPercent: 100, weeklyResetAt: reset, updatedAt: now });
+});
+
+test("AGE-8447: the weekly text needs a signed-in pin on its route; every other cause keeps the sign-in refusal", async () => {
+  const { aId, bId } = await seed();
+  const reset = Date.UTC(2026, 11, 21, 11, 0, 0);
+  const now = reset - 86_400_000;
+  for (const id of [aId, bId]) setCachedProviderAccountQuotaForTests("anthropic", id, { weeklyPercent: 100, weeklyResetAt: reset, updatedAt: now });
+  const signIn = (error: OAuthLoginRequiredError) => {
+    expect(error).not.toBeInstanceOf(AgentRadarPinnedWeeklySpentError);
+    expect(publicOAuthErrorPresentation(error)).toBe("oauth_login");
+  };
+  // Not spent, missing, or off the pin's model route.
+  setCachedProviderAccountQuotaForTests("anthropic", bId, { weeklyPercent: 20, weeklyResetAt: reset, updatedAt: now });
+  signIn(anthropicPinnedRefusal(bId, now));
+  signIn(anthropicPinnedRefusal("missing", now));
+  signIn(anthropicPinnedRefusal(aId, now, undefined, { position: 1, accounts: [bId], fallback: false }));
+  expect(anthropicPinnedRefusal(aId, now, undefined, { position: 1, accounts: [aId], fallback: false })).toBeInstanceOf(AgentRadarPinnedWeeklySpentError);
+  // A fallback rule is judged as the live check judges it: an eligible routed account keeps the pin off its route...
+  signIn(anthropicPinnedRefusal(aId, now, undefined, { position: 1, accounts: [bId], fallback: true }));
+  // ...and with the routed account spent too, the rule widens to the pin, so its weekly window is the cause.
+  setCachedProviderAccountQuotaForTests("anthropic", bId, { weeklyPercent: 100, weeklyResetAt: reset, updatedAt: now });
+  expect(anthropicPinnedRefusal(aId, now, undefined, { position: 1, accounts: [bId], fallback: true })).toBeInstanceOf(AgentRadarPinnedWeeklySpentError);
+  // A shorter 429 cooldown on top does not change the cause: the spent window alone holds the pin until its reset.
+  expect(recordAnthropicAccountRefusal(config(), aId, 429, "120", Date.now())).toBe(true);
+  expect(anthropicPinnedRefusal(aId, Date.now())).toBeInstanceOf(AgentRadarPinnedWeeklySpentError);
+  clearAnthropicAccountPoolState();
+  // A cooldown that outlasts the weekly reset would make the printed time wrong, so it keeps the sign-in text.
+  const soon = Date.now() + 600_000;
+  setCachedProviderAccountQuotaForTests("anthropic", aId, { weeklyPercent: 100, weeklyResetAt: soon, updatedAt: Date.now() });
+  expect(anthropicPinnedRefusal(aId, Date.now())).toBeInstanceOf(AgentRadarPinnedWeeklySpentError);
+  expect(recordAnthropicAccountRefusal(config(), aId, 429, "3600", Date.now())).toBe(true);
+  signIn(anthropicPinnedRefusal(aId, Date.now()));
+  clearAnthropicAccountPoolState();
+  // A Retry-After counted to the reset itself (it may end a second after it) stays inside the printed minute: weekly text.
+  const resetSeconds = Math.ceil(soon / 1000);
+  expect(recordAnthropicAccountRefusal(config(), aId, 429, String(resetSeconds - Math.floor(Date.now() / 1000)), Date.now(), new Headers({
+    "anthropic-ratelimit-unified-status": "rejected", "anthropic-ratelimit-unified-7d-status": "rejected",
+    "anthropic-ratelimit-unified-7d-reset": String(resetSeconds) }))).toBe(true);
+  expect(anthropicPinnedRefusal(aId, Date.now() + 50)).toBeInstanceOf(AgentRadarPinnedWeeklySpentError);
+  clearAnthropicAccountPoolState();
+  setCachedProviderAccountQuotaForTests("anthropic", aId, { weeklyPercent: 100, weeklyResetAt: reset, updatedAt: now });
+  // Paused, or signed out, with a spent window.
+  await setAccountPaused("anthropic", aId, true);
+  signIn(anthropicPinnedRefusal(aId, now));
+  await setAccountPaused("anthropic", aId, false);
+  await markAccountNeedsReauth("anthropic", aId, true);
+  signIn(anthropicPinnedRefusal(aId, now));
+  // A reset beyond Date's range, and an ordinary install.
+  for (const unprintable of [253_402_300_800_000, 9e15]) {
+    setCachedProviderAccountQuotaForTests("anthropic", bId, { weeklyPercent: 100, weeklyResetAt: unprintable, updatedAt: now });
+    signIn(anthropicPinnedRefusal(bId, now));
+  }
+  setCachedProviderAccountQuotaForTests("anthropic", bId, { weeklyPercent: 100, weeklyResetAt: reset, updatedAt: now });
+  delete process.env.OPENCODEX_AGENTRADAR;
+  signIn(anthropicPinnedRefusal(bId, now));
 });
