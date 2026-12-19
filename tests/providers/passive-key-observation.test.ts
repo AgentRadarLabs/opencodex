@@ -21,6 +21,8 @@ import { providerKeychainEntry } from "../../src/providers/api-key-resolve";
 import { MistralBudgetPacer, resolveMistralTransport } from "../../src/providers/mistral-transport";
 import { getConfigDir } from "../../src/config/paths";
 import { createHash } from "node:crypto";
+import { sendWithConnectionPolicy } from "../../src/server/responses/fetch-helpers";
+import { bindUpstreamRequestCompressionConfig } from "../../src/server/responses/request-compression";
 
 const quotaId = (name: string, id: string) => createHash("sha256").update(JSON.stringify([getConfigDir(), name, id])).digest("hex");
 
@@ -533,6 +535,25 @@ test("ineligible destinations and credentials never invoke the wire model parser
       { dimension: "requests", window: "day", remaining: 5 }, { dimension: "tokens", window: "minute" },
     ]);
   } finally { parser.mockRestore(); observations.clearPassiveKeyLimits("parser-gate"); }
+});
+
+test("AGE-6145: a gzip-compressed Anthropic send still gives the passive observation its model", async () => {
+  const name = "anthropic-gzip";
+  const config: OcxConfig = { port: 0, defaultProvider: name, providers: { [name]: { adapter: "anthropic", authMode: "key",
+    baseUrl: "https://api.anthropic.com", apiKey: "synthetic-key", models: ["model"] } } };
+  let sent: RequestInit | undefined;
+  const send = passiveKeyPhysicalFetch(trusted(async (_input, request) => { sent = request; return response(); }), config, name, routedProviderConfig(name, config.providers[name]!));
+  const parser = spyOn(wireModel, "extractPassiveWireModel");
+  bindUpstreamRequestCompressionConfig({ anthropicRequestCompression: "gzip" });
+  try {
+    const body = JSON.stringify({ model: "model", messages: [{ role: "user", content: "x".repeat(4096) }] });
+    await sendWithConnectionPolicy(send, "https://api.anthropic.com/v1/messages", { method: "POST", headers: { "x-api-key": "synthetic-key" }, body });
+    expect(new Headers(sent?.headers).get("content-encoding")).toBe("gzip");
+    expect(typeof sent?.body).not.toBe("string");
+    expect(parser).toHaveBeenCalledTimes(1);
+    expect(parser.mock.calls[0]![0]).toBe(body);
+    expect(parser.mock.results[0]!.value).toBe("model");
+  } finally { parser.mockRestore(); bindUpstreamRequestCompressionConfig(null); observations.clearPassiveKeyLimits(name); }
 });
 
 test("a same-origin non-inference target cannot publish passive limits", async () => {
