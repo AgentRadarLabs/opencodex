@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import {
   INBOUND_SIZE_LOG_THRESHOLD_BYTES,
   logAnthropic429Kind,
@@ -7,7 +8,10 @@ import {
   logTranslationBufferLimit,
   logUpstreamRefusal,
   outgoingBodyBytes,
+  REFUSAL_CLASS_TABLE,
   refusalEnvelopeFields,
+  refusalMessageClass,
+  summarizeBetaHeader,
 } from "../../src/lib/upstream-refusal-log";
 import { providerFetch } from "../../src/server/responses/fetch-helpers";
 import type { OcxProviderConfig } from "../../src/types";
@@ -79,10 +83,10 @@ describe("upstream refusal log line", () => {
     const line = await waitForRefusalLine();
     expect(line).toBe(
       `[upstream-refusal] status=400 provider="test-provider" model="test-model" type="invalid_request_error"`
-      + ` bytes=${Buffer.byteLength(requestBody)}`,
+      + ` class="assistant_prefill" bytes=${Buffer.byteLength(requestBody)}`,
     );
     // Must-fail guard: the provider's message is free text that echoes client content.
-    expect(line).not.toContain("prefill");
+    expect(line).not.toContain("does not support");
     expect(line).not.toContain("conversation must end");
     expect(line).not.toContain(PROMPT_TEXT);
     expect(line).not.toContain(API_KEY);
@@ -143,6 +147,9 @@ describe("upstream refusal log line", () => {
     expect(line).not.toContain("011CSHoE");
     expect(refusalEnvelopeFields(JSON.stringify({ error: { code: 400, param: "tools[3].function.name" } })))
       .toEqual({ code: "400", param: "tools[3].function.name" });
+    // No message, no class.
+    expect(refusalEnvelopeFields(JSON.stringify({ error: { type: "invalid_request_error", message: "" } }))).toEqual({ type: "invalid_request_error" });
+    expect(refusalEnvelopeFields(JSON.stringify({ error: { type: "invalid_request_error", message: { text: PROMPT_TEXT } } }))).toEqual({ type: "invalid_request_error" });
   });
 
   test("a documented 404 logs its type and never the request id that the body carries", async () => {
@@ -209,11 +216,145 @@ test("is silent unless the AgentRadar mode is on", async () => {
   expect(warnings).toEqual([]);
 });
 
+// Anthropic's published wording for each row of the class table, as the API sends it (docs "Claude API
+// errors" and the Messages error pages), with the request-specific values of a real answer. The repo has no
+// tests/fixtures/external folder, so these are inline samples, not recorded captures; the toolu_ id is the docs' own.
+// The last two rows are read from recorded answers in tests/fixtures (the message field only; "#" lines are notes).
+function recordedMessage(file: string): string {
+  const body = readFileSync(new URL(`../fixtures/${file}`, import.meta.url), "utf8").split("\n").filter((l) => !l.startsWith("#")).join("\n");
+  const found = /"message":"((?:[^"\\]|\\.)*)/.exec(body);
+  if (!found) throw new Error(`no message in ${file}`);
+  return JSON.parse(`"${found[1]}"`);
+}
+const anthropicClassSamples: ReadonlyArray<readonly [word: string, message: string]> = [
+  ["prompt_too_long", "prompt is too long: 210000 tokens > 200000 maximum"],
+  ["context_window_exceeded", "input length and `max_tokens` exceed context limit: 188240 + 21333 > 200000, decrease input length or `max_tokens` and try again"],
+  ["max_tokens_over_limit", "max_tokens: 200000 > 64000, which is the maximum allowed number of output tokens for claude-sonnet-4-20250514"],
+  ["thinking_signature_invalid", "messages.1.content.0: Invalid `signature` in `thinking` block"],
+  ["thinking_block_order", "messages.3.content.0.type: Expected `thinking` or `redacted_thinking`, but found `text`. When `thinking` is enabled, a final `assistant` message must start with a thinking block (preceeding the lastmost set of `tool_use` and `tool_result` blocks)."],
+  ["tool_use_without_result", "messages.5: `tool_use` ids were found without `tool_result` blocks immediately after: toolu_01A09q90qw90lq917835lq9. Each `tool_use` block must have a corresponding `tool_result` block in the next message."],
+  ["tool_result_without_use", "messages.2.content.0: unexpected `tool_use_id` found in `tool_result` blocks: toolu_01A09q90qw90lq917835lq9. Each `tool_result` block must have a corresponding `tool_use` block in the previous message."],
+  ["too_many_images", "Too many images in request: 120 > 100"],
+  ["image_too_large", "messages.0.content.1.image.source.base64: image exceeds 5 MB maximum: 6291456 bytes > 5242880 bytes"],
+  ["assistant_prefill", "This model does not support assistant message prefill. The conversation must end with a user message."],
+  ["invalid_beta", "Unexpected value(s) `fake-beta-2099-01-01` for the `anthropic-beta` header. Please consult our documentation at docs.anthropic.com or try again without the header."],
+  ["request_too_large", "Request exceeds the maximum allowed number of bytes."],
+  ["unsupported_content_type", "messages.0.content.0.image.source.base64.media_type: Input should be 'image/jpeg', 'image/png', 'image/gif' or 'image/webp'"],
+  ["third_party_extra_usage", recordedMessage("anthropic-extra-usage-thirdparty-400.txt")],
+  ["identity_verification", recordedMessage("anthropic-identity-verification-400.txt")],
+];
+const envelopeOf = (message: string) => JSON.stringify({ type: "error", error: { type: "invalid_request_error", message } });
+
+describe("refusal error class", () => {
+  test("every row of the table has a sample and every sample lands on its own class", () => {
+    expect(anthropicClassSamples.map(([word]) => word)).toEqual(REFUSAL_CLASS_TABLE.map(([word]) => word));
+    for (const [word, message] of anthropicClassSamples) expect(refusalMessageClass(message)).toBe(word);
+  });
+
+  test("each class reaches the log line through the provider fetch, with the message left out", async () => {
+    for (const [word, message] of anthropicClassSamples) {
+      warnings.length = 0;
+      await callThroughProviderFetch(json(envelopeOf(message), 400));
+      const line = await waitForRefusalLine();
+      expect(line).toContain(` class="${word}" bytes=`);
+      expect(line).not.toContain("toolu_");
+      expect(line).not.toContain("claude-sonnet-4");
+      expect(line).not.toContain("fake-beta");
+    }
+  });
+
+  test("an unrecognized message is class other", async () => {
+    expect(refusalMessageClass("Something nobody has seen before")).toBe("other");
+    expect(refusalMessageClass("")).toBe("other");
+    await callThroughProviderFetch(json(envelopeOf("Something nobody has seen before"), 400));
+    expect(await waitForRefusalLine()).toContain(` type="invalid_request_error" class="other" bytes=`);
+  });
+
+  test("a pattern matches only at the start of the message, not inside echoed text", () => {
+    expect(refusalMessageClass("The user wrote: prompt is too long")).toBe("other");
+    expect(refusalMessageClass(`${"x".repeat(500)} prompt is too long`)).toBe("other");
+    expect(refusalMessageClass("Invalid tool name: 'prompt is too long'")).toBe("other");
+  });
+
+  test("a message that echoes request text and a key never reaches the line", async () => {
+    // A real class prefix with echoed content after it, an unclassified echo, and a key-bearing echo.
+    const echoes = [
+      `prompt is too long: ${PROMPT_TEXT} ${API_KEY}`,
+      `messages.0.content.0.text: ${PROMPT_TEXT} Bearer ${API_KEY}`,
+      `Unexpected value(s) \`${API_KEY}\` for the \`anthropic-beta\` header.`,
+    ];
+    for (const message of echoes) {
+      warnings.length = 0;
+      await callThroughProviderFetch(json(envelopeOf(message), 400));
+      const line = await waitForRefusalLine();
+      expect(line).not.toContain("DISTINCTIVE");
+      expect(line).not.toContain("9942distinctive");
+      expect(line).not.toContain("Bearer");
+      expect(line).not.toContain("tokens");
+      expect(line).toMatch(/ class="[a-z_]+" bytes=\d+$/);
+    }
+    expect(warnings.join("\n")).not.toContain(API_KEY);
+  });
+
+  test("a malicious or huge message is bounded and never throws", () => {
+    expect(refusalMessageClass(`${"a".repeat(1_000_000)}: prompt is too long`)).toBe("other");
+    expect(refusalMessageClass(`${"a".repeat(80)}: ${"\n".repeat(100_000)}`)).toBe("other");
+  });
+});
+
+describe("anthropic-beta names on the refusal line", () => {
+  const callWithBeta = async (beta: string | undefined) => {
+    const fetcher = providerFetch(
+      { fetch: async () => json(anthropicPrefill400, 400)() } as unknown as OcxProviderConfig,
+      undefined,
+      { providerName: "test-provider", modelId: "test-model" },
+    );
+    await fetcher("https://upstream.example.test/v1/messages", {
+      method: "POST",
+      headers: beta === undefined ? {} : { "anthropic-beta": beta },
+      body: "{}",
+    });
+    return waitForRefusalLine();
+  };
+
+  test("recognized names are listed sorted, unknown ones are only counted", async () => {
+    const line = await callWithBeta(`prompt-caching-scope-2026-01-05, interleaved-thinking-2025-05-14, tenant-acme-${API_KEY}, INTERLEAVED-THINKING-2025-05-14`);
+    expect(line).toContain(` betas="interleaved-thinking-2025-05-14,prompt-caching-scope-2026-01-05" betasOther=1 bytes=2`);
+    expect(line).not.toContain("acme");
+    expect(line).not.toContain(API_KEY);
+  });
+
+  test("no header, or only unknown names, leaves the names out", async () => {
+    expect(await callWithBeta(undefined)).not.toContain("betas");
+    warnings.length = 0;
+    const line = await callWithBeta("made-up-beta");
+    expect(line).not.toContain(" betas=");
+    expect(line).toContain(" betasOther=1 ");
+    expect(line).not.toContain("made-up");
+  });
+
+  test("a header over 2048 characters counts as one unnamed value", () => {
+    expect(summarizeBetaHeader(`interleaved-thinking-2025-05-14,${"b".repeat(3000)}`)).toEqual({ names: [], other: 1 });
+    expect(summarizeBetaHeader(null)).toEqual({ names: [], other: 0 });
+    expect(summarizeBetaHeader(" , ,")).toEqual({ names: [], other: 0 });
+  });
+
+  test("a Request input carries its header too", async () => {
+    const fetcher = providerFetch(
+      { fetch: async () => json(anthropicPrefill400, 400)() } as unknown as OcxProviderConfig,
+      undefined,
+      { providerName: "test-provider", modelId: "test-model" },
+    );
+    await fetcher(new Request("https://upstream.example.test/v1/messages", { method: "POST", headers: { "anthropic-beta": "interleaved-thinking-2025-05-14" }, body: "{}" }));
+    expect(await waitForRefusalLine()).toContain(` betas="interleaved-thinking-2025-05-14" `);
+  });
+});
+
 describe("envelope parsing", () => {
   test("reads only type, code and param from the error object", () => {
-    expect(refusalEnvelopeFields(anthropicPrefill400)).toEqual({ type: "invalid_request_error" });
+    expect(refusalEnvelopeFields(anthropicPrefill400)).toEqual({ type: "invalid_request_error", class: "assistant_prefill" });
     // A flat envelope: the fields sit at the top level, with no `error` object.
-    expect(refusalEnvelopeFields(opencodeGoEffort400)).toEqual({ type: "invalid_request_error", param: "reasoning.effort" });
+    expect(refusalEnvelopeFields(opencodeGoEffort400)).toEqual({ type: "invalid_request_error", param: "reasoning.effort", class: "other" });
     expect(refusalEnvelopeFields(cutNonJson400)).toEqual({});
     expect(refusalEnvelopeFields("")).toEqual({});
     expect(refusalEnvelopeFields("null")).toEqual({});

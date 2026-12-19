@@ -115,6 +115,11 @@ const LOGGABLE_BETA_NAMES: ReadonlySet<string> = new Set([
 ].map(beta => beta.toLowerCase()));
 const MAX_DROPPED_NAMES = 16;
 
+/** Whether a (trimmed, lower-cased) `anthropic-beta` token is on this file's closed list of published names. */
+export function isLoggableAnthropicBeta(token: string): boolean {
+  return LOGGABLE_BETA_NAMES.has(token);
+}
+
 /**
  * Filter the caller's comma-separated `anthropic-beta` header for one provider class. An absent
  * or blank header yields nothing and drops nothing.
