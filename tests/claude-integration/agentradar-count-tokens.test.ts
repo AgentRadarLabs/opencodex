@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, spyOn } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { installEndpointHooks, test, startServer, testDir, originalFetch } from "../helpers/claude-endpoint-lifetime";
+import { clearAnthropicThinkingMintsForTests, rememberAnthropicThinkingMint } from "../../src/adapters/anthropic/thinking-mint-owner";
 import { clearComboTargetCooldowns, coolComboTarget } from "../../src/combos";
 import { saveConfig } from "../../src/config";
 import { handleClaudeCountTokens, handleClaudeMessages } from "../../src/server/claude-messages";
@@ -464,6 +465,45 @@ test("a pinned count_tokens counts on the pinned account only and commits nothin
     expect(auths).toEqual(["Bearer token-acct-b"]);
     expect(JSON.parse(readFileSync(join(testDir, "auth.json"), "utf8")).anthropic.activeAccountId).toBe("acct-a");
   } finally {
+    await server.stop(true);
+  }
+});
+
+test("a pinned count_tokens leaves out a thinking block another account slot minted, and keeps it on the minting slot", async () => {
+  const bodies: Array<Record<string, any>> = [];
+  globalThis.fetch = async (input, init) => {
+    const request = new Request(input, init);
+    if (request.url !== "https://api.anthropic.com/v1/messages/count_tokens") throw new Error(`unexpected egress ${request.url}`);
+    bodies.push(await request.json() as Record<string, any>);
+    return Response.json({ input_tokens: 31 });
+  };
+  writeAccounts("acct-a", ["acct-a", "acct-b"]);
+  saveConfig(OAUTH_POOL_CONFIG);
+  clearAnthropicThinkingMintsForTests();
+  rememberAnthropicThinkingMint({ type: "thinking", signature: "SIG-A-COUNT" }, "acct-a");
+  const messages = [
+    { role: "user", content: [{ type: "text", text: "first question" }] },
+    { role: "assistant", content: [{ type: "thinking", thinking: "pondering", signature: "SIG-A-COUNT" }, { type: "text", text: "first answer" }] },
+    { role: "user", content: [{ type: "text", text: "second question" }] },
+  ];
+  const server = startServer(0);
+  const count = (slot: string) => originalFetch(new URL("/v1/messages/count_tokens", server.url), {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-agentradar-account-provider": "claude", "x-agentradar-account-id": slot },
+    body: JSON.stringify({ model: "claude-opus-5", messages }),
+  });
+  try {
+    expect((await count("acct-b")).status).toBe(200);
+    expect(bodies).toHaveLength(1);
+    expect(JSON.stringify(bodies[0])).not.toContain("SIG-A-COUNT");
+    expect(bodies[0]!.messages[1]).toEqual({ role: "assistant", content: [{ type: "text", text: "first answer" }] });
+
+    expect((await count("acct-a")).status).toBe(200);
+    expect(bodies).toHaveLength(2);
+    expect(JSON.stringify(bodies[1])).toContain("SIG-A-COUNT");
+    expect(bodies[1]!.messages).toEqual(messages);
+  } finally {
+    clearAnthropicThinkingMintsForTests();
     await server.stop(true);
   }
 });

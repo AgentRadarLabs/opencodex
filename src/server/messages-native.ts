@@ -110,6 +110,7 @@ import { captureRouteStaticPolicy, routedProviderConfig, routeModel, type RouteR
 import { POLICY_NAMESPACE, resolvePolicyProfileId } from "../routing/profile";
 import type { AnthropicClientIdentity } from "../adapters/anthropic/client-identity";
 import { logDroppedAnthropicBetas } from "../adapters/anthropic/beta-allowlist";
+import { anthropicThinkingMintRecorder, dropForeignAnthropicThinking, rememberAnthropicThinkingMintsInMessage } from "../adapters/anthropic/thinking-mint-owner";
 import type { OcxConfig, OcxProviderConfig, OcxUsage } from "../types";
 import { resolveWireProtocolOverride } from "./adapter-resolve";
 import {
@@ -739,10 +740,17 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
   // AgentRadar hosted gateways keep the .27 source-replay contract for canonical Anthropic only:
   // caller bytes out, upstream bytes back. Other Messages-compatible destinations keep upstream's lane.
   const hosted = process.env.OPENCODEX_AGENTRADAR === "1" && isCanonicalAnthropicMessagesUrl(route.provider);
+  // The account slot a signed thinking block is bound to (always set and stable across token
+  // refresh, unlike the provider uuid): read at build and at response time, so every rebuild
+  // (initial, dispatch re-resolve, rotation) judges the account it sends on.
+  const thinkingMintOwner = () => oauthBinding?.snapshot.accountId;
   const buildActiveRequest = () => {
     // Exact combo replay preserves TTL-less breakpoints; an explicit operator TTL still wins.
     const wireConfig = options.sendBudget && config.cacheRetention === undefined ? { ...config, cacheRetention: "short" as const } : config;
-    const built = buildAnthropicMessagesPassthroughRequest(activeProvider, route.modelId, body, wireConfig, {
+    // Blocks another account minted would be refused with a 400 on this one; unknown ones stay.
+    const owner = thinkingMintOwner();
+    const source = owner ? dropForeignAnthropicThinking(body, owner).body : body;
+    const built = buildAnthropicMessagesPassthroughRequest(activeProvider, route.modelId, source, wireConfig, {
       callerAnthropicBeta: options.callerAnthropicBeta,
       providerAccountUuid: oauthBinding?.providerAccountUuid,
       clientIdentity: options.clientIdentity,
@@ -1270,6 +1278,8 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
       ? restoreOAuthToolNamesInSse(observed, activeRequest.oauthToolNames, translatorBudget)
       : observed;
     const frames = new MessagesSseFrameContext();
+    const mintOwner = thinkingMintOwner();
+    const mintRecorder = mintOwner ? anthropicThinkingMintRecorder(mintOwner) : undefined;
     // Hosted relays the upstream frames as they come (no echo rewrite), so it records no observed model here.
     const echoed = hosted ? renamed : echoRequestedModel(renamed, options.echoModel ?? requestedModel, frames,
       upstreamModel => recordObservedServedModel(logCtx, upstreamModel));
@@ -1294,7 +1304,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
           releaseStreamTurn();
           if (toolRefusal || meta.closeReason !== "terminal") upstream.abort();
         }
-      }, bodyGuard, frames, nativeInstance && !hosted ? clientFilter : undefined);
+      }, bodyGuard, frames, nativeInstance && !hosted ? clientFilter : undefined, mintRecorder);
       // A configured Messages provider words an oversized-input refusal its own way; Claude Code
       // compacts only on Anthropic's wording (devlog/_plan/261009_claude_1m_default/010). The
       // rewrite buffers whole frames, so it sits after the tap. The raw observer feeds the tap's
@@ -1325,7 +1335,7 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
     let tapped = tapAnthropicSseForLog(source, logCtx, (_status, meta) => {
       tapState.closeReason = meta.closeReason;
       tapState.meta = meta;
-    }, bodyGuard);
+    }, bodyGuard, undefined, undefined, mintRecorder);
     const collectorVerdictSink: MessagesFailureVerdictSink = {};
     try {
       if (options.sendBudget) {
@@ -1472,6 +1482,8 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
     return fail(502, undeclaredToolCallMessage(), "api_error", UNDECLARED_TOOL_CALL_ERROR_CODE);
   }
   bindUsage(anthropicUsageToOcx(isRec(message.usage) ? message.usage : undefined));
+  const mintOwner = thinkingMintOwner();
+  if (mintOwner) rememberAnthropicThinkingMintsInMessage(message, mintOwner);
   if (Array.isArray(message.content) && message.content.length > 0) onFirstOutput?.();
   try {
     translatorBudget.chargeRetained(Buffer.byteLength(read.text) * 2, { kind: "live_transient" });

@@ -123,6 +123,7 @@ export function tapAnthropicSseForLog(
   guard?: PassthroughBodyGuard,
   frames?: MessagesSseFrameContext,
   clientFilter?: MessagesSseErrorFilter,
+  onEvent?: (data: Rec) => void,
 ): ReadableStream<Uint8Array> {
   // This relay is the first reader of a native Messages upstream body (it keeps exact read
   // pacing, so the generic body tap stays off): it records each event's replay verdict on the
@@ -188,6 +189,8 @@ export function tapAnthropicSseForLog(
       return;
     }
     recordGenerationEvent(logCtx, data.type);
+    // Bookkeeping only: a failing observer must never cut the relay.
+    try { onEvent?.(data); } catch { /* ignored */ }
     if (data.type === "message_start" && isRec(data.message) && isRec(data.message.usage)) {
       usageAcc = { ...usageAcc, ...data.message.usage };
     } else if (data.type === "message_delta" && isRec(data.usage)) {

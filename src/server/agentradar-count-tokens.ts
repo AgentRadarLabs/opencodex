@@ -8,6 +8,7 @@
  */
 import { createHash } from "node:crypto";
 import { buildAnthropicMessagesPassthroughRequest, isCanonicalAnthropicMessagesUrl } from "../adapters/anthropic/passthrough";
+import { dropForeignAnthropicThinking } from "../adapters/anthropic/thinking-mint-owner";
 import { resolveInboundModel } from "../claude/inbound";
 import { anthropicErrorResponse } from "../claude/outbound";
 import { getCombo, pickComboTarget, resolveComboId } from "../combos";
@@ -150,10 +151,12 @@ export async function agentRadarExactCountTokens(
       }
     }
 
+    // Count what the Messages lane would send on this account: blocks another account minted left out.
+    const countSource = () => binding ? dropForeignAnthropicThinking(raw, binding.snapshot.accountId).body : raw;
     let built: ReturnType<typeof buildAnthropicMessagesPassthroughRequest>;
     try {
       translatorBudget.chargeRetained(Buffer.byteLength(JSON.stringify(raw)), { kind: "request_copies" });
-      built = buildAnthropicMessagesPassthroughRequest(provider, route.modelId, raw, config, {
+      built = buildAnthropicMessagesPassthroughRequest(provider, route.modelId, countSource(), config, {
         callerAnthropicBeta: req.headers.get("anthropic-beta"),
         providerAccountUuid,
         exactSource: true,
@@ -180,7 +183,7 @@ export async function agentRadarExactCountTokens(
             });
             provider = { ...route.provider, apiKey: binding.snapshot.accessToken };
             translatorBudget.releaseRetained(Buffer.byteLength(built.body), { kind: "request_copies" });
-            built = buildAnthropicMessagesPassthroughRequest(provider, route.modelId, raw, config, {
+            built = buildAnthropicMessagesPassthroughRequest(provider, route.modelId, countSource(), config, {
               callerAnthropicBeta: req.headers.get("anthropic-beta"), providerAccountUuid: binding.providerAccountUuid, exactSource: true,
             });
             translatorBudget.chargeRetained(Buffer.byteLength(built.body), { kind: "request_copies" });

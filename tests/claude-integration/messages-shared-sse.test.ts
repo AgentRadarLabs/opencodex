@@ -46,7 +46,7 @@ test("an oversized unfinished comment after an error is bounded and conservative
   } finally { join.mockRestore(); }
 });
 
-function tap(bytes: Uint8Array, chunkSize: number, ending: "close" | "error" | "stall" = "close", guard?: PassthroughBodyGuard) {
+function tap(bytes: Uint8Array, chunkSize: number, ending: "close" | "error" | "stall" = "close", guard?: PassthroughBodyGuard, onEvent?: (data: Record<string, unknown>) => void) {
   let offset = 0;
   let cancelled = false;
   const source = new ReadableStream<Uint8Array>({
@@ -62,7 +62,7 @@ function tap(bytes: Uint8Array, chunkSize: number, ending: "close" | "error" | "
   });
   const log: RequestLogContext = { model: "fixture", provider: "fixture" };
   const calls: Array<{ status: number; meta: PassthroughFinalizeMeta }> = [];
-  const stream = tapAnthropicSseForLog(source, log, (status, meta) => calls.push({ status, meta }), guard);
+  const stream = tapAnthropicSseForLog(source, log, (status, meta) => calls.push({ status, meta }), guard, undefined, undefined, onEvent);
   return { stream, log, calls, cancelled: () => cancelled };
 }
 
@@ -171,4 +171,15 @@ for (const how of ["reader cancel", "signal abort"] as const) test(`a ${how} kee
   else { abort.abort(); await new Promise(resolve => setTimeout(resolve, 0)); }
   expect(result.calls).toEqual([{ status: 499, meta: { closeReason: "client_cancel" } }]);
   expect(result.log.usage).toMatchObject({ inputTokens: 12 });
+});
+
+test("an onEvent observer that throws on every event does not change the relayed bytes or the terminal close", async () => {
+  const bytes = encoder.encode(`${start}\n\n${delta}\n\n${stop}\n\n`);
+  let seen = 0;
+  const result = tap(bytes, 7, "close", undefined, () => { seen++; throw new Error("observer failure"); });
+  const output = new Uint8Array(await new Response(result.stream).arrayBuffer());
+  expect(output).toEqual(bytes);
+  expect(seen).toBeGreaterThan(0);
+  expect(result.log.usage).toEqual({ inputTokens: 12, outputTokens: 5 });
+  expect(result.calls).toEqual([{ status: 200, meta: { closeReason: "terminal" } }]);
 });
