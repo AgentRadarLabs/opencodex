@@ -1,6 +1,9 @@
 import { Buffer } from "node:buffer";
 import { constants, zstdCompressSync } from "node:zlib";
 import type { OcxConfig } from "../../types";
+import { rememberCodedUpstreamBody } from "../../lib/coded-upstream-body";
+
+export { originalUpstreamBody } from "../../lib/coded-upstream-body";
 
 /**
  * Opt-in compression of outbound native ChatGPT Responses HTTP request bodies (#7247).
@@ -17,6 +20,11 @@ import type { OcxConfig } from "../../types";
  * between dispatch admission (credential selection, attempt receipts, live reserve policy) and the
  * send itself. The cost is bounded instead: bodies above {@link MAX_COMPRESSIBLE_BODY_BYTES} are sent
  * as they are, which keeps the event-loop block to tens of milliseconds on ordinary hardware.
+ *
+ * AgentRadar fork: `anthropicRequestCompression: "gzip"` applies the same rule to Anthropic Messages
+ * sends (`https://api.anthropic.com/v1/messages`). Anthropic accepts a gzip request body and refuses
+ * br and zstd, so gzip is the only codec. Prompt text is unchanged after decoding, so the prompt
+ * cache key is unchanged; only the bytes on the wire shrink.
  */
 export type UpstreamRequestCompression = "off" | "gzip" | "zstd";
 
@@ -26,10 +34,21 @@ export const MIN_COMPRESSIBLE_BODY_BYTES = 1024;
 export const MAX_COMPRESSIBLE_BODY_BYTES = 16 * 1024 * 1024;
 
 const CANONICAL_CODEX_RESPONSES = /^https:\/\/chatgpt\.com\/backend-api\/codex\/responses(?:\/compact)?$/;
+const CANONICAL_ANTHROPIC_MESSAGES = /^https:\/\/api\.anthropic\.com\/v1\/messages(?:\?beta=true)?$/;
 
 /** True for the native ChatGPT Responses and compact endpoints, the only compressed destinations. */
 export function isCanonicalCodexResponsesUrl(url: string): boolean {
   return CANONICAL_CODEX_RESPONSES.test(url);
+}
+
+/** True for Anthropic's own Messages endpoint, the only Anthropic destination that is compressed. */
+export function isCanonicalAnthropicMessagesUrl(url: string): boolean {
+  return CANONICAL_ANTHROPIC_MESSAGES.test(url);
+}
+
+/** Anthropic takes gzip only; anything else, including "zstd" or a malformed hand edit, means off. */
+export function resolveAnthropicRequestCompression(value: unknown): "off" | "gzip" {
+  return value === "gzip" ? "gzip" : "off";
 }
 
 /** Anything other than an explicit codec, including a malformed hand edit, means off. */
@@ -39,14 +58,20 @@ export function resolveUpstreamRequestCompression(value: unknown): UpstreamReque
 
 // The live server config object, installed once at startup by `setLiveStateStoreConfig`. Live
 // reconciliation mutates that object in place, so the field is read per send rather than copied.
-let boundConfig: Pick<OcxConfig, "upstreamRequestCompression"> | null = null;
+let boundConfig: Pick<OcxConfig, "upstreamRequestCompression" | "anthropicRequestCompression"> | null = null;
 
-export function bindUpstreamRequestCompressionConfig(config: Pick<OcxConfig, "upstreamRequestCompression"> | null): void {
+export function bindUpstreamRequestCompressionConfig(
+  config: Pick<OcxConfig, "upstreamRequestCompression" | "anthropicRequestCompression"> | null,
+): void {
   boundConfig = config;
 }
 
 export function currentUpstreamRequestCompression(): UpstreamRequestCompression {
   return resolveUpstreamRequestCompression(boundConfig?.upstreamRequestCompression);
+}
+
+export function currentAnthropicRequestCompression(): "off" | "gzip" {
+  return resolveAnthropicRequestCompression(boundConfig?.anthropicRequestCompression);
 }
 
 // ArrayBuffer-backed bytes, accepted by fetch without another input conversion.
@@ -88,14 +113,24 @@ export function compressUpstreamRequestBody(
   target: string,
   body: unknown,
   headers: Headers,
-  mode: UpstreamRequestCompression = currentUpstreamRequestCompression(),
+  mode?: UpstreamRequestCompression,
 ): CompressedUpstreamBody | null {
-  if (mode === "off" || typeof body !== "string" || !isCanonicalCodexResponsesUrl(target)) return null;
+  if (typeof body !== "string") return null;
+  if (mode === undefined) {
+    if (isCanonicalCodexResponsesUrl(target)) mode = currentUpstreamRequestCompression();
+    else if (isCanonicalAnthropicMessagesUrl(target)) mode = currentAnthropicRequestCompression();
+    else return null;
+  } else if (!isCanonicalCodexResponsesUrl(target) && !(mode === "gzip" && isCanonicalAnthropicMessagesUrl(target))) {
+    return null;
+  }
+  if (mode === "off") return null;
   if (headers.has("content-encoding")) return null;
   const size = Buffer.byteLength(body, "utf8");
   if (size < MIN_COMPRESSIBLE_BODY_BYTES || size > maxBodyBytes) return null;
   try {
-    return { body: compressor(mode, body), encoding: mode };
+    const coded = compressor(mode, body);
+    rememberCodedUpstreamBody(coded, body);
+    return { body: coded, encoding: mode };
   } catch {
     // Deliberately silent: the error could only describe the body, and identity is still correct.
     return null;
