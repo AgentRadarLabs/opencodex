@@ -61,6 +61,11 @@ export function agentRadarComboSeed(config: OcxConfig, cc: OcxConfig["claudeCode
   return createHash("sha256").update(canonicalJson(Object.fromEntries(SEED_FIELDS.filter(key => Object.hasOwn(body, key)).map(key => [key, body[key]])))).digest("hex");
 }
 
+/** AGE-7846: one `[count-tokens]` line per upstream count answer (status, pin, fallback); never request or reply text. */
+export function logCountTokensUpstream(status: number, pinned: boolean, fellBack: boolean, lane: "exact" | "passthrough"): void {
+  console.warn(`[count-tokens] upstream status=${status} lane=${lane} pin=${pinned ? 1 : 0} fallback=${fellBack ? 1 : 0}`);
+}
+
 /** AGE-7846: an upstream count answer that falls back to the local estimate instead of reaching the caller. */
 export function countFallbackStatus(status: number, pinned: boolean): boolean {
   return status === 403 || status === 404 || (status === 401 && !pinned);
@@ -206,7 +211,9 @@ export async function agentRadarExactCountTokens(
       // AGE-7846 (12-20): the trial pool's subscription sign-in got 403 on count_tokens while /v1/messages served on the same
       // account. A refused count (403/404, or 401 off a pin) keeps the caller's local estimate; no other account is tried.
       // A pinned 401 is still relayed: the pin fails closed on its own credential.
-      if (countFallbackStatus(upstream.status, Boolean(pin))) return undefined;
+      const fellBack = countFallbackStatus(upstream.status, Boolean(pin));
+      logCountTokensUpstream(upstream.status, Boolean(pin), fellBack, "exact");
+      if (fellBack) return undefined;
       const retryAfter = formatClientRetryAfter(upstream.headers.get("retry-after"));
       return new Response(read.bytes.slice(), {
         status: upstream.status,

@@ -541,6 +541,21 @@ for (const [status, pinned] of [[403, true], [404, true], [403, false], [404, fa
   });
 }
 
+test("each upstream count answer writes one [count-tokens] line with its status and no text", async () => {
+  const lines: string[] = [];
+  const warn = console.warn;
+  console.warn = (...args: unknown[]) => { lines.push(args.map(String).join(" ")); };
+  try {
+    const { response } = await refusedCount(403, true);
+    expect(response.status).toBe(200);
+  } finally {
+    console.warn = warn;
+  }
+  expect(lines).toContain("[count-tokens] upstream status=403 lane=exact pin=1 fallback=1");
+  expect(lines).toContain("[count-tokens] answer status=200");
+  expect(lines.filter(line => line.startsWith("[count-tokens]")).every(line => !line.includes("refused"))).toBe(true);
+});
+
 test("an upstream 401 on a pinned count_tokens is relayed: the pin fails closed", async () => {
   const { response, sends } = await refusedCount(401, true);
   expect(response.status).toBe(401);

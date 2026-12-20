@@ -1887,7 +1887,10 @@ function thinkingProjectionForPreview(config: OcxConfig, modelId: string): Claud
 }
 
 export async function handleClaudeCountTokens(...args: Parameters<typeof handleClaudeCountTokensInner>): Promise<Response> {
-  return normalizeMessagesProxyRefusal(args[0], await handleClaudeCountTokensInner(...args));
+  const response = await normalizeMessagesProxyRefusal(args[0], await handleClaudeCountTokensInner(...args));
+  // AGE-7846: count_tokens writes no [request] line, so an AgentRadar gateway logs the status it answers (no text).
+  if (process.env.OPENCODEX_AGENTRADAR === "1") console.warn(`[count-tokens] answer status=${response.status}`);
+  return response;
 }
 async function handleClaudeCountTokensInner(
   req: Request,
@@ -1956,7 +1959,11 @@ async function handleClaudeCountTokensInner(
       const passed = await anthropicNativePassthrough(req, config, { model, provider: "anthropic-native", surface: "claude" }, undefined, raw, "/v1/messages/count_tokens");
       // AGE-7846: as the exact count, a refused count (401/403/404) on the caller's own credential keeps the local estimate
       // below; the pool's exact count is skipped, so no other account is tried.
-      if (process.env.OPENCODEX_AGENTRADAR !== "1" || !(await import("./agentradar-count-tokens")).countFallbackStatus(passed.status, false)) return passed;
+      if (process.env.OPENCODEX_AGENTRADAR !== "1") return passed;
+      const counts = await import("./agentradar-count-tokens");
+      const fellBack = counts.countFallbackStatus(passed.status, false);
+      counts.logCountTokensUpstream(passed.status, false, fellBack, "passthrough");
+      if (!fellBack) return passed;
       await passed.body?.cancel().catch(() => {});
       passthroughRefused = true;
     }
