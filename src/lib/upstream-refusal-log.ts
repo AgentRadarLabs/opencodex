@@ -8,8 +8,9 @@ import { sanitizeLogMetadataString } from "./redact";
  *
  * The line carries only the HTTP status, the provider and model ids, the `type` / `code` / `param`
  * of the provider's JSON error envelope, a fixed error `class`, the recognized `anthropic-beta` flag
- * names, the retry count the request told the provider (`x-stainless-retry-count`, digits only: a client
- * resend shows as 1 or more) and the outgoing body size. It never carries the envelope's `message`, a
+ * names, the retry count the request told the provider (`x-stainless-retry-count`, digits only: 1 or more
+ * proves a client resend; 0 proves nothing, as lanes that do not forward the client's headers send the
+ * gateway's own default 0) and the outgoing body size. It never carries the envelope's `message`, a
  * request or response body, any other header value, a credential or an account id: `message` is free text that providers echo
  * client content into. It is read only to be matched against {@link REFUSAL_CLASS_TABLE}, and the
  * line carries the matching row's fixed word (or `other`), never a matched substring. `type`, `code`
@@ -140,7 +141,8 @@ export interface UpstreamRefusal extends RefusalEnvelopeFields {
   betas?: string[];
   /** `anthropic-beta` values that are not on the allow-list: counted, never printed. */
   betasOther?: number;
-  /** The request's `x-stainless-retry-count` as sent upstream: up to 6 digits, `?` for any other value; absent when not sent. */
+  /** The request's `x-stainless-retry-count` as sent upstream: up to 6 digits, `?` for any other value; absent when not sent.
+   * 1 or more is a client resend; 0 can also be the gateway's own default (client-fingerprint), so it does not prove a first send. */
   sentRetry?: string;
 }
 

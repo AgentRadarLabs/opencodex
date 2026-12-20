@@ -476,6 +476,13 @@ describe("the retry count the request told the provider (AGE-8334: who resent)",
     expect(refusalLines()).toHaveLength(1);
   });
 
+  test("a Headers object and a list of pairs carry it too; a joined duplicate is only a question mark", async () => {
+    expect(await callWithRetry(new Headers({ "x-stainless-retry-count": "3" }) as unknown as Record<string, string>)).toContain(" sentRetry=3 bytes=2");
+    warnings.length = 0;
+    expect(await callWithRetry([["x-stainless-retry-count", "1"], ["x-stainless-retry-count", "2"]] as unknown as Record<string, string>))
+      .toContain(" sentRetry=? bytes=2");
+  });
+
   test("the field accepts up to 6 digits only", () => {
     expect(sentRetryField("0")).toBe("0");
     expect(sentRetryField("123456")).toBe("123456");
