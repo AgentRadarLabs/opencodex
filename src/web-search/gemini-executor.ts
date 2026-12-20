@@ -20,6 +20,8 @@ import { antigravityUserAgentForWireModel } from "../adapters/google-antigravity
 import { resolveAntigravityEffortWireModel } from "../providers/antigravity-models";
 import { getProviderRegistryEntry } from "../providers/registry";
 import { MAX_SIDECAR_RESPONSE_BYTES, type WebSearchSource } from "./parse";
+import { agentRadarKeySearch } from "../lib/agentradar-native-search";
+import { resolveProviderApiKey } from "../providers/api-key-resolve";
 import { BASE_INSTRUCTION, IMAGE_INSTRUCTION, type SidecarOutcome, type SidecarSettings } from "./executor";
 
 const CCA_FALLBACK_BASE = "https://daily-cloudcode-pa.googleapis.com";
@@ -31,10 +33,26 @@ function isRec(v: unknown): v is Record<string, unknown> {
 async function runGeminiWebSearchInHelperScope(
   query: string,
   providerName: string,
-  _provider: OcxProviderConfig,
+  provider: OcxProviderConfig,
   settings: SidecarSettings,
   abortSignal?: AbortSignal,
 ): Promise<SidecarOutcome> {
+  // AGE-8746: a step served by a company's own Gemini key searches with that key on AI Studio (its row on), on the step's model.
+  if (agentRadarKeySearch(provider) === "gemini") {
+    const key = resolveProviderApiKey(provider.apiKey);
+    if (!key) return { text: "", sources: [], error: "gemini sidecar key search is unavailable" };
+    const instruction = settings.describeImages ? BASE_INSTRUCTION + IMAGE_INSTRUCTION : BASE_INSTRUCTION;
+    return sendGroundedSearch(
+      `${provider.baseUrl.replace(/\/+$/, "")}/v1beta/models/${encodeURIComponent(settings.model)}:generateContent`,
+      { "Content-Type": "application/json", "x-goog-api-key": key },
+      {
+        systemInstruction: { parts: [{ text: instruction }] },
+        contents: [{ role: "user", parts: [{ text: query }] }],
+        tools: [{ google_search: {} }],
+      },
+      settings, abortSignal, "gemini-key-web-search-sidecar",
+    );
+  }
   let token: string;
   let project: string | undefined;
   try {
@@ -65,23 +83,40 @@ async function runGeminiWebSearchInHelperScope(
       ...(thinkingLevel ? { generationConfig: { thinkingConfig: { thinkingLevel } } } : {}),
     },
   };
+  return sendGroundedSearch(
+    `${base}/v1internal:generateContent`,
+    {
+      "Content-Type": "application/json",
+      "Authorization": `Bearer ${token}`,
+      "User-Agent": antigravityUserAgentForWireModel(wireModelId),
+    },
+    envelope,
+    settings, abortSignal, "gemini-web-search-sidecar",
+  );
+}
+
+/** One grounded generateContent send and its bounded read; the Antigravity envelope and an AI Studio key share it. */
+async function sendGroundedSearch(
+  url: string,
+  headers: Record<string, string>,
+  body: unknown,
+  settings: SidecarSettings,
+  abortSignal: AbortSignal | undefined,
+  label: string,
+): Promise<SidecarOutcome> {
   const linkedSignal = signalWithTimeout(settings.timeoutMs, abortSignal);
   const sidecarExit = sidecarEnter("web-search");
   const t0 = Date.now();
   try {
     const res = await fetchWithResetRetry(
-      recovery => fetch(`${base}/v1internal:generateContent`, applyUpstreamRecoveryInit({
+      recovery => fetch(url, applyUpstreamRecoveryInit({
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": `Bearer ${token}`,
-          "User-Agent": antigravityUserAgentForWireModel(wireModelId),
-        },
-        body: JSON.stringify(envelope),
+        headers,
+        body: JSON.stringify(body),
         signal: linkedSignal.signal,
         redirect: "manual",
       }, recovery)),
-      { replaySafe: true, abortSignal: linkedSignal.signal, label: "gemini-web-search-sidecar" },
+      { replaySafe: true, abortSignal: linkedSignal.signal, label },
     );
     const detachBodyGuard = cancelBodyOnAbort(res.body, linkedSignal.signal);
     try {

@@ -1,5 +1,7 @@
 import { runOutsideTurnReplay } from "../lib/turn-replay-gate";
 import { resolveAnthropicHelperSnapshot, fetchAnthropicHelper, anthropicHelperMessagesUrl } from "../sidecar/anthropic-binding";
+import { agentRadarKeySearch } from "../lib/agentradar-native-search";
+import { resolveProviderApiKey } from "../providers/api-key-resolve";
 import { isAnthropicInstanceId } from "../providers/anthropic-instance-id";
 import type { OAuthAccessSnapshot } from "../oauth";
 import type { OcxConfig, OcxProviderConfig } from "../types";
@@ -264,8 +266,14 @@ async function runAnthropicWebSearchInHelperScope(
   let token: string;
   let snapshot: OAuthAccessSnapshot | undefined;
   const capturedTarget = provider.baseUrl;
+  // AGE-8746: a step served by a company's own Anthropic key searches with that key at Anthropic's own address (its row on).
+  const ownKey = agentRadarKeySearch(provider) === "anthropic";
   try {
-    if (config && isAnthropicInstanceId(providerName)) {
+    if (ownKey) {
+      const key = resolveProviderApiKey(provider.apiKey);
+      if (!key) return { text: "", sources: [], error: "anthropic sidecar key search is unavailable" };
+      token = key;
+    } else if (config && isAnthropicInstanceId(providerName)) {
       snapshot = await resolveAnthropicHelperSnapshot(config, providerName, settings.model);
       token = snapshot.accessToken;
     } else {
@@ -274,7 +282,12 @@ async function runAnthropicWebSearchInHelperScope(
   } catch (e) {
     return { text: "", sources: [], error: `anthropic sidecar auth failed: ${publicOAuthAuthenticationErrorMessage(e)}` };
   }
-  const headers: Record<string, string> = {
+  const headers: Record<string, string> = ownKey ? {
+    "Content-Type": "application/json",
+    "anthropic-version": "2023-06-01",
+    "Accept": "text/event-stream",
+    "x-api-key": token,
+  } : {
     "Content-Type": "application/json",
     "anthropic-version": "2023-06-01",
     "Accept": "text/event-stream",
@@ -294,8 +307,8 @@ async function runAnthropicWebSearchInHelperScope(
     // Sonnet 5 defaults to adaptive thinking when omitted; keep the sidecar fast/cheap (audit F2).
     // The per-family off switch (disabled, between_tools or a low effort) lives in the model contract.
     ...sidecarThinkingOff(settings.model),
-    // OAuth fingerprint requires the Claude Code identity as the FIRST system block (audit F6/anthropic.ts).
-    system: [
+    // OAuth fingerprint requires the Claude Code identity as the FIRST system block (audit F6/anthropic.ts); an API key needs none.
+    system: ownKey ? [{ type: "text", text: instruction }] : [
       { type: "text", text: CLAUDE_CODE_SYSTEM_INSTRUCTION },
       { type: "text", text: instruction },
     ],

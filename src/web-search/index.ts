@@ -8,6 +8,7 @@ import type { DataPlaneAdmission } from "../server/auth-cors";
 import type { ResolvedOpenAiForwardSidecar } from "../providers/openai-sidecar";
 import { resolveSidecarAuth, resolveAnthropicHelperInstance, withAnthropicHelperRefusal } from "../sidecar/auth";
 import { validateXaiSearchOptions, type XaiSearchOptions } from "./xai-executor";
+import { agentRadarKeySearch } from "../lib/agentradar-native-search";
 import type { OcxWebSearchSidecarConfig } from "../types";
 import { DEFAULT_STALL_TIMEOUT_SEC, providerConnectTimeoutMs, providerStallTimeoutSec } from "../stall-timeout";
 import { buildWebSearchTool, extractHostedWebSearch, WEB_SEARCH_TOOL_NAME } from "./synthetic-tool";
@@ -132,9 +133,12 @@ export function shouldResolveOpenAiWebSearchSidecar(
   config: OcxConfig,
   parsed: OcxParsedRequest,
   isPassthrough: boolean,
+  routedProvider?: OcxProviderConfig,
 ): boolean {
   if (!parsed._webSearch || isPassthrough) return false;
   if (!toolChoiceToolPredicate(parsed.options.toolChoice)(buildWebSearchTool())) return false;
+  // AGE-8746: a step that searches on its own key never reads a ChatGPT login for its search.
+  if (routedProvider && agentRadarKeySearch(routedProvider)) return false;
   const cfg = config.webSearchSidecar ?? {};
   return cfg.enabled !== false && resolveSidecarBackend(cfg.backend) === "openai";
 }
@@ -171,12 +175,15 @@ export function planWebSearch(
   // Shared auth state (#2188): presence only — backend PREFERENCE stays with
   // resolveSidecarBackend's explicit-or-openai contract.
   const backend = resolveSidecarBackend(cfg.backend);
+  // AGE-8746: on AgentRadar a step served by a company's own Anthropic or Gemini key searches on that key when its row is
+  // switched on (src/lib/agentradar-native-search.ts); no other account's login is read for it.
+  const keyRow = agentRadarKeySearch(provider);
   // Only the anthropic backend can be refused; an unavailable selected pool means no plan, so the
   // main request takes the normal path instead of failing or borrowing another pool.
-  const auth = withAnthropicHelperRefusal("web-search", () => resolveSidecarAuth(config, resolveAnthropicHelperInstance(config,
+  const auth = keyRow ? undefined : withAnthropicHelperRefusal("web-search", () => resolveSidecarAuth(config, resolveAnthropicHelperInstance(config,
     { backendFamily: backend, anthropicInstance: cfg.anthropicInstance, parentProviderName: options.providerName })));
-  if (!auth) return undefined;
-  const anthropicSidecar = auth.isAnthropicAuth && auth.anthropicProviderName && auth.anthropicProvider
+  if (!keyRow && !auth) return undefined;
+  const anthropicSidecar = auth?.isAnthropicAuth && auth.anthropicProviderName && auth.anthropicProvider
     ? { providerName: auth.anthropicProviderName, provider: auth.anthropicProvider, config }
     : undefined;
   const maxSearches = cfg.maxSearchesPerTurn ?? DEFAULT_MAX_SEARCHES;
@@ -191,6 +198,23 @@ export function planWebSearch(
   const describeImages = requiresVisionPreprocessing(config, provider, modelId, options.providerName);
   const reasoning = cfg.reasoning ?? DEFAULT_SIDECAR_REASONING;
   const streamRoutedModelOutput = cfg.streamRoutedModelOutput === true;
+
+  // The keyed search runs on the step's own key and model: the model is one the key already serves, and the global sidecar
+  // model, X search, Exa key and Anthropic instance (set for other backends) never apply.
+  if (keyRow) {
+    const keyed = { providerName: options.providerName ?? keyRow, provider };
+    const common = {
+      hostedTool: parsed._webSearch,
+      settings: { model: modelId, reasoning, timeoutMs, describeImages },
+      maxSearches,
+      routedModelStallTimeoutMs,
+      stallTimeoutSec,
+      streamRoutedModelOutput,
+    };
+    return keyRow === "anthropic"
+      ? { backend: "anthropic", anthropicSidecar: { ...keyed, config }, ...common }
+      : { backend: "gemini", geminiSidecar: keyed, ...common };
+  }
 
   // Anthropic backend authenticates with the STORED credential — no forward provider or ChatGPT login gate.
   // resolveSidecarBackend only returns "anthropic" when it was explicitly configured OR a usable credential
