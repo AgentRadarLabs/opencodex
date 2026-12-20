@@ -197,7 +197,7 @@ const GEMINI_DIRECT_WIRE_RENAMES: Record<string, string> = {
   "gemini-3.6-flash": "gemini-3.6-flash-tiered",
 };
 
-function resolveDirectGeminiWireModelId(modelId: string, applyRenames: boolean): string {
+export function resolveDirectGeminiWireModelId(modelId: string, applyRenames: boolean): string {
   if (!applyRenames) return modelId;
   return Object.hasOwn(GEMINI_DIRECT_WIRE_RENAMES, modelId)
     ? GEMINI_DIRECT_WIRE_RENAMES[modelId]!

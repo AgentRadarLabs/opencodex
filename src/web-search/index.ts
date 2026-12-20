@@ -8,6 +8,7 @@ import type { DataPlaneAdmission } from "../server/auth-cors";
 import type { ResolvedOpenAiForwardSidecar } from "../providers/openai-sidecar";
 import { resolveSidecarAuth, resolveAnthropicHelperInstance, withAnthropicHelperRefusal } from "../sidecar/auth";
 import { validateXaiSearchOptions, type XaiSearchOptions } from "./xai-executor";
+import { agentRadarKeySearch } from "../lib/agentradar-native-search";
 import type { OcxWebSearchSidecarConfig } from "../types";
 import { DEFAULT_STALL_TIMEOUT_SEC, providerConnectTimeoutMs, providerStallTimeoutSec } from "../stall-timeout";
 import { buildWebSearchTool, extractHostedWebSearch, WEB_SEARCH_TOOL_NAME } from "./synthetic-tool";
@@ -145,7 +146,32 @@ export function shouldResolveOpenAiWebSearchSidecar(
  * (native gpt already searches server-side), a forward provider exists, the sidecar isn't disabled,
  * and the caller forwarded ChatGPT auth. Returns undefined otherwise (request takes the normal path).
  */
-export function planWebSearch(
+export function planWebSearch(...args: Parameters<typeof planSidecarWebSearch>): SidecarPlan | undefined {
+  return onTheStepsOwnKey(planSidecarWebSearch(...args), args[3], args[0], args[4], args[6]?.providerName);
+}
+
+/**
+ * AGE-8746: on AgentRadar a search that would run on another account (a ChatGPT login, a stored Claude, Grok or Gemini sign-in) runs instead on the
+ * company's own Anthropic or Gemini key that served the step, when that key's row is switched on (src/lib/agentradar-native-search.ts).
+ * It only replaces a planned search, never adds one, so the request's lane and every byte of the main call stay as they were.
+ */
+function onTheStepsOwnKey(plan: SidecarPlan | undefined, provider: OcxProviderConfig, config: OcxConfig, modelId: string,
+  providerName: string | undefined): SidecarPlan | undefined {
+  // Only a search on a signed-in account is replaced; an operator's own Exa key is not another account's.
+  const row = plan && plan.backend !== "exa" ? agentRadarKeySearch(provider) : undefined;
+  if (!plan || !row) return plan;
+  const { forwardSidecar: _forward, anthropicSidecar: _anthropic, xaiSidecar: _xai, geminiSidecar: _gemini, xaiSearchOptions: _x, exaConfigured: _exa,
+    settings, ...rest } = plan;
+  const keyed = { providerName: providerName ?? row, provider };
+  // Anthropic: the model the Claude helper search already uses; Gemini: the step's own model, one the key already serves.
+  const ownSettings = { model: row === "anthropic" ? DEFAULT_ANTHROPIC_SIDECAR_MODEL : modelId, reasoning: settings.reasoning, timeoutMs: settings.timeoutMs,
+    describeImages: settings.describeImages };
+  return row === "anthropic"
+    ? { ...rest, backend: "anthropic", anthropicSidecar: { ...keyed, config }, settings: ownSettings }
+    : { ...rest, backend: "gemini", geminiSidecar: keyed, settings: ownSettings };
+}
+
+function planSidecarWebSearch(
   config: OcxConfig,
   parsed: OcxParsedRequest,
   isPassthrough: boolean,

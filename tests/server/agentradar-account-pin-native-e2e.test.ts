@@ -18,7 +18,7 @@ const CLI = join(import.meta.dir, "../../src/cli/index.ts");
 const sha = (v: string) => createHash("sha256").update(v).digest("hex");
 
 // --- fake provider: records every request OCX makes; 429s the tokens in `limited`, 403s (credential denial) those in `denied`.
-type Seen = { path: string; auth: string | null; account: string | null; internal: string[]; search?: boolean; image?: boolean };
+type Seen = { path: string; auth: string | null; account: string | null; internal: string[]; search?: boolean; image?: boolean; key?: string | null; nativeSearch?: boolean };
 const seen: Seen[] = [];
 const limited = new Set<string>();
 const denied = new Set<string>();
@@ -41,7 +41,8 @@ const fake = Bun.serve({
     // The helper's own call carries Anthropic's native search tool; the turn it serves carries OCX's web_search function.
     const search = tools.some(t => t.type === "web_search_20250305");
     if (path === "/v1/messages" || path === "/backend-api/codex/responses" || path.startsWith("/xai/") || path.startsWith("/kimi/")) {
-      seen.push({ path, auth, account: req.headers.get("chatgpt-account-id"), internal: [...req.headers.keys()].filter(k => k.startsWith("x-agentradar-")), search, image: body.includes('"type":"image"') });
+      seen.push({ path, auth, account: req.headers.get("chatgpt-account-id"), internal: [...req.headers.keys()].filter(k => k.startsWith("x-agentradar-")), search, image: body.includes('"type":"image"'),
+        key: req.headers.get("x-api-key"), nativeSearch: path === "/backend-api/codex/responses" && body.includes('"type":"web_search"') });
     }
     if (path === "/v1/messages") {
       if (auth && limited.has(auth)) return rateLimited(retryAfter);
@@ -86,7 +87,7 @@ const codexCred = (n: number) => ({ credential: { accessToken: `cat${n}`, refres
 const homes: string[] = [];
 
 // One OCX process on its own home. Every non-loopback fetch (the Codex, Grok and Kimi backends) goes to the fake.
-async function startOcx(auth: object, config: object) {
+async function startOcx(auth: object, config: object, env: Record<string, string> = {}) {
   const home = mkdtempSync(join(tmpdir(), "ocx-ar-pin-native-"));
   homes.push(home);
   mkdirSync(`${home}/.codex`, { mode: 0o700 });
@@ -106,7 +107,7 @@ globalThis.fetch = ((input: any, init?: any) => {
 `);
   const admin = `ocx_admin_${crypto.randomUUID()}${crypto.randomUUID()}`;
   const proc = Bun.spawn([process.execPath, "--preload", `${home}/fake-net.ts`, CLI, "start", "--port", String(port)], {
-    env: { ...process.env, OPENCODEX_HOME: home, HOME: home, OPENCODEX_ADMIN_AUTH_TOKEN: admin, OPENCODEX_AGENTRADAR: "1" }, stdout: "ignore", stderr: "pipe",
+    env: { ...process.env, OPENCODEX_HOME: home, HOME: home, OPENCODEX_ADMIN_AUTH_TOKEN: admin, OPENCODEX_AGENTRADAR: "1", ...env }, stdout: "ignore", stderr: "pipe",
   });
   const ocx = { proc, home, admin, base: `http://127.0.0.1:${port}`, log: "" };
   (async () => { for await (const chunk of proc.stderr) ocx.log += new TextDecoder().decode(chunk); })();
@@ -236,7 +237,11 @@ test("an AgentRadar account pin serves exactly its own stored account (pin.check
     assert.ok(r.upstream.some(s => s.search), `no search helper call: ${JSON.stringify(r.upstream)}`);
     assert.ok(r.upstream.filter(s => !s.search).length >= 2, `turn did not resume after the search: ${JSON.stringify(r.upstream)}`);
     assert.deepEqual([...new Set(tokens(r, "/v1/messages"))], ["Bearer atA"], JSON.stringify(r.upstream));
-    // Grok and Codex have no helper that can run on their pin: still refused.
+    // AGE-8746: a ChatGPT (Codex) pin's web search rides in its own request to the pinned account; no helper, no other account.
+    r = await call(ocx, "/v1/chat/completions", { model: "openai/gpt-5.5", messages: [{ role: "user", content: "search" }], tools: [{ type: "web_search" }] }, pin("codex", "acct1"));
+    assert.equal(r.status, 200, r.text);
+    assert.deepEqual(r.upstream.map(s => [s.path, s.auth, s.account, s.nativeSearch]), [["/backend-api/codex/responses", "Bearer cat1", "cga1", true]]);
+    // Grok has no helper that can run on its pin unless switched on: still refused.
     r = await call(ocx, "/v1/chat/completions", { model: "xai/grok-stub", messages: [{ role: "user", content: "hi" }], tools: [{ type: "web_search" }] }, pin("grok", "gA"));
     assert.equal(r.status, 400, r.text); assert.match(r.text, /cannot use helper models/); assert.deepEqual(inference(r), []);
     assert.match(r.text, /this agent is pinned to one account/);
@@ -383,5 +388,37 @@ test("AGE-8447: a pin whose weekly window is spent is refused with that limit an
   } finally {
     ocx.proc.kill();
     weekly.clear();
+  }
+}, 120_000);
+
+test("AGE-8746: an Anthropic key step searches on that key when its row is on; off, the search is today's ChatGPT helper", async () => {
+  limited.clear(); denied.clear(); weekly.clear();
+  const setup = {
+    defaultProvider: "anthropic-apikey", activeCodexAccountId: "acct1", clientIntegrations: { codex: false },
+    providers: {
+      "anthropic-apikey": { adapter: "anthropic", baseUrl: "https://api.anthropic.com", authMode: "key", apiKey: "stored-key-sentinel-ant", models: ["claude-stub"] },
+      openai: { adapter: "openai-responses", baseUrl: "https://chatgpt.com/backend-api/codex", authMode: "forward", codexAccountMode: "pool" },
+    },
+    codexAccounts: [1, 2].map(n => ({ id: `acct${n}`, email: `c${n}@example.invalid`, isMain: false, chatgptAccountId: `cga${n}` })),
+  };
+  const search = (ocx: Ocx) => call(ocx, "/v1/messages", { model: "anthropic-apikey/claude-stub", max_tokens: 64, stream: true,
+    tools: [{ type: "web_search_20250305", name: "web_search", max_uses: 8 }], messages: [{ role: "user", content: "Search the web for the latest agentradar release notes" }] },
+  { "anthropic-version": "2023-06-01", "anthropic-beta": "claude-code-20250219", "x-api-key": "unused" });
+  for (const on of [false, true]) {
+    const ocx = await startOcx({}, setup, { OPENCODEX_AGENTRADAR_ANTHROPIC_KEY_SEARCH: on ? "1" : "0" });
+    try {
+      const r = await search(ocx);
+      assert.equal(r.status, 200, r.text);
+      const steps = r.upstream.filter(s => s.path === "/v1/messages");
+      assert.ok(steps.filter(s => !s.search).length >= 2, `turn did not resume after the search: ${JSON.stringify(r.upstream)}`);
+      assert.deepEqual([...new Set(steps.map(s => s.key))], ["stored-key-sentinel-ant"], JSON.stringify(r.upstream));
+      const helper = r.upstream.filter(s => s.search || s.path === "/backend-api/codex/responses");
+      assert.deepEqual(helper.map(s => [s.path, s.key ?? s.auth]), on
+        ? [["/v1/messages", "stored-key-sentinel-ant"]]
+        : [["/backend-api/codex/responses", helper[0]?.auth ?? "none"]], JSON.stringify(r.upstream));
+      if (!on) assert.match(String(helper[0]?.auth), /^Bearer cat[12]$/);
+    } finally {
+      ocx.proc.kill();
+    }
   }
 }, 120_000);
