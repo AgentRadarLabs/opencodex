@@ -151,13 +151,14 @@ export function planWebSearch(...args: Parameters<typeof planSidecarWebSearch>):
 }
 
 /**
- * AGE-8746: on AgentRadar a search that would run on another account (a ChatGPT login, a stored sign-in) runs instead on the
+ * AGE-8746: on AgentRadar a search that would run on another account (a ChatGPT login, a stored Claude, Grok or Gemini sign-in) runs instead on the
  * company's own Anthropic or Gemini key that served the step, when that key's row is switched on (src/lib/agentradar-native-search.ts).
  * It only replaces a planned search, never adds one, so the request's lane and every byte of the main call stay as they were.
  */
 function onTheStepsOwnKey(plan: SidecarPlan | undefined, provider: OcxProviderConfig, config: OcxConfig, modelId: string,
   providerName: string | undefined): SidecarPlan | undefined {
-  const row = plan ? agentRadarKeySearch(provider) : undefined;
+  // Only a search on a signed-in account is replaced; an operator's own Exa key is not another account's.
+  const row = plan && plan.backend !== "exa" ? agentRadarKeySearch(provider) : undefined;
   if (!plan || !row) return plan;
   const { forwardSidecar: _forward, anthropicSidecar: _anthropic, xaiSidecar: _xai, geminiSidecar: _gemini, xaiSearchOptions: _x, exaConfigured: _exa,
     settings, ...rest } = plan;
