@@ -54,10 +54,13 @@ describe("the key search table", () => {
       { ...geminiKey, googleMode: "vertex" as const },
       { ...geminiKey, baseUrl: "https://opencode.ai/zen" },
     ]) expect(agentRadarKeySearch(provider)).toBeUndefined();
-    // A saved key is a pool of one; a second key that is switched off cannot take the call either.
+    // A saved key is a pool of one: it matches while that entry is the key in use and not paused. Any second key, even a paused
+    // one, can take the call (key failover), so it never matches.
     expect(agentRadarKeySearch({ ...anthropicKey, apiKeyPool: [{ id: "k1", key: "stored-key-sentinel-ant" }] })).toBe("anthropic");
-    expect(agentRadarKeySearch({ ...anthropicKey, apiKeyPool: [{ id: "k1", key: "stored-key-sentinel-ant" },
-      { id: "k2", key: "stored-key-sentinel-ant-2", disabled: true }] })).toBe("anthropic");
+    for (const apiKeyPool of [[{ id: "k1", key: "stored-key-sentinel-ant", disabled: true }], [{ id: "k1", key: "stored-key-sentinel-ant-2" }],
+      [{ id: "k1", key: "stored-key-sentinel-ant" }, { id: "k2", key: "stored-key-sentinel-ant-2", disabled: true }]]) {
+      expect(agentRadarKeySearch({ ...anthropicKey, apiKeyPool })).toBeUndefined();
+    }
   });
 });
 
@@ -151,5 +154,9 @@ describe("the keyed search spends only that key", () => {
     expect(sent[0]!.headers.get("x-goog-api-key")).toBe("stored-key-sentinel-goog");
     expect(sent[0]!.headers.get("authorization")).toBeNull();
     expect(sent[0]!.body.tools).toEqual([{ google_search: {} }]);
+    // A current Flash goes out under the same wire id as the step's own AI Studio call.
+    const flash = await capture(() => Response.json({ candidates: [{ content: { parts: [{ text: "ok" }] } }] }),
+      () => runGeminiWebSearch("q", "google", geminiKey, settings("gemini-3.7-flash")));
+    expect(flash.sent[0]!.url).toBe("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.7-flash-tiered:generateContent");
   });
 });

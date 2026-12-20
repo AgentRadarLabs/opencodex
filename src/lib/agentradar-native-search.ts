@@ -21,11 +21,13 @@ function hostOf(baseUrl: string | undefined): string | undefined {
 
 /** The row whose switch is on for a step served by this provider's own API key, if any. Another provider that speaks the
  * same protocol (an Anthropic-compatible or Gemini-compatible address) never matches: only the provider's own address does.
- * A provider with two or more usable keys never matches either: its call may move to another key mid-turn (key failover starts at
- * two), and the search could not follow. A pool of one, which is how a saved key is stored, is that one key. */
+ * A provider with a pool of two or more keys never matches either: its call may move to another key mid-turn (key failover starts
+ * at two, paused keys included), and the search could not follow. A pool of one, which is how a saved key is stored, matches only
+ * while that one entry is the key in use and is not paused. */
 export function agentRadarKeySearch(provider: OcxProviderConfig): AgentRadarKeySearch | undefined {
-  if (process.env.OPENCODEX_AGENTRADAR !== "1" || provider.authMode !== "key" || provider.disabled === true || !provider.apiKey
-    || (provider.apiKeyPool?.filter(entry => entry.disabled !== true).length ?? 0) > 1) return undefined;
+  if (process.env.OPENCODEX_AGENTRADAR !== "1" || provider.authMode !== "key" || provider.disabled === true || !provider.apiKey) return undefined;
+  const pool = provider.apiKeyPool ?? [];
+  if (pool.length > 1 || (pool.length === 1 && (pool[0]!.disabled === true || pool[0]!.key !== provider.apiKey))) return undefined;
   const host = hostOf(provider.baseUrl);
   for (const [row, entry] of Object.entries(AGENTRADAR_KEY_SEARCH) as [AgentRadarKeySearch, (typeof AGENTRADAR_KEY_SEARCH)[AgentRadarKeySearch]][]) {
     if (provider.adapter !== entry.adapter || host !== entry.host || (row === "gemini" && provider.googleMode === "vertex")) continue;

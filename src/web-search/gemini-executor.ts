@@ -42,8 +42,12 @@ async function runGeminiWebSearchInHelperScope(
     const key = resolveProviderApiKey(provider.apiKey);
     if (!key) return { text: "", sources: [], error: "gemini sidecar key search is unavailable" };
     const instruction = settings.describeImages ? BASE_INSTRUCTION + IMAGE_INSTRUCTION : BASE_INSTRUCTION;
+    // Loaded only here, so the search module does not pull in the whole Gemini adapter.
+    const { resolveDirectGeminiWireModelId } = await import("../adapters/google");
     return sendGroundedSearch(
-      `${provider.baseUrl.replace(/\/+$/, "")}/v1beta/models/${encodeURIComponent(settings.model)}:generateContent`,
+      // The wire id the step's own AI Studio call uses (a current Flash is served as `-tiered`).
+      `${provider.baseUrl.replace(/\/+$/, "")}/v1beta/models/${encodeURIComponent(resolveDirectGeminiWireModelId(settings.model,
+        provider.directGeminiWireRenames !== false))}:generateContent`,
       { "Content-Type": "application/json", "x-goog-api-key": key },
       {
         systemInstruction: { parts: [{ text: instruction }] },
