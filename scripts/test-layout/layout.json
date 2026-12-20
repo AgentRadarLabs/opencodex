@@ -366,7 +366,7 @@
     "chat-native-developer-role.test.ts": "responses",
     "chat-native-reasoning-replay.test.ts": "responses",
     "chat-native-reasoning-scope.test.ts": "responses",
-    "chat-native-image-normalization.test.ts": "responses", "chat-native-mistral-content.test.ts": "responses",
+    "chat-native-image-normalization.test.ts": "responses", "chat-native-inline-audio.test.ts": "responses", "chat-native-mistral-content.test.ts": "responses",
     "chat-native-spend.test.ts": "responses",
     "chat-refusal-scope.test.ts": "responses",
     "chat-refusal.test.ts": "responses",
