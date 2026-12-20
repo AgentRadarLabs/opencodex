@@ -10,6 +10,7 @@ import type { ResponsesEffects } from "./response-effects";
 import type { ResponsesSendBudget } from "./request-send-budget";
 import { formatErrorResponse } from "../../bridge";
 import { agentRadarHelperRefusal } from "./request-sidecar-auth";
+import { agentRadarPinSearchesOnItself } from "../../lib/agentradar-account-pin";
 import { planWebSearch, buildWebSearchTool, runWithWebSearch } from "../../web-search";
 import { createRegisteredAdvisorPlan } from "./advisor-plan-slot";
 import { ADVISOR_TOOL_NAME, advisorToolAllowed, createAdvisorSidecarStep, withoutAdvisorChoice } from "./advisor-slot";
@@ -354,7 +355,7 @@ export async function executeResponsesSidecars(
   // Replayed search pairs call the synthetic web_search tool only the sidecar declares (#7269).
   if (!wsPlan && !summaryWsPlan) stripReplayedSearchPairs(parsed);
   const vidPlan = !routedCompaction ? await planVideoBridge(config, parsed, route.provider) : undefined;
-  if (options.agentRadarAccount && ((wsPlan && !(options.agentRadarAccount.provider === "claude" && wsPlan.backend === "anthropic")) || imgPlan || vidPlan)) {
+  if (options.agentRadarAccount && ((wsPlan && !agentRadarPinSearchesOnItself(options.agentRadarAccount, wsPlan.backend)) || imgPlan || vidPlan)) {
     return formatErrorResponse(400, "invalid_request_error", agentRadarHelperRefusal(options.agentRadarAccount));
   }
   // Hosted loops rebuild per iteration from spread copies; they share one per-message effort turn (#6895).

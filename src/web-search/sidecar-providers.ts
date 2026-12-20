@@ -64,8 +64,10 @@ export function findXaiSidecarProvider(config: OcxConfig): { providerName: strin
   const provider = config.providers["xai"];
   if (!provider || provider.disabled === true || provider.authMode !== "oauth") return undefined;
   const set = getAccountSet("xai");
-  const active = set?.accounts.find(account => account.id === set.activeAccountId);
-  if (active && active.needsReauth !== true && active.paused !== true) return { providerName: "xai", provider };
+  // AGE-8746: a named account (a Grok pin's) is the only one that may search; the active account is never a stand-in for it.
+  const named = config.webSearchSidecar?.xaiAccountId;
+  const account = set?.accounts.find(a => a.id === (named ?? set.activeAccountId));
+  if (account && account.needsReauth !== true && account.paused !== true) return { providerName: "xai", provider };
   return undefined;
 }
 
@@ -87,10 +89,13 @@ export function findGeminiSidecarProvider(config: OcxConfig): { providerName: st
 }
 
 /** Lift the persisted xSearch config block into executor options (absent block = web_search only). */
-export function xaiSearchOptionsFromConfig(cfg: Pick<OcxWebSearchSidecarConfig, "xSearch">): XaiSearchOptions {
+export function xaiSearchOptionsFromConfig(cfg: Pick<OcxWebSearchSidecarConfig, "xSearch" | "xaiAccountId">): XaiSearchOptions {
+  // AGE-8746: the named account rides with the options to every xAI search caller, so each one spends that account only.
+  const account = cfg.xaiAccountId ? { accountId: cfg.xaiAccountId } : {};
   const x = cfg.xSearch;
-  if (!x || x.enabled !== true) return {};
+  if (!x || x.enabled !== true) return account;
   return {
+    ...account,
     xSearch: true,
     ...(x.allowedXHandles ? { allowedXHandles: x.allowedXHandles } : {}),
     ...(x.excludedXHandles ? { excludedXHandles: x.excludedXHandles } : {}),
