@@ -29,7 +29,7 @@ describe("per-request summary line", () => {
     const line = usageLogLine(entry());
     expect(line).toBe(
       `[usage] status=200 provider="openai" model="gpt-5.6-sol" in=100 out=10 cached=40`
-      + ` key=${sha8(KEY_ID)} ms=1234 ttft=321 acct=${tag(ACCT_A)} r429=0 retry=0 fallover=0`,
+      + ` key=${sha8(KEY_ID)} ms=1234 ttft=321 acct=${tag(ACCT_A)} r429=0 retry=0 fallover=0 req="-"`,
     );
   });
 
