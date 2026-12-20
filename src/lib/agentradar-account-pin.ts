@@ -73,9 +73,11 @@ export function agentRadarGrokSearchOn(): boolean {
 export function agentRadarPinnedConfig<T extends OcxConfig>(config: T, pin: AgentRadarAccountPin): T {
   return { ...config, [ACCOUNT_PIN]: pin,
     ...(pin.provider === "claude" ? { webSearchSidecar: { ...config.webSearchSidecar, backend: "anthropic" as const, anthropicInstance: "anthropic" as const } } : {}),
-    // The search model is xAI's default, never a model configured for another backend.
+    // xAI's default search model, never one set for another backend; web search only: X search is a second paid xAI tool the
+    // ruling does not cover, so a global X search setting never rides in, nor another backend's account or key.
     ...(pin.provider === "grok" && agentRadarGrokSearchOn()
-      ? { webSearchSidecar: { ...config.webSearchSidecar, backend: "xai" as const, model: undefined, xaiAccountId: pin.accountId } } : {}) };
+      ? { webSearchSidecar: { ...config.webSearchSidecar, backend: "xai" as const, model: undefined, xSearch: undefined, exaApiKey: undefined,
+        anthropicInstance: undefined, xaiAccountId: pin.accountId } } : {}) };
 }
 
 /** Whether a pinned request's web search plan runs on the pinned account itself (Claude on Anthropic; Grok on xAI when switched on). */

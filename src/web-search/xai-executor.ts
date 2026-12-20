@@ -12,7 +12,7 @@ import { runOutsideTurnReplay } from "../lib/turn-replay-gate";
  * the caller injects a graceful tool result.
  */
 import type { OcxProviderConfig } from "../types";
-import { getValidAccessToken, getValidAccessTokenForAccount, publicOAuthAuthenticationErrorMessage } from "../oauth";
+import { getValidAccessSnapshotForAccount, getValidAccessToken, publicOAuthAuthenticationErrorMessage } from "../oauth";
 import { applyUpstreamRecoveryInit, fetchWithResetRetry } from "../lib/upstream-retry";
 import { cancelBodyOnAbort, signalWithTimeout } from "../lib/abort";
 import { readBoundedResponseBytes } from "../lib/bounded-body";
@@ -76,7 +76,10 @@ async function runXaiWebSearchInHelperScope(
   if (invalid) return { text: "", sources: [], error: `xai sidecar options invalid: ${invalid}` };
   let token: string;
   try {
-    token = options.accountId ? await getValidAccessTokenForAccount(providerName, options.accountId) : await getValidAccessToken(providerName);
+    // A named account (a Grok pin's) is spent only while usable, as the pinned answer itself is: paused or needing a sign-in fails the search.
+    token = options.accountId
+      ? (await getValidAccessSnapshotForAccount(providerName, options.accountId, { requireUsableAccount: true })).accessToken
+      : await getValidAccessToken(providerName);
   } catch (e) {
     return { text: "", sources: [], error: `xai sidecar auth failed: ${publicOAuthAuthenticationErrorMessage(e)}` };
   }

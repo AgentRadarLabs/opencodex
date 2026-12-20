@@ -10,7 +10,11 @@ import * as oauthModule from "../../../src/oauth";
 mock.module("../../../src/oauth", () => ({
   ...oauthModule,
   getValidAccessToken: async () => "test-token-xyz",
-  getValidAccessTokenForAccount: async (_provider: string, accountId: string) => `token-for-${accountId}`,
+  getValidAccessSnapshotForAccount: async (_provider: string, accountId: string, opts: { requireUsableAccount?: boolean } = {}) => {
+    if (opts.requireUsableAccount !== true) throw new Error("named account read without the usable-only check");
+    if (accountId === "gone") throw new Error("account not usable");
+    return { accessToken: `token-for-${accountId}` };
+  },
 }));
 
 import { parseXaiResponsesSSE, validateXaiSearchOptions } from "../../../src/web-search/xai-executor";
@@ -270,8 +274,14 @@ describe("Grok pin search on xAI (AGE-8746, off unless OPENCODEX_AGENTRADAR_GROK
   }));
 
   test("on: a Grok pin searches on xAI with the pinned account and xAI's default model; other pins and backends are unchanged", () => withFlag(true, () => {
-    const pinned = agentRadarPinnedConfig(config({ webSearchSidecar: { model: "gpt-mini" } }), grokPin);
-    expect(pinned.webSearchSidecar).toEqual({ backend: "xai", model: undefined, xaiAccountId: "g2" });
+    const pinned = agentRadarPinnedConfig(config({ webSearchSidecar: { model: "gpt-mini", reasoning: "low", xSearch: { enabled: true }, exaApiKey: "x" } }), grokPin);
+    expect(pinned.webSearchSidecar).toEqual({ backend: "xai", model: undefined, reasoning: "low", xSearch: undefined, exaApiKey: undefined,
+      anthropicInstance: undefined, xaiAccountId: "g2" });
+    accountSets = { xai: { accounts: [{ id: "g1" }, { id: "g2" }], activeAccountId: "g1" } };
+    const plan = planWebSearch(pinned, parsedWithWebSearch(), false, routed, "model", undefined);
+    expect(plan?.backend).toBe("xai");
+    expect(plan?.settings.model).toBe("grok-4.6");
+    expect(plan?.xaiSearchOptions).toEqual({ accountId: "g2" }); // web search only: no X search
     expect(agentRadarPinSearchesOnItself(grokPin, "xai")).toBe(true);
     expect(agentRadarPinSearchesOnItself(grokPin, "openai")).toBe(false);
     expect(agentRadarPinSearchesOnItself({ provider: "codex", accountId: "x" }, "xai")).toBe(false);
@@ -311,5 +321,9 @@ describe("Grok pin search on xAI (AGE-8746, off unless OPENCODEX_AGENTRADAR_GROK
     }
     expect(auth[0]).toBe("Bearer token-for-g2");
     expect(auth.at(-1)).toBe("Bearer test-token-xyz");
+    const { runXaiWebSearch } = await import("../../../src/web-search/xai-executor");
+    const gone = await runXaiWebSearch("q", "xai", xaiProvider, { model: "grok-4.6", reasoning: "low", timeoutMs: 5000, describeImages: false }, { accountId: "gone" });
+    expect(gone.error).toContain("xai sidecar auth failed");
+    expect(auth.length).toBe(2); // the unusable named account sent nothing, and the active account was not used in its place
   });
 });
