@@ -1951,12 +1951,18 @@ async function handleClaudeCountTokensInner(
     const resolvedModel = resolveInboundModel(model, cc);
     captureClaudeInbound("count_tokens", raw, resolvedModel, req.headers.get("anthropic-beta") ?? undefined);
     // As generation: a pinned count never takes the caller-credential passthrough.
+    let passthroughRefused = false;
     if (!agentRadarAccountPin(req.headers) && wantsNativePassthrough(req, config, requestPolicy, model, cc)) {
-      return await anthropicNativePassthrough(req, config, { model, provider: "anthropic-native", surface: "claude" }, undefined, raw, "/v1/messages/count_tokens");
+      const passed = await anthropicNativePassthrough(req, config, { model, provider: "anthropic-native", surface: "claude" }, undefined, raw, "/v1/messages/count_tokens");
+      // AGE-7846: as the exact count, a refused count (401/403/404) on the caller's own credential keeps the local estimate
+      // below; the pool's exact count is skipped, so no other account is tried.
+      if (process.env.OPENCODEX_AGENTRADAR !== "1" || !(await import("./agentradar-count-tokens")).countFallbackStatus(passed.status, false)) return passed;
+      await passed.body?.cancel().catch(() => {});
+      passthroughRefused = true;
     }
     // A thread delta would undercount; refuse it exactly as the translated Messages path does.
     if (carriesMessageThread(raw)) return messageThreadUnsupportedResponse();
-    if (process.env.OPENCODEX_AGENTRADAR === "1") {
+    if (process.env.OPENCODEX_AGENTRADAR === "1" && !passthroughRefused) {
       const exact = await (await import("./agentradar-count-tokens")).agentRadarExactCountTokens(
         req, config, cc, raw, countFastRow !== null, ingress.admission);
       if (exact) return exact;

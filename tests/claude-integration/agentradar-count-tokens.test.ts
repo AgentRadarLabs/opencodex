@@ -508,6 +508,45 @@ test("a pinned count_tokens leaves out a thinking block another account slot min
   }
 });
 
+// AGE-7846 (12-20): a refused count keeps the local estimate on the same account only; a pinned 401 still fails closed.
+async function refusedCount(status: number, pinned: boolean): Promise<{ response: Response; sends: number }> {
+  let sends = 0;
+  globalThis.fetch = async (input, init) => {
+    const request = new Request(input, init);
+    if (request.url !== "https://api.anthropic.com/v1/messages/count_tokens") throw new Error(`unexpected egress ${request.url}`);
+    sends++;
+    return Response.json({ type: "error", error: { type: "permission_error", message: "refused" } }, { status });
+  };
+  writeAccounts("acct-a", ["acct-a", "acct-b"]);
+  saveConfig(OAUTH_POOL_CONFIG);
+  const server = startServer(0);
+  try {
+    const response = await originalFetch(new URL("/v1/messages/count_tokens", server.url), {
+      method: "POST",
+      headers: { "content-type": "application/json", ...(pinned ? { "x-agentradar-account-provider": "claude", "x-agentradar-account-id": "acct-b" } : {}) },
+      body: JSON.stringify({ model: "claude-opus-5", messages: [{ role: "user", content: "count" }] }),
+    });
+    return { response: new Response(await response.arrayBuffer(), { status: response.status }), sends };
+  } finally {
+    await server.stop(true);
+  }
+}
+
+for (const [status, pinned] of [[403, true], [404, true], [403, false], [404, false], [401, false]] as const) {
+  test(`an upstream ${status} on a ${pinned ? "pinned" : "pool"} count_tokens keeps the local estimate with one send`, async () => {
+    const { response, sends } = await refusedCount(status, pinned);
+    expect(response.status).toBe(200);
+    expect((await response.json() as { input_tokens: number }).input_tokens).toBeGreaterThan(0);
+    expect(sends).toBe(1);
+  });
+}
+
+test("an upstream 401 on a pinned count_tokens is relayed: the pin fails closed", async () => {
+  const { response, sends } = await refusedCount(401, true);
+  expect(response.status).toBe(401);
+  expect(sends).toBe(1);
+});
+
 test("a pinned count_tokens on an unknown account fails closed with no send", async () => {
   let sends = 0;
   globalThis.fetch = async () => {
