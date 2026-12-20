@@ -12,7 +12,7 @@ import { runOutsideTurnReplay } from "../lib/turn-replay-gate";
  * the caller injects a graceful tool result.
  */
 import type { OcxProviderConfig } from "../types";
-import { getValidAccessToken, publicOAuthAuthenticationErrorMessage } from "../oauth";
+import { getValidAccessToken, getValidAccessTokenForAccount, publicOAuthAuthenticationErrorMessage } from "../oauth";
 import { applyUpstreamRecoveryInit, fetchWithResetRetry } from "../lib/upstream-retry";
 import { cancelBodyOnAbort, signalWithTimeout } from "../lib/abort";
 import { readBoundedResponseBytes } from "../lib/bounded-body";
@@ -25,6 +25,8 @@ import { BASE_INSTRUCTION, IMAGE_INSTRUCTION, type SidecarOutcome, type SidecarS
 const XAI_RESPONSES_ORIGIN = "https://api.x.ai";
 
 export interface XaiSearchOptions {
+  /** AGE-8746: the one stored Grok account this search may spend (a Grok pin's); unset, the active account. */
+  accountId?: string;
   /** Opt-in: add the hosted x_search tool next to web_search. */
   xSearch?: boolean;
   allowedXHandles?: string[];
@@ -74,7 +76,7 @@ async function runXaiWebSearchInHelperScope(
   if (invalid) return { text: "", sources: [], error: `xai sidecar options invalid: ${invalid}` };
   let token: string;
   try {
-    token = await getValidAccessToken(providerName);
+    token = options.accountId ? await getValidAccessTokenForAccount(providerName, options.accountId) : await getValidAccessToken(providerName);
   } catch (e) {
     return { text: "", sources: [], error: `xai sidecar auth failed: ${publicOAuthAuthenticationErrorMessage(e)}` };
   }

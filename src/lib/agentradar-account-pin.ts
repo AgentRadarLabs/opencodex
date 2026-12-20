@@ -61,9 +61,26 @@ export function agentRadarPin(config: OcxConfig): AgentRadarAccountPin | undefin
   return (config as PinnedConfig)[ACCOUNT_PIN];
 }
 
+/**
+ * AGE-8746 (Lobster's ruling 12-20 on Vadym's «Why can't we use Grok search for Grok model?»): a Grok pin's web search runs on xAI's
+ * own search, on the pinned Grok account only. xAI bills $5 per 1,000 searches, a cost Vadym has not agreed to, so it is off unless
+ * OPENCODEX_AGENTRADAR_GROK_SEARCH=1; off, a Grok pin's search is refused as before.
+ */
+export function agentRadarGrokSearchOn(): boolean {
+  return process.env.OPENCODEX_AGENTRADAR_GROK_SEARCH === "1";
+}
+
 export function agentRadarPinnedConfig<T extends OcxConfig>(config: T, pin: AgentRadarAccountPin): T {
   return { ...config, [ACCOUNT_PIN]: pin,
-    ...(pin.provider === "claude" ? { webSearchSidecar: { ...config.webSearchSidecar, backend: "anthropic" as const, anthropicInstance: "anthropic" as const } } : {}) };
+    ...(pin.provider === "claude" ? { webSearchSidecar: { ...config.webSearchSidecar, backend: "anthropic" as const, anthropicInstance: "anthropic" as const } } : {}),
+    // The search model is xAI's default, never a model configured for another backend.
+    ...(pin.provider === "grok" && agentRadarGrokSearchOn()
+      ? { webSearchSidecar: { ...config.webSearchSidecar, backend: "xai" as const, model: undefined, xaiAccountId: pin.accountId } } : {}) };
+}
+
+/** Whether a pinned request's web search plan runs on the pinned account itself (Claude on Anthropic; Grok on xAI when switched on). */
+export function agentRadarPinSearchesOnItself(pin: AgentRadarAccountPin, backend: string): boolean {
+  return (pin.provider === "claude" && backend === "anthropic") || (pin.provider === "grok" && backend === "xai" && agentRadarGrokSearchOn());
 }
 
 /** Request-local attribution only, never serialized into ordinary request logs. */

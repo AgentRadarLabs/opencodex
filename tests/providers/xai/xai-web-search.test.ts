@@ -10,6 +10,7 @@ import * as oauthModule from "../../../src/oauth";
 mock.module("../../../src/oauth", () => ({
   ...oauthModule,
   getValidAccessToken: async () => "test-token-xyz",
+  getValidAccessTokenForAccount: async (_provider: string, accountId: string) => `token-for-${accountId}`,
 }));
 
 import { parseXaiResponsesSSE, validateXaiSearchOptions } from "../../../src/web-search/xai-executor";
@@ -247,5 +248,68 @@ describe("loop dispatch: xai arm fails closed without a sidecar (review blocker)
     } finally {
       globalThis.fetch = realFetch;
     }
+  });
+});
+
+// AGE-8746: a Grok pin's search runs on xAI's own search, on the pinned account only, and only when switched on.
+import { agentRadarPinnedConfig, agentRadarPinSearchesOnItself } from "../../../src/lib/agentradar-account-pin";
+
+describe("Grok pin search on xAI (AGE-8746, off unless OPENCODEX_AGENTRADAR_GROK_SEARCH=1)", () => {
+  const grokPin = { provider: "grok" as const, accountId: "g2" };
+  const withFlag = (on: boolean, fn: () => void) => {
+    const before = process.env.OPENCODEX_AGENTRADAR_GROK_SEARCH;
+    if (on) process.env.OPENCODEX_AGENTRADAR_GROK_SEARCH = "1"; else delete process.env.OPENCODEX_AGENTRADAR_GROK_SEARCH;
+    try { fn(); } finally { if (before === undefined) delete process.env.OPENCODEX_AGENTRADAR_GROK_SEARCH; else process.env.OPENCODEX_AGENTRADAR_GROK_SEARCH = before; }
+  };
+
+  test("off: a Grok pin's config and gate are as before (its search stays refused)", () => withFlag(false, () => {
+    const base = config({ webSearchSidecar: { model: "gpt-mini" } });
+    expect(agentRadarPinnedConfig(base, grokPin).webSearchSidecar).toEqual({ model: "gpt-mini" });
+    expect(agentRadarPinSearchesOnItself(grokPin, "xai")).toBe(false);
+    expect(agentRadarPinSearchesOnItself({ provider: "claude", accountId: "c1" }, "anthropic")).toBe(true);
+  }));
+
+  test("on: a Grok pin searches on xAI with the pinned account and xAI's default model; other pins and backends are unchanged", () => withFlag(true, () => {
+    const pinned = agentRadarPinnedConfig(config({ webSearchSidecar: { model: "gpt-mini" } }), grokPin);
+    expect(pinned.webSearchSidecar).toEqual({ backend: "xai", model: undefined, xaiAccountId: "g2" });
+    expect(agentRadarPinSearchesOnItself(grokPin, "xai")).toBe(true);
+    expect(agentRadarPinSearchesOnItself(grokPin, "openai")).toBe(false);
+    expect(agentRadarPinSearchesOnItself({ provider: "codex", accountId: "x" }, "xai")).toBe(false);
+    expect(agentRadarPinnedConfig(config(), { provider: "codex", accountId: "x" }).webSearchSidecar).toBeUndefined();
+  }));
+
+  test("a named account is the only one that may search: missing, paused or needing a sign-in means no plan, never the active account", () => {
+    const named = config({ webSearchSidecar: { backend: "xai", xaiAccountId: "g2" } });
+    accountSets = { xai: { accounts: [{ id: "g1" }, { id: "g2" }], activeAccountId: "g1" } };
+    expect(findXaiSidecarProvider(named)?.providerName).toBe("xai");
+    accountSets = { xai: { accounts: [{ id: "g1" }], activeAccountId: "g1" } };
+    expect(findXaiSidecarProvider(named)).toBeUndefined();
+    accountSets = { xai: { accounts: [{ id: "g1" }, { id: "g2", paused: true }], activeAccountId: "g1" } };
+    expect(findXaiSidecarProvider(named)).toBeUndefined();
+    accountSets = { xai: { accounts: [{ id: "g1" }, { id: "g2", needsReauth: true }], activeAccountId: "g1" } };
+    expect(findXaiSidecarProvider(named)).toBeUndefined();
+    expect(planWebSearch(named, parsedWithWebSearch(), false, routed, "model", undefined)).toBeUndefined();
+    accountSets = { xai: { accounts: [{ id: "g1" }, { id: "g2" }], activeAccountId: "g1" } };
+    expect(planWebSearch(named, parsedWithWebSearch(), false, routed, "model", undefined)?.xaiSearchOptions).toEqual({ accountId: "g2" });
+  });
+
+  test("the named account rides with the search options, and the search spends that account's credential", async () => {
+    expect(xaiSearchOptionsFromConfig({ xaiAccountId: "g2" })).toEqual({ accountId: "g2" });
+    expect(xaiSearchOptionsFromConfig({ xaiAccountId: "g2", xSearch: { enabled: true } })).toEqual({ accountId: "g2", xSearch: true });
+    const auth: string[] = [];
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      auth.push(String(new Headers(init?.headers).get("authorization")));
+      return new Response("{}", { status: 401 });
+    }) as typeof fetch;
+    try {
+      const { runXaiWebSearch } = await import("../../../src/web-search/xai-executor");
+      await runXaiWebSearch("q", "xai", xaiProvider, { model: "grok-4.6", reasoning: "low", timeoutMs: 5000, describeImages: false }, { accountId: "g2" });
+      await runXaiWebSearch("q", "xai", xaiProvider, { model: "grok-4.6", reasoning: "low", timeoutMs: 5000, describeImages: false }, {});
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    expect(auth[0]).toBe("Bearer token-for-g2");
+    expect(auth.at(-1)).toBe("Bearer test-token-xyz");
   });
 });
