@@ -20,9 +20,11 @@ function hostOf(baseUrl: string | undefined): string | undefined {
 }
 
 /** The row whose switch is on for a step served by this provider's own API key, if any. Another provider that speaks the
- * same protocol (an Anthropic-compatible or Gemini-compatible address) never matches: only the provider's own address does. */
+ * same protocol (an Anthropic-compatible or Gemini-compatible address) never matches: only the provider's own address does.
+ * A provider with a key pool never matches either: its call may move to another key mid-turn, and the search could not follow. */
 export function agentRadarKeySearch(provider: OcxProviderConfig): AgentRadarKeySearch | undefined {
-  if (process.env.OPENCODEX_AGENTRADAR !== "1" || provider.authMode !== "key" || provider.disabled === true || !provider.apiKey) return undefined;
+  if (process.env.OPENCODEX_AGENTRADAR !== "1" || provider.authMode !== "key" || provider.disabled === true || !provider.apiKey
+    || (provider.apiKeyPool?.length ?? 0) > 0) return undefined;
   const host = hostOf(provider.baseUrl);
   for (const [row, entry] of Object.entries(AGENTRADAR_KEY_SEARCH) as [AgentRadarKeySearch, (typeof AGENTRADAR_KEY_SEARCH)[AgentRadarKeySearch]][]) {
     if (provider.adapter !== entry.adapter || host !== entry.host || (row === "gemini" && provider.googleMode === "vertex")) continue;

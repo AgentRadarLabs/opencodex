@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { AGENTRADAR_KEY_SEARCH, agentRadarKeySearch } from "../../src/lib/agentradar-native-search";
-import { planWebSearch, shouldResolveOpenAiWebSearchSidecar } from "../../src/web-search";
+import { planWebSearch } from "../../src/web-search";
 import { runAnthropicWebSearch } from "../../src/web-search/anthropic-executor";
 import { runGeminiWebSearch } from "../../src/web-search/gemini-executor";
 import { parseRequest } from "../../src/responses/parser";
@@ -20,9 +20,10 @@ const setEnv = (values: Record<string, string | undefined>) => {
 const allOn = { OPENCODEX_AGENTRADAR: "1", OPENCODEX_AGENTRADAR_ANTHROPIC_KEY_SEARCH: "1", OPENCODEX_AGENTRADAR_GEMINI_KEY_SEARCH: "1" };
 afterEach(() => setEnv(saved));
 
-// Settings another backend set globally (a ChatGPT model, X search, an Exa key, an Anthropic instance) never ride into a keyed search.
+// A search another backend would run (here Exa, which needs no sign-in to plan) is the one a key row replaces; the settings set
+// for that backend (its model, X search, its key) never ride into the keyed search.
 const config = (): OcxConfig => ({ port: 10100, defaultProvider: "anthropic-apikey", providers: { "anthropic-apikey": anthropicKey, google: geminiKey },
-  webSearchSidecar: { backend: "xai", model: "gpt-mini", xSearch: { enabled: true }, exaApiKey: "payload-sentinel", anthropicInstance: "anthropic" } });
+  webSearchSidecar: { backend: "exa", model: "gpt-mini", xSearch: { enabled: true }, exaApiKey: "payload-sentinel" } });
 const parsed = () => parseRequest({ model: "m", input: "search", stream: true, tools: [{ type: "web_search" }] });
 
 describe("the key search table", () => {
@@ -39,7 +40,7 @@ describe("the key search table", () => {
     expect([agentRadarKeySearch(anthropicKey), agentRadarKeySearch(geminiKey)]).toEqual([undefined, "gemini"]);
   });
 
-  test("only the provider's own key at its own address: sign-ins, compatible addresses, Vertex, disabled or keyless rows never match", () => {
+  test("only the provider's own single key at its own address: sign-ins, compatible addresses, Vertex, key pools, disabled or keyless rows never match", () => {
     setEnv(allOn);
     for (const provider of [
       { ...anthropicKey, authMode: "oauth" as const },
@@ -47,6 +48,7 @@ describe("the key search table", () => {
       { ...anthropicKey, adapter: "openai-chat" as const },
       { ...anthropicKey, disabled: true },
       { ...anthropicKey, apiKey: undefined },
+      { ...anthropicKey, apiKeyPool: [{ id: "k2", key: "stored-key-sentinel-ant-2" }] },
       { ...geminiKey, googleMode: "vertex" as const },
       { ...geminiKey, baseUrl: "https://opencode.ai/zen" },
     ]) expect(agentRadarKeySearch(provider)).toBeUndefined();
@@ -54,31 +56,36 @@ describe("the key search table", () => {
 });
 
 describe("planWebSearch on a company key", () => {
-  test("off: the plan is today's (no ChatGPT helper here means no plan), and the ChatGPT helper is still read", () => {
+  test("off: the plan is today's, on another backend", () => {
     setEnv({ OPENCODEX_AGENTRADAR: "1" });
-    const off = { ...config(), webSearchSidecar: { model: "gpt-mini" } };
-    expect(planWebSearch(off, parsed(), false, anthropicKey, "claude-opus-5", undefined, { providerName: "anthropic-apikey" })).toBeUndefined();
-    expect(shouldResolveOpenAiWebSearchSidecar(off, parsed(), false, anthropicKey)).toBe(true);
+    const plan = planWebSearch(config(), parsed(), false, anthropicKey, "claude-opus-5", undefined, { providerName: "anthropic-apikey" });
+    expect(plan?.backend).toBe("exa");
+    expect(plan?.settings.model).toBe("gpt-mini");
   });
 
-  test("on: an Anthropic key searches on that key and the step's model; the ChatGPT helper is never read", () => {
+  test("on: an Anthropic key replaces that search with Anthropic's on the same key, on the Claude helper search model", () => {
     setEnv(allOn);
     const plan = planWebSearch(config(), parsed(), false, anthropicKey, "claude-opus-5", undefined, { providerName: "anthropic-apikey" });
     expect(plan?.backend).toBe("anthropic");
     expect(plan?.anthropicSidecar?.providerName).toBe("anthropic-apikey");
     expect(plan?.anthropicSidecar?.provider).toBe(anthropicKey);
-    expect(plan?.settings.model).toBe("claude-opus-5");
-    expect(plan?.xaiSearchOptions).toBeUndefined();
-    expect(plan?.exaConfigured).toBeUndefined();
-    expect(shouldResolveOpenAiWebSearchSidecar({ ...config(), webSearchSidecar: {} }, parsed(), false, anthropicKey)).toBe(false);
+    expect(plan?.settings.model).toBe("claude-sonnet-5");
+    expect([plan?.exaConfigured, plan?.xaiSearchOptions, plan?.forwardSidecar]).toEqual([undefined, undefined, undefined]);
   });
 
-  test("on: a Gemini key searches on that key and the step's model", () => {
+  test("on: a Gemini key replaces it with Gemini's on the same key and the step's model", () => {
     setEnv(allOn);
     const plan = planWebSearch(config(), parsed(), false, geminiKey, "gemini-3-pro", undefined, { providerName: "google" });
     expect(plan?.backend).toBe("gemini");
     expect(plan?.geminiSidecar).toEqual({ providerName: "google", provider: geminiKey });
     expect(plan?.settings.model).toBe("gemini-3-pro");
+  });
+
+  test("on: a request with no planned search gets none, so its lane and bytes are as before", () => {
+    setEnv(allOn);
+    const none = { ...config(), webSearchSidecar: { backend: "exa" as const } };
+    expect(planWebSearch(none, parsed(), false, anthropicKey, "claude-opus-5", undefined, { providerName: "anthropic-apikey" })).toBeUndefined();
+    expect(planWebSearch({ ...config(), webSearchSidecar: { enabled: false } }, parsed(), false, geminiKey, "gemini-3-pro", undefined)).toBeUndefined();
   });
 });
 
@@ -97,7 +104,7 @@ describe("the keyed search spends only that key", () => {
   test("Anthropic: x-api-key at Anthropic's address with its web_search tool; no sign-in token, beta or Claude Code identity", async () => {
     setEnv(allOn);
     const frames = [
-      { type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", content: [], model: "claude-opus-5", usage: { input_tokens: 1, output_tokens: 0 } } },
+      { type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", content: [], model: "claude-sonnet-5", usage: { input_tokens: 1, output_tokens: 0 } } },
       { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
       { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "found it" } },
       { type: "content_block_stop", index: 0 },
@@ -106,7 +113,7 @@ describe("the keyed search spends only that key", () => {
     ];
     const { outcome, sent } = await capture(
       () => new Response(frames.map(f => `event: ${f.type}\ndata: ${JSON.stringify(f)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } }),
-      () => runAnthropicWebSearch("q", "anthropic-apikey", anthropicKey, settings("claude-opus-5"), undefined, config()),
+      () => runAnthropicWebSearch("q", "anthropic-apikey", anthropicKey, settings("claude-sonnet-5"), undefined, config()),
     );
     expect(outcome.text).toContain("found it");
     expect(sent.length).toBe(1);
@@ -114,7 +121,7 @@ describe("the keyed search spends only that key", () => {
     expect(sent[0]!.headers.get("x-api-key")).toBe("stored-key-sentinel-ant");
     expect(sent[0]!.headers.get("authorization")).toBeNull();
     expect(sent[0]!.headers.get("anthropic-beta")).toBeNull();
-    expect(sent[0]!.body.model).toBe("claude-opus-5");
+    expect(sent[0]!.body.model).toBe("claude-sonnet-5");
     expect(sent[0]!.body.tools).toEqual([{ type: "web_search_20250305", name: "web_search", max_uses: expect.any(Number) }]);
     expect(sent[0]!.body.system.length).toBe(1);
   });

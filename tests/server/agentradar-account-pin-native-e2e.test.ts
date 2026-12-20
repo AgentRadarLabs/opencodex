@@ -405,7 +405,7 @@ test("AGE-8746: an Anthropic key step searches on that key when its row is on; o
     tools: [{ type: "web_search_20250305", name: "web_search", max_uses: 8 }], messages: [{ role: "user", content: "Search the web for the latest agentradar release notes" }] },
   { "anthropic-version": "2023-06-01", "anthropic-beta": "claude-code-20250219", "x-api-key": "unused" });
   for (const on of [false, true]) {
-    const ocx = await startOcx({}, setup, on ? { OPENCODEX_AGENTRADAR_ANTHROPIC_KEY_SEARCH: "1" } : {});
+    const ocx = await startOcx({}, setup, { OPENCODEX_AGENTRADAR_ANTHROPIC_KEY_SEARCH: on ? "1" : "0" });
     try {
       const r = await search(ocx);
       assert.equal(r.status, 200, r.text);

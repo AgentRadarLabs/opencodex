@@ -1229,7 +1229,7 @@ async function handleClaudeMessagesWithBudget(
     const replayConfig = buildClaudeReplayConfig(config);
     const parsed = parseRequest(internalBody);
     let openAiSidecar: import("../providers/openai-sidecar").ResolvedOpenAiForwardSidecar | undefined;
-    if (shouldResolveOpenAiWebSearchSidecar(replayConfig, parsed, false, settledRoute.provider)) {
+    if (shouldResolveOpenAiWebSearchSidecar(replayConfig, parsed, false)) {
       const { listOpenAiForwardSidecarCandidates, captureExplicitOpenAiCallerAuth, resolveFirstUsableOpenAiSidecar } = await import("../providers/openai-sidecar");
       const candidates = listOpenAiForwardSidecarCandidates(replayConfig);
       const headers = new Headers();

@@ -198,8 +198,8 @@ export async function prepareResponsesSidecarAuth(
   // the synthetic web_search is declared; it never searches (#7307).
   const needsOpenAiSearch = (!routedCompaction || preserveCompactionPrefix)
     && (transportState.adapter.runTurn
-      ? shouldResolveOpenAiWebSearchSidecar(config, parsed, isPassthrough, route.provider)
-      : (shouldResolveOpenAiWebSearchSidecar(config, parsed, isPassthrough, route.provider)
+      ? shouldResolveOpenAiWebSearchSidecar(config, parsed, isPassthrough)
+      : (shouldResolveOpenAiWebSearchSidecar(config, parsed, isPassthrough)
         || shouldResolveOpenAiPassthroughWebSearchBridge(route.provider, parsed, isPassthrough)));
   if (options.agentRadarAccount && (needsOpenAiVision || needsOpenAiSearch)) return formatErrorResponse(400, "invalid_request_error", agentRadarHelperRefusal(options.agentRadarAccount));
   if (needsOpenAiVision || needsOpenAiSearch) {

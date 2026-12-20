@@ -133,12 +133,9 @@ export function shouldResolveOpenAiWebSearchSidecar(
   config: OcxConfig,
   parsed: OcxParsedRequest,
   isPassthrough: boolean,
-  routedProvider?: OcxProviderConfig,
 ): boolean {
   if (!parsed._webSearch || isPassthrough) return false;
   if (!toolChoiceToolPredicate(parsed.options.toolChoice)(buildWebSearchTool())) return false;
-  // AGE-8746: a step that searches on its own key never reads a ChatGPT login for its search.
-  if (routedProvider && agentRadarKeySearch(routedProvider)) return false;
   const cfg = config.webSearchSidecar ?? {};
   return cfg.enabled !== false && resolveSidecarBackend(cfg.backend) === "openai";
 }
@@ -149,7 +146,31 @@ export function shouldResolveOpenAiWebSearchSidecar(
  * (native gpt already searches server-side), a forward provider exists, the sidecar isn't disabled,
  * and the caller forwarded ChatGPT auth. Returns undefined otherwise (request takes the normal path).
  */
-export function planWebSearch(
+export function planWebSearch(...args: Parameters<typeof planSidecarWebSearch>): SidecarPlan | undefined {
+  return onTheStepsOwnKey(planSidecarWebSearch(...args), args[3], args[0], args[4], args[6]?.providerName);
+}
+
+/**
+ * AGE-8746: on AgentRadar a search that would run on another account (a ChatGPT login, a stored sign-in) runs instead on the
+ * company's own Anthropic or Gemini key that served the step, when that key's row is switched on (src/lib/agentradar-native-search.ts).
+ * It only replaces a planned search, never adds one, so the request's lane and every byte of the main call stay as they were.
+ */
+function onTheStepsOwnKey(plan: SidecarPlan | undefined, provider: OcxProviderConfig, config: OcxConfig, modelId: string,
+  providerName: string | undefined): SidecarPlan | undefined {
+  const row = plan ? agentRadarKeySearch(provider) : undefined;
+  if (!plan || !row) return plan;
+  const { forwardSidecar: _forward, anthropicSidecar: _anthropic, xaiSidecar: _xai, geminiSidecar: _gemini, xaiSearchOptions: _x, exaConfigured: _exa,
+    settings, ...rest } = plan;
+  const keyed = { providerName: providerName ?? row, provider };
+  // Anthropic: the model the Claude helper search already uses; Gemini: the step's own model, one the key already serves.
+  const ownSettings = { model: row === "anthropic" ? DEFAULT_ANTHROPIC_SIDECAR_MODEL : modelId, reasoning: settings.reasoning, timeoutMs: settings.timeoutMs,
+    describeImages: settings.describeImages };
+  return row === "anthropic"
+    ? { ...rest, backend: "anthropic", anthropicSidecar: { ...keyed, config }, settings: ownSettings }
+    : { ...rest, backend: "gemini", geminiSidecar: keyed, settings: ownSettings };
+}
+
+function planSidecarWebSearch(
   config: OcxConfig,
   parsed: OcxParsedRequest,
   isPassthrough: boolean,
@@ -175,15 +196,12 @@ export function planWebSearch(
   // Shared auth state (#2188): presence only — backend PREFERENCE stays with
   // resolveSidecarBackend's explicit-or-openai contract.
   const backend = resolveSidecarBackend(cfg.backend);
-  // AGE-8746: on AgentRadar a step served by a company's own Anthropic or Gemini key searches on that key when its row is
-  // switched on (src/lib/agentradar-native-search.ts); no other account's login is read for it.
-  const keyRow = agentRadarKeySearch(provider);
   // Only the anthropic backend can be refused; an unavailable selected pool means no plan, so the
   // main request takes the normal path instead of failing or borrowing another pool.
-  const auth = keyRow ? undefined : withAnthropicHelperRefusal("web-search", () => resolveSidecarAuth(config, resolveAnthropicHelperInstance(config,
+  const auth = withAnthropicHelperRefusal("web-search", () => resolveSidecarAuth(config, resolveAnthropicHelperInstance(config,
     { backendFamily: backend, anthropicInstance: cfg.anthropicInstance, parentProviderName: options.providerName })));
-  if (!keyRow && !auth) return undefined;
-  const anthropicSidecar = auth?.isAnthropicAuth && auth.anthropicProviderName && auth.anthropicProvider
+  if (!auth) return undefined;
+  const anthropicSidecar = auth.isAnthropicAuth && auth.anthropicProviderName && auth.anthropicProvider
     ? { providerName: auth.anthropicProviderName, provider: auth.anthropicProvider, config }
     : undefined;
   const maxSearches = cfg.maxSearchesPerTurn ?? DEFAULT_MAX_SEARCHES;
@@ -198,23 +216,6 @@ export function planWebSearch(
   const describeImages = requiresVisionPreprocessing(config, provider, modelId, options.providerName);
   const reasoning = cfg.reasoning ?? DEFAULT_SIDECAR_REASONING;
   const streamRoutedModelOutput = cfg.streamRoutedModelOutput === true;
-
-  // The keyed search runs on the step's own key and model: the model is one the key already serves, and the global sidecar
-  // model, X search, Exa key and Anthropic instance (set for other backends) never apply.
-  if (keyRow) {
-    const keyed = { providerName: options.providerName ?? keyRow, provider };
-    const common = {
-      hostedTool: parsed._webSearch,
-      settings: { model: modelId, reasoning, timeoutMs, describeImages },
-      maxSearches,
-      routedModelStallTimeoutMs,
-      stallTimeoutSec,
-      streamRoutedModelOutput,
-    };
-    return keyRow === "anthropic"
-      ? { backend: "anthropic", anthropicSidecar: { ...keyed, config }, ...common }
-      : { backend: "gemini", geminiSidecar: keyed, ...common };
-  }
 
   // Anthropic backend authenticates with the STORED credential — no forward provider or ChatGPT login gate.
   // resolveSidecarBackend only returns "anthropic" when it was explicitly configured OR a usable credential
