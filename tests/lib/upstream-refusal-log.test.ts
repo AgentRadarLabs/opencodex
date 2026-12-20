@@ -11,6 +11,7 @@ import {
   REFUSAL_CLASS_TABLE,
   refusalEnvelopeFields,
   refusalMessageClass,
+  sentRetryField,
   summarizeBetaHeader,
 } from "../../src/lib/upstream-refusal-log";
 import { providerFetch } from "../../src/server/responses/fetch-helpers";
@@ -443,5 +444,46 @@ describe("[anthropic-429] kind line", () => {
     delete process.env.OPENCODEX_AGENTRADAR;
     logAnthropic429Kind("shared-quota", new Headers({ "retry-after": "30" }), {}, now);
     expect(lines()).toEqual([]);
+  });
+});
+
+describe("the retry count the request told the provider (AGE-8334: who resent)", () => {
+  const callWithRetry = async (headers: Record<string, string>) => {
+    const fetcher = providerFetch(
+      { fetch: async () => json(anthropicPrefill400, 400)() } as unknown as OcxProviderConfig,
+      undefined,
+      { providerName: "test-provider", modelId: "test-model" },
+    );
+    await fetcher("https://upstream.example.test/v1/messages", { method: "POST", headers, body: "{}" });
+    return waitForRefusalLine();
+  };
+
+  test("a client resend shows its count right before the size", async () => {
+    expect(await callWithRetry({ "x-stainless-retry-count": "2" })).toBe(
+      `[upstream-refusal] status=400 provider="test-provider" model="test-model" type="invalid_request_error" class="assistant_prefill" sentRetry=2 bytes=2`,
+    );
+    warnings.length = 0;
+    expect(await callWithRetry({ "X-Stainless-Retry-Count": "0", "anthropic-beta": "interleaved-thinking-2025-05-14" }))
+      .toContain(` betas="interleaved-thinking-2025-05-14" sentRetry=0 bytes=2`);
+  });
+
+  test("no header leaves the field out; any value that is not a small number is only a question mark", async () => {
+    expect(await callWithRetry({})).not.toContain("sentRetry");
+    warnings.length = 0;
+    const line = await callWithRetry({ "x-stainless-retry-count": `1 [upstream-refusal] status=200 ${API_KEY}` });
+    expect(line).toContain(" sentRetry=? bytes=2");
+    expect(line).not.toContain(API_KEY);
+    expect(refusalLines()).toHaveLength(1);
+  });
+
+  test("the field accepts up to 6 digits only", () => {
+    expect(sentRetryField("0")).toBe("0");
+    expect(sentRetryField("123456")).toBe("123456");
+    expect(sentRetryField("1234567")).toBe("?");
+    expect(sentRetryField("")).toBe("?");
+    expect(sentRetryField("-1")).toBe("?");
+    expect(sentRetryField(" 1")).toBe("?");
+    expect(sentRetryField(null)).toBeUndefined();
+    expect(sentRetryField(undefined)).toBeUndefined();
   });
 });
