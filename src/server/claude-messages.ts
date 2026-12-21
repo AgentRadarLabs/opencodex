@@ -1955,7 +1955,9 @@ async function handleClaudeCountTokensInner(
     captureClaudeInbound("count_tokens", raw, resolvedModel, req.headers.get("anthropic-beta") ?? undefined);
     // As generation: a pinned count never takes the caller-credential passthrough.
     if (!agentRadarAccountPin(req.headers) && wantsNativePassthrough(req, config, requestPolicy, model, cc)) {
-      return await anthropicNativePassthrough(req, config, { model, provider: "anthropic-native", surface: "claude" }, undefined, raw, "/v1/messages/count_tokens");
+      // AGE-2440 (fork): the same ocxr1 thinking drop as the caller's native Messages send, so the count matches the turn it measures.
+      return await anthropicNativePassthrough(req, config, { model, provider: "anthropic-native", surface: "claude" }, undefined,
+        dropForeignAnthropicThinking(raw, undefined).body as Rec, "/v1/messages/count_tokens");
     }
     // A thread delta would undercount; refuse it exactly as the translated Messages path does.
     if (carriesMessageThread(raw)) return messageThreadUnsupportedResponse();

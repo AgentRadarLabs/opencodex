@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { handleClaudeMessages } from "../../src/server/claude-messages";
+import { handleClaudeCountTokens, handleClaudeMessages } from "../../src/server/claude-messages";
 import { nativeAnthropicProjection } from "../../src/claude/inbound";
 import { anthropicToResponsesTranslation } from "../../src/claude/inbound";
 import { responsesSseToAnthropicSse } from "../../src/claude/outbound";
@@ -356,6 +356,16 @@ describe("Claude native reasoning provenance", () => {
         expect(assistant).toBeUndefined();
         expect(JSON.stringify(wire)).not.toContain(blobOnly);
         expect(JSON.stringify(wire)).not.toContain(OCX_REASONING_PREFIX);
+        if (branch === "caller") {
+          // AGE-2440 (fork): the caller's count_tokens passthrough measures the body the caller's Messages send carries, ocxr1 blocks dropped.
+          seen.length = 0;
+          const count = await handleClaudeCountTokens(new Request("http://localhost/v1/messages/count_tokens", {
+            method: "POST", headers: { "content-type": "application/json", "x-api-key": "sk-ant-fixture" }, body: JSON.stringify(raw),
+          }), cfg);
+          await count.text();
+          expect(seen).toHaveLength(1);
+          expect(JSON.stringify(seen[0])).not.toContain(OCX_REASONING_PREFIX);
+        }
       } finally { globalThis.fetch = previousFetch; }
     }
   });
