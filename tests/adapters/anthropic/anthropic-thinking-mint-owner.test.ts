@@ -195,3 +195,47 @@ describe("expiry and bound", () => {
     expect(dropForeignAnthropicThinking(conversation(thinking("SIG-OVER")), B, now).dropped).toBe(1);
   });
 });
+
+describe("AGE-2440: the proxy's ocxr1 envelope never reaches Anthropic", () => {
+  // A turn another AI served (12-20: a Claude chat fell back to an OpenAI model after a 429) reaches Claude Code as a
+  // thinking block signed with the proxy's own `ocxr1:` envelope; Anthropic answers 400 to it on every later turn.
+  const envelope = "ocxr1:" + Buffer.from(JSON.stringify({ txt: "fallback reasoning" }), "utf-8").toString("base64");
+
+  test("an ocxr1-signed thinking block is dropped for any account, and with no account binding", () => {
+    const real = thinking("SIG-A-1");
+    rememberAnthropicThinkingMint(real, A);
+    const body = conversation(thinking(envelope, "fallback reasoning"), real);
+    for (const owner of [A, B, undefined]) {
+      const { body: out, dropped } = dropForeignAnthropicThinking(body, owner);
+      const assistant = (out.messages as Array<{ role: string; content: Array<{ type: string; signature?: string }> }>)[1]!;
+      expect(assistant.content.some(b => b.type === "thinking" && b.signature?.startsWith("ocxr1:"))).toBe(false);
+      expect(assistant.content.some(b => b.type === "text")).toBe(true);
+      // The real block follows the existing account rule: kept for A, dropped for B, kept with no binding.
+      expect(assistant.content.some(b => b.signature === "SIG-A-1")).toBe(owner !== B);
+      expect(dropped).toBe(owner === B ? 2 : 1);
+    }
+  });
+
+  test("an assistant turn holding only an ocxr1 block is removed whole", () => {
+    const body = {
+      model: "claude-opus-5",
+      messages: [
+        { role: "user", content: [{ type: "text", text: "q" }] },
+        { role: "assistant", content: [thinking(envelope)] },
+        { role: "user", content: [{ type: "text", text: "next" }] },
+      ],
+    };
+    const { body: out, dropped } = dropForeignAnthropicThinking(body, A);
+    expect(dropped).toBe(1);
+    expect((out.messages as unknown[]).length).toBe(2);
+  });
+
+  test("a conversation with no ocxr1 block and nothing foreign is returned as the same object (same bytes)", () => {
+    const real = thinking("SIG-A-2");
+    rememberAnthropicThinkingMint(real, A);
+    const body = conversation(real);
+    expect(dropForeignAnthropicThinking(body, A).body).toBe(body);
+    expect(dropForeignAnthropicThinking(body, undefined).body).toBe(body);
+  });
+});
+

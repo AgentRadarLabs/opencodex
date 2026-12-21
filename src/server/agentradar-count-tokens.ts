@@ -151,8 +151,8 @@ export async function agentRadarExactCountTokens(
       }
     }
 
-    // Count what the Messages lane would send on this account: blocks another account minted left out.
-    const countSource = () => binding ? dropForeignAnthropicThinking(raw, binding.snapshot.accountId).body : raw;
+    // Count what the Messages lane would send on this account: blocks another account minted, and ocxr1 envelopes, left out.
+    const countSource = () => dropForeignAnthropicThinking(raw, binding?.snapshot.accountId).body;
     let built: ReturnType<typeof buildAnthropicMessagesPassthroughRequest>;
     try {
       translatorBudget.chargeRetained(Buffer.byteLength(JSON.stringify(raw)), { kind: "request_copies" });
