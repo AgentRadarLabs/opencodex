@@ -92,11 +92,11 @@ test("a rejected seven-day refusal persists the spent window, so a fresh process
 
 test("AGE-8447: a pin held only by a spent weekly window names the limit and its reset, still as a 401", async () => {
   const { aId, bId } = await seed();
-  const reset = Date.UTC(2026, 11, 21, 11, 0, 0);
+  const reset = Date.UTC(2099, 11, 21, 11, 0, 0);
   const now = reset - 86_400_000;
   setCachedProviderAccountQuotaForTests("anthropic", aId, { weeklyPercent: 100, weeklyResetAt: reset, updatedAt: now });
   setCachedProviderAccountQuotaForTests("anthropic", bId, { weeklyPercent: 20, weeklyResetAt: reset, updatedAt: now });
-  const text = "The Claude account this step is pinned to has used its weekly limit; it resets at 2026-12-21 11:00 UTC. Nothing was sent. Now: wait for the reset, or ask the human who manages your company's AI order to pin you to another account.";
+  const text = "The Claude account this step is pinned to has used its weekly limit; it resets at 2099-12-21 11:00 UTC. Nothing was sent. Now: wait for the reset, or ask the human who manages your company's AI order to pin you to another account.";
   const refusal = anthropicPinnedRefusal(aId, now);
   expect(refusal).toBeInstanceOf(AgentRadarPinnedWeeklySpentError);
   expect(refusal).toBeInstanceOf(OAuthLoginRequiredError);
@@ -111,13 +111,13 @@ test("AGE-8447: a pin held only by a spent weekly window names the limit and its
   expect((await out.json() as { error: { type: string; message: string } }).error).toMatchObject({ type: "authentication_error", message: text });
   // A reset inside a minute prints the next minute, so waiting until the printed time is enough.
   setCachedProviderAccountQuotaForTests("anthropic", aId, { weeklyPercent: 100, weeklyResetAt: reset + 30_000, updatedAt: now });
-  expect(anthropicPinnedRefusal(aId, now).message).toContain("resets at 2026-12-21 11:01 UTC.");
+  expect(anthropicPinnedRefusal(aId, now).message).toContain("resets at 2099-12-21 11:01 UTC.");
   setCachedProviderAccountQuotaForTests("anthropic", aId, { weeklyPercent: 100, weeklyResetAt: reset, updatedAt: now });
 });
 
 test("AGE-8447: the weekly text needs a signed-in pin on its route; every other cause keeps the sign-in refusal", async () => {
   const { aId, bId } = await seed();
-  const reset = Date.UTC(2026, 11, 21, 11, 0, 0);
+  const reset = Date.UTC(2099, 11, 21, 11, 0, 0);
   const now = reset - 86_400_000;
   for (const id of [aId, bId]) setCachedProviderAccountQuotaForTests("anthropic", id, { weeklyPercent: 100, weeklyResetAt: reset, updatedAt: now });
   const signIn = (error: OAuthLoginRequiredError) => {
