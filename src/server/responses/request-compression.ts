@@ -21,12 +21,14 @@ export { originalUpstreamBody } from "../../lib/coded-upstream-body";
  * send itself. The cost is bounded instead: bodies above {@link MAX_COMPRESSIBLE_BODY_BYTES} are sent
  * as they are, which keeps the event-loop block to tens of milliseconds on ordinary hardware.
  *
- * AgentRadar fork: `anthropicRequestCompression: "gzip"` applies the same rule to Anthropic Messages
- * sends (`https://api.anthropic.com/v1/messages`). Anthropic accepts a gzip request body and refuses
- * br and zstd, so gzip is the only codec. Prompt text is unchanged after decoding, so the prompt
- * cache key is unchanged; only the bytes on the wire shrink.
+ * AgentRadar fork: `anthropicRequestCompression: "gzip" | "zstd"` applies the same rule to Anthropic
+ * Messages sends (`https://api.anthropic.com/v1/messages`). gzip is the proven codec; "zstd" is an
+ * opt-in probe (AGE-8743) that reuses the same encoder as `upstreamRequestCompression: "zstd"` and
+ * the same size window, headers and content-length handling. Prompt text is unchanged after
+ * decoding, so the prompt cache key is unchanged; only the bytes on the wire shrink.
  */
 export type UpstreamRequestCompression = "off" | "gzip" | "zstd";
+export type AnthropicRequestCompression = "off" | "gzip" | "zstd";
 
 /** Below this the header overhead outweighs any saving. */
 export const MIN_COMPRESSIBLE_BODY_BYTES = 1024;
@@ -46,9 +48,9 @@ export function isCanonicalAnthropicMessagesUrl(url: string): boolean {
   return CANONICAL_ANTHROPIC_MESSAGES.test(url);
 }
 
-/** Anthropic takes gzip only; anything else, including "zstd" or a malformed hand edit, means off. */
-export function resolveAnthropicRequestCompression(value: unknown): "off" | "gzip" {
-  return value === "gzip" ? "gzip" : "off";
+/** "gzip" or "zstd" when set explicitly; anything else, including a malformed hand edit, means off. */
+export function resolveAnthropicRequestCompression(value: unknown): AnthropicRequestCompression {
+  return value === "gzip" || value === "zstd" ? value : "off";
 }
 
 /** Anything other than an explicit codec, including a malformed hand edit, means off. */
@@ -70,7 +72,7 @@ export function currentUpstreamRequestCompression(): UpstreamRequestCompression 
   return resolveUpstreamRequestCompression(boundConfig?.upstreamRequestCompression);
 }
 
-export function currentAnthropicRequestCompression(): "off" | "gzip" {
+export function currentAnthropicRequestCompression(): AnthropicRequestCompression {
   return resolveAnthropicRequestCompression(boundConfig?.anthropicRequestCompression);
 }
 
@@ -120,7 +122,7 @@ export function compressUpstreamRequestBody(
     if (isCanonicalCodexResponsesUrl(target)) mode = currentUpstreamRequestCompression();
     else if (isCanonicalAnthropicMessagesUrl(target)) mode = currentAnthropicRequestCompression();
     else return null;
-  } else if (!isCanonicalCodexResponsesUrl(target) && !(mode === "gzip" && isCanonicalAnthropicMessagesUrl(target))) {
+  } else if (!isCanonicalCodexResponsesUrl(target) && !isCanonicalAnthropicMessagesUrl(target)) {
     return null;
   }
   if (mode === "off") return null;
