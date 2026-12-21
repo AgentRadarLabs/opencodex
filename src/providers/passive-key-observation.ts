@@ -167,7 +167,7 @@ export function passiveKeyPhysicalFetch(
       catch { owned = false; /* An unprovable owner cannot receive a passive observation. */ }
     }
     const wireBody = init?.body;
-    // A compressed send (anthropicRequestCompression) carries coded bytes; the model is read from the string they encode.
+    // A compressed send (anthropicRequestCompression, gzip or zstd) carries coded bytes; the model is read from the string they encode.
     const model = owned ? extractPassiveWireModel(originalUpstreamBody(wireBody)) : undefined;
     const delayed = isPassiveKeyDeferred(physicalFetch);
     const generation = isKeychainReference(snapshot._apiKeyAttempt!.reference!) ? passiveKeychainGeneration(snapshot._apiKeyAttempt!.reference!, key) : undefined;
