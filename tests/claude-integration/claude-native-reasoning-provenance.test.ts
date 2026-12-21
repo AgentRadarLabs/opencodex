@@ -350,10 +350,12 @@ describe("Claude native reasoning provenance", () => {
         expect(response.status).toBe(200);
         expect(seen).toHaveLength(1);
         const wire = seen[0]!;
+        // AGE-2440 (fork): every thinking block signed with the proxy's ocxr1 envelope is dropped before an Anthropic send
+        // (Anthropic never signed it and refuses it with a 400), so this all-ocxr1 assistant turn goes as a whole.
         const assistant = (wire.messages as Array<{ role: string; content: Array<{ signature?: string }> }>).find(message => message.role === "assistant");
-        expect(assistant?.content).toHaveLength(1);
-        expect(assistant?.content[0]?.signature).toBe(encodeReasoningEnvelope({ txt: "Visible plan." }));
+        expect(assistant).toBeUndefined();
         expect(JSON.stringify(wire)).not.toContain(blobOnly);
+        expect(JSON.stringify(wire)).not.toContain(OCX_REASONING_PREFIX);
       } finally { globalThis.fetch = previousFetch; }
     }
   });

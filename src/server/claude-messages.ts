@@ -41,6 +41,7 @@ import {
   type MessagesDirectPlan,
 } from "./messages-antigravity-direct";
 import { AnthropicRequestError, applyClassifierEffortOverride, callerCacheRetention, DesktopModelMappingUnavailableError, extractOcxEffortDirective, extractOcxRouteDirective, nativeAnthropicProjection, resolveClaudeClassifierRoute, resolveInboundModel, type ClaudeCacheKeySource } from "../claude/inbound";
+import { dropForeignAnthropicThinking } from "../adapters/anthropic/thinking-mint-owner";
 import { nativeReasoningTag, type NativeReasoningOwner } from "../responses/reasoning-replay-cache";
 import { isKnownDesktop3pModelId, resolveDesktop3pAlias } from "../claude/desktop-3p";
 import { recoverDesktop3pAliasIfNeeded } from "../claude/desktop-3p-startup";
@@ -945,6 +946,8 @@ async function handleClaudeMessagesWithBudget(
       let projectedBody: Rec;
       try {
         projectedBody = nativeAnthropicProjection(anthropicBody, translatorBudget);
+        // AGE-2440 (fork): thinking blocks still carrying an ocxr1 envelope were never signed by Anthropic; it refuses them with a 400.
+        projectedBody = dropForeignAnthropicThinking(projectedBody, undefined).body as Rec;
       } catch (err) {
         if (!isTranslatorBudgetExceededError(err)) throw err;
         if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 413, { closeReason: "non_stream" });
