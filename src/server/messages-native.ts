@@ -759,10 +759,10 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
   const buildActiveRequest = () => {
     // Exact combo replay preserves TTL-less breakpoints; an explicit operator TTL still wins.
     const wireConfig = options.sendBudget && config.cacheRetention === undefined ? { ...config, cacheRetention: "short" as const } : config;
-    // Blocks another account minted would be refused with a 400 on this one; unknown ones stay.
+    // Blocks another account minted, or the proxy's ocxr1 envelopes (another AI's turn), would be refused with a 400; unknown ones stay.
     const owner = thinkingMintOwner();
     const baseSource = auto?.body ?? body;
-    const source = owner ? dropForeignAnthropicThinking(baseSource, owner).body : baseSource;
+    const source = dropForeignAnthropicThinking(baseSource, owner).body;
     const built = buildAnthropicMessagesPassthroughRequest(activeProvider, route.modelId, source, wireConfig, {
       callerAnthropicBeta: options.callerAnthropicBeta,
       providerAccountUuid: oauthBinding?.providerAccountUuid,
