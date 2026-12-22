@@ -166,6 +166,23 @@ describe("POST /api/anthropic/reset-grants/consume", () => {
     expect(up.claims).toEqual([]);
   });
 
+  test("on an AgentRadar gateway the admin token spends, and only the admin token", async () => {
+    const before = process.env.OPENCODEX_AGENTRADAR;
+    process.env.OPENCODEX_AGENTRADAR = "1";
+    try {
+      const up = upstream();
+      expect((await consume(deps(up), undefined, "absent")).status).toBe(403);
+      expect((await consume(deps(up), undefined, "local-read-capability")).status).toBe(403);
+      expect(up.claims).toEqual([]);
+      const result = await consume(deps(up), undefined, "admin-token");
+      expect(result).toMatchObject({ status: 200, json: { code: "reset", accountId: "acct-1", grantId: GRANT, operationId: OP } });
+      expect(up.claims.length).toBe(1);
+    } finally {
+      if (before === undefined) delete process.env.OPENCODEX_AGENTRADAR;
+      else process.env.OPENCODEX_AGENTRADAR = before;
+    }
+  });
+
   test("malformed bodies are refused before any upstream call", async () => {
     const up = upstream();
     expect((await call("POST", "/api/anthropic/reset-grants/consume", deps(up), "{nope")).json.error.code).toBe("invalid_json");
