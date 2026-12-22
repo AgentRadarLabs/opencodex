@@ -182,8 +182,17 @@ async function handleRead(ctx: ManagementContext, deps: AnthropicResetGrantRoute
   return jsonResponse({ provider: deps.provider, accountId, ...status, pendingOperation, journalAvailable }, 200, ctx.req, ctx.config);
 }
 
+/**
+ * AgentRadar gateways (OPENCODEX_AGENTRADAR=1) also accept the admin token here. There the token is a random value made at each
+ * start and held only by the gateway's own front, which calls this route only for a request the AgentRadar app signed after a
+ * human confirmed the spend in the app. Everywhere else the admin token stays refused.
+ */
+function agentRadarFrontSpend(ctx: Pick<ManagementContext, "principal">): boolean {
+  return process.env.OPENCODEX_AGENTRADAR === "1" && ctx.principal === "admin-token";
+}
+
 async function handleConsume(ctx: ManagementContext, injected?: AnthropicResetGrantRouteDeps): Promise<Response> {
-  if (!hasHumanDashboardSession(ctx)) return fail(ctx, 403, "session_required");
+  if (!hasHumanDashboardSession(ctx) && !agentRadarFrontSpend(ctx)) return fail(ctx, 403, "session_required");
   let body: Record<string, unknown>;
   try {
     const parsed = await ctx.req.json() as unknown;
