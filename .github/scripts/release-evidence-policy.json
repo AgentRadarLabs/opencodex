@@ -1330,7 +1330,7 @@
     "version": 1,
     "windowsShards": 14,
     "files": {
-      ".github/workflows/ci.yml": "bb78d257261c922b494a24b08cbd1be2bc01b099",
+      ".github/workflows/ci.yml": "b5122c57646609465e031baf2df99aa205409713",
       ".github/actions/setup-project-bun/action.yml": "c306aca6a2261a6dda3ca1fed39c4711ac27afbe",
       ".github/scripts/release-evidence.cjs": "ace2b9006b2d58ef84ed0996b4e179ff4be15900",
       ".github/scripts/release-evidence.test.cjs": "9cc686390e5c37d8e693b98d049e8b505d0273cf",
