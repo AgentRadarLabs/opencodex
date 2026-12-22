@@ -1,4 +1,4 @@
-import { hasHumanDashboardSession } from "../../server/management/consent-session";
+import { hasHumanDashboardSession, isAgentRadarFrontSpend } from "../../server/management/consent-session";
 import type { ManagementContext } from "../../server/management/context";
 import { handleCodexAccountPreservation } from "./account-preservation";
 import { persistCodexAccountSelection } from "./account-selection";
@@ -523,7 +523,7 @@ async function consumeResetCreditRoute(
   req: Request, config: OcxConfig, mode: "generic" | "selected" | "confirmed",
   session: Pick<ManagementContext, "principal" | "guiSessionIssuance">,
 ): Promise<Response> {
-  if (!hasHumanDashboardSession(session)) {
+  if (!hasHumanDashboardSession(session) && !isAgentRadarFrontSpend(session)) {
     return jsonResponse({ error: { code: "session_required", message: "Spending a reset requires a dashboard session." } }, 403);
   }
   const body = (await req.json().catch(() => ({}))) as {
