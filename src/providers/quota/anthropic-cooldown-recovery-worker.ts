@@ -150,7 +150,7 @@ export async function runAnthropicCooldownRecoveryProbes(config: OcxConfig, now 
       } catch {
         // The reading stays; it is read again after the interval.
       }
-      weeklyTried.set(probe.key, now);
+      weeklyTried.set(probe.key, Math.max(now, Date.now()));
     }
   })().catch(() => {
     // Background recovery is best-effort; routing keeps the cooldown on failure.
