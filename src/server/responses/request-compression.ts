@@ -2,8 +2,10 @@ import { Buffer } from "node:buffer";
 import { constants, zstdCompressSync } from "node:zlib";
 import type { OcxConfig } from "../../types";
 import { rememberCodedUpstreamBody } from "../../lib/coded-upstream-body";
+import { isCanonicalCodexResponsesUrl } from "../../lib/canonical-codex-url";
 
 export { originalUpstreamBody } from "../../lib/coded-upstream-body";
+export { isCanonicalCodexResponsesUrl };
 
 /**
  * Opt-in compression of outbound native ChatGPT Responses HTTP request bodies (#7247).
@@ -35,13 +37,7 @@ export const MIN_COMPRESSIBLE_BODY_BYTES = 1024;
 /** Above this the synchronous compression block is no longer negligible; send identity. */
 export const MAX_COMPRESSIBLE_BODY_BYTES = 16 * 1024 * 1024;
 
-const CANONICAL_CODEX_RESPONSES = /^https:\/\/chatgpt\.com\/backend-api\/codex\/responses(?:\/compact)?$/;
 const CANONICAL_ANTHROPIC_MESSAGES = /^https:\/\/api\.anthropic\.com\/v1\/messages(?:\?beta=true)?$/;
-
-/** True for the native ChatGPT Responses and compact endpoints, the only compressed destinations. */
-export function isCanonicalCodexResponsesUrl(url: string): boolean {
-  return CANONICAL_CODEX_RESPONSES.test(url);
-}
 
 /** True for Anthropic's own Messages endpoint, the only Anthropic destination that is compressed. */
 export function isCanonicalAnthropicMessagesUrl(url: string): boolean {
