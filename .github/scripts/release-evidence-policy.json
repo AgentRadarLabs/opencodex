@@ -1322,7 +1322,7 @@
     "version": 1,
     "files": {
       ".github/workflows/service-lifecycle.yml": "87249bf4d19ce47a6eafa59703fd8e52453cc924",
-      ".github/actions/setup-project-bun/action.yml": "c306aca6a2261a6dda3ca1fed39c4711ac27afbe"
+      ".github/actions/setup-project-bun/action.yml": "cf28f6f9d4385d69784f4e3610914f6952ce789d"
     }
   },
   {
@@ -1331,7 +1331,7 @@
     "windowsShards": 14,
     "files": {
       ".github/workflows/ci.yml": "b5122c57646609465e031baf2df99aa205409713",
-      ".github/actions/setup-project-bun/action.yml": "c306aca6a2261a6dda3ca1fed39c4711ac27afbe",
+      ".github/actions/setup-project-bun/action.yml": "cf28f6f9d4385d69784f4e3610914f6952ce789d",
       ".github/scripts/release-evidence.cjs": "ace2b9006b2d58ef84ed0996b4e179ff4be15900",
       ".github/scripts/release-evidence.test.cjs": "9cc686390e5c37d8e693b98d049e8b505d0273cf",
       "scripts/ci/select-test-lane.sh": "b25836cb55f962d1ffd9e68ed00f45f8b45becc8",
