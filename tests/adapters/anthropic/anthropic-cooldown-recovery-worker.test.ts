@@ -9,9 +9,12 @@ import {
   ANTHROPIC_COOLDOWN_RECOVERY_PROBE_MAX_MS,
   ANTHROPIC_COOLDOWN_RECOVERY_PROBE_MIN_MS,
   clearAnthropicCooldownRecoveryProbeStateForTests,
+  ANTHROPIC_WEEKLY_SPENT_RECHECK_MS,
   dueAnthropicCooldownRecoveryProbes,
+  dueWeeklySpentRechecks,
   runAnthropicCooldownRecoveryProbes,
 } from "../../../src/providers/quota/anthropic-cooldown-recovery-worker";
+import { getCachedProviderAccountQuota, setCachedProviderAccountQuotaForTests } from "../../../src/providers/quota";
 
 let f: AnthropicInstanceFixture;
 beforeEach(async () => { f = await createAnthropicInstanceFixture(); await f.seed(); clearAnthropicCooldownRecoveryProbeStateForTests(); });
@@ -204,4 +207,58 @@ test("disabling an instance forgets its earned backoff", async () => {
   provider.disabled = false;
   // Same cooldown generation, but the backoff row was pruned while the instance was off.
   expect(dueAnthropicCooldownRecoveryProbes(f.config, Date.now()).map(probe => probe.accountId)).toEqual([id]);
+});
+
+// AGE-8977 (AgentRadar gateways): a cached weekly 100% holds a pinned account and nothing that is sent refreshes it,
+// so after a reset the human spent by hand the hold outlived the reset. The sweep reads such an account again.
+function spentWeek(id: string, now = Date.now()): void {
+  setCachedProviderAccountQuotaForTests("anthropic", id, { weeklyPercent: 100, weeklyResetAt: now + 3 * DAY, updatedAt: now });
+}
+function withAgentRadar(on: boolean): () => void {
+  const original = process.env.OPENCODEX_AGENTRADAR;
+  if (on) process.env.OPENCODEX_AGENTRADAR = "1"; else delete process.env.OPENCODEX_AGENTRADAR;
+  return () => { if (original === undefined) delete process.env.OPENCODEX_AGENTRADAR; else process.env.OPENCODEX_AGENTRADAR = original; };
+}
+
+test("AgentRadar: a weekly-spent reading is read again after the interval, and a reset upstream lifts it", async () => {
+  const restore = withAgentRadar(true);
+  try {
+    const id = f.ids[0];
+    const start = Date.now();
+    spentWeek(id, start);
+    const counter = usage(0, 0);
+    await runAnthropicCooldownRecoveryProbes(f.config, start + ANTHROPIC_WEEKLY_SPENT_RECHECK_MS - 60_000);
+    expect(counter.reads).toBe(0);
+    await runAnthropicCooldownRecoveryProbes(f.config, start + ANTHROPIC_WEEKLY_SPENT_RECHECK_MS + 60_000);
+    expect(counter.reads).toBe(1);
+    expect(getCachedProviderAccountQuota("anthropic", id)?.weeklyPercent).toBe(0);
+    expect(dueWeeklySpentRechecks(f.config, Date.now() + DAY)).toEqual([]);
+  } finally { restore(); }
+});
+
+test("AgentRadar: a reading still spent is read at most once per interval", async () => {
+  const restore = withAgentRadar(true);
+  try {
+    const id = f.ids[0];
+    const start = Date.now();
+    spentWeek(id, start);
+    const counter = usage(0, 100);
+    const first = start + ANTHROPIC_WEEKLY_SPENT_RECHECK_MS + 60_000;
+    await runAnthropicCooldownRecoveryProbes(f.config, first);
+    await runAnthropicCooldownRecoveryProbes(f.config, first + 60_000);
+    expect(counter.reads).toBe(1);
+    await runAnthropicCooldownRecoveryProbes(f.config, first + ANTHROPIC_WEEKLY_SPENT_RECHECK_MS + 60_000);
+    expect(counter.reads).toBe(2);
+  } finally { restore(); }
+});
+
+test("a weekly-spent reading is never read again off AgentRadar gateways", async () => {
+  const restore = withAgentRadar(false);
+  try {
+    const start = Date.now();
+    spentWeek(f.ids[0], start);
+    const counter = usage(0, 0);
+    await runAnthropicCooldownRecoveryProbes(f.config, start + 2 * ANTHROPIC_WEEKLY_SPENT_RECHECK_MS);
+    expect(counter.reads).toBe(0);
+  } finally { restore(); }
 });
