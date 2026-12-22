@@ -22,6 +22,7 @@ import { applyCommandCodeProviderSessionHeader, claudeMetadataCacheKey } from ".
 import { ANTHROPIC_OAUTH_BETA, applyClaudeToolPrefix, CLAUDE_CODE_SYSTEM_INSTRUCTION } from "../../oauth/anthropic";
 import { credentialDomainFor, opaqueStateForDestination } from "../../protocols/opaque-state";
 import type { OcxConfig, OcxProviderConfig } from "../../types";
+import { resolveProviderHeaders } from "../../providers/provider-header-resolve";
 import {
   anthropicBaseRequestHeaders,
   applyAnthropicKeyAuth,
@@ -338,10 +339,11 @@ export function buildAnthropicMessagesPassthroughRequest(
   if (oauth) applyAnthropicOAuthAuth(headers, provider.apiKey, resolvedSessionKey);
   else applyAnthropicKeyAuth(headers, provider);
   // Operator-configured provider headers apply exactly as the adapter applies them.
-  if (provider.headers) {
-    const configured = new Set(Object.keys(provider.headers).map(name => name.toLowerCase()));
+  const providerHeaders = resolveProviderHeaders(provider.headers);
+  if (Object.keys(providerHeaders).length > 0) {
+    const configured = new Set(Object.keys(providerHeaders).map(name => name.toLowerCase()));
     for (const name of Object.keys(headers)) if (configured.has(name.toLowerCase())) delete headers[name];
-    Object.assign(headers, provider.headers);
+    Object.assign(headers, providerHeaders);
   }
   applyCommandCodeProviderSessionHeader(headers, url, {
     incomingHeaders: options.incomingHeaders,
@@ -355,10 +357,10 @@ export function buildAnthropicMessagesPassthroughRequest(
       throw new Error("native OAuth serving credential was overridden by provider headers");
     }
   }
-  if (domain?.firstPartyAnthropic) applyAnthropicClientIdentity(headers, options.clientIdentity, provider.headers);
+  if (domain?.firstPartyAnthropic) applyAnthropicClientIdentity(headers, options.clientIdentity, providerHeaders);
   if (exact) {
     // .27 order: caller betas, then the operator's, then the OAuth pair.
-    const operator = Object.entries(provider.headers ?? {}).flatMap(([name, value]) => name.toLowerCase() === "anthropic-beta" ? [value] : []);
+    const operator = Object.entries(providerHeaders).flatMap(([name, value]) => name.toLowerCase() === "anthropic-beta" ? [value] : []);
     for (const name of Object.keys(headers)) if (name.toLowerCase() === "anthropic-beta") delete headers[name];
     mergeAnthropicBetaHeader(headers, [options.callerAnthropicBeta ?? "", ...operator, oauth ? ANTHROPIC_OAUTH_BETA : ""]);
     return { url, headers, body: JSON.stringify(wireBody), wireBody, droppedBetas: false, droppedBetaNames: [],
