@@ -1846,6 +1846,7 @@
     "warmup.test.ts": "codex-integration",
     "agentradar-key-search.test.ts": "web-search",
     "agentradar-raw-key-search.test.ts": "web-search",
+    "agentradar-llm-key-search.test.ts": "web-search",
     "web-search-anthropic.test.ts": "web-search",
     "devin-web-search.test.ts": "web-search",
     "web-search-recovery-kind.test.ts": "web-search",
