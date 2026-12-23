@@ -24,8 +24,8 @@ export const AGENTRADAR_KEY_SEARCH = {
   mistral: { host: "api.mistral.ai", adapter: "openai-chat", basePath: "/v1", switch: "OPENCODEX_AGENTRADAR_MISTRAL_KEY_SEARCH" },
   /** Qwen on Alibaba Model Studio pay-as-you-go (never the coding plan or a token plan): the Responses endpoint with its web_search tool.
    * The vendor's web-search page prices a call per workspace scope, not per host, so the switches follow the page's price groups:
-   * Singapore $10.00 per 1,000 calls (International scope) or $0.573411 (Global scope); Beijing $0.573411; Global scope regions $0.573411. */
-  // Singapore: the price depends on the workspace scope, which the host cannot tell: $0.573411 per 1,000 calls (Global scope) or $10.00 per 1,000 (International scope), as the vendor's web-search page states. Turn this switch on only for a company whose workspace scope is known.
+   * Singapore $10.00 per 1,000 calls (International scope) or $0.573411 (Global scope); Beijing $0.573411; Global scope regions $0.573411.
+   * The host does not tell Singapore's scope: turn that switch on only for a workspace whose scope is known. */
   qwenSingapore: { hostSuffix: ".ap-southeast-1.maas.aliyuncs.com", adapter: "openai-chat", basePath: "/compatible-mode/v1", switch: "OPENCODEX_AGENTRADAR_QWEN_SINGAPORE_KEY_SEARCH" },
   qwenBeijing: { hostSuffix: ".cn-beijing.maas.aliyuncs.com", adapter: "openai-chat", basePath: "/compatible-mode/v1", switch: "OPENCODEX_AGENTRADAR_QWEN_BEIJING_KEY_SEARCH" },
   qwenGlobal: { hostSuffix: [".us-east-1.maas.aliyuncs.com", ".eu-central-1.maas.aliyuncs.com", ".ap-northeast-1.maas.aliyuncs.com", ".cn-hongkong.maas.aliyuncs.com"],
