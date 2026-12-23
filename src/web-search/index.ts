@@ -19,6 +19,7 @@ import {
   resolveSidecarBackend,
   xaiSearchOptionsFromConfig,
   type AnthropicSidecarProvider,
+  type PlannedSearchBackend,
   type WebSearchBackendId,
 } from "./sidecar-providers";
 
@@ -28,6 +29,7 @@ export { runAnthropicWebSearch, parseAnthropicSidecarSSE } from "./anthropic-exe
 export { runXaiWebSearch, parseXaiResponsesSSE, validateXaiSearchOptions, type XaiSearchOptions } from "./xai-executor";
 export { runGeminiWebSearch, mapCcaGroundedResponse } from "./gemini-executor";
 export { runExaWebSearch, mapExaSearchResponse } from "./exa-executor";
+export { runKeyWebSearch } from "./key-search-executor";
 export {
   findAnthropicSidecarProvider,
   findGeminiSidecarProvider,
@@ -105,7 +107,7 @@ export function webSearchStallTimeoutSec(
 
 export interface SidecarPlan {
   /** Which executor runs the search. Anthropic does not require a forward provider. */
-  backend: WebSearchBackendId;
+  backend: PlannedSearchBackend;
   /** Present for the openai backend (ChatGPT forward path); undefined for anthropic. */
   forwardSidecar?: ResolvedOpenAiForwardSidecar;
   /** Present for the anthropic backend (stored-OAuth /v1/messages path); undefined for openai. */
@@ -114,6 +116,8 @@ export interface SidecarPlan {
   xaiSidecar?: { providerName: string; provider: OcxProviderConfig };
   /** Present for the gemini backend (Antigravity CCA grounding path). */
   geminiSidecar?: { providerName: string; provider: OcxProviderConfig };
+  /** Present for the internal key backend: the step's own provider, whose row picks the request (src/web-search/key-search-executor.ts). */
+  keySearchSidecar?: { providerName: string; provider: OcxProviderConfig };
   /** Opt-in x_search options for the xai backend (validated at the management layer and again in the executor). */
   xaiSearchOptions?: XaiSearchOptions;
   /** Presence marker for the exa backend — the API key itself never rides the plan. */
@@ -160,15 +164,20 @@ function onTheStepsOwnKey(plan: SidecarPlan | undefined, provider: OcxProviderCo
   // Only a search on a signed-in account is replaced; an operator's own Exa key is not another account's.
   const row = plan && plan.backend !== "exa" ? agentRadarKeySearch(provider) : undefined;
   if (!plan || !row) return plan;
-  const { forwardSidecar: _forward, anthropicSidecar: _anthropic, xaiSidecar: _xai, geminiSidecar: _gemini, xaiSearchOptions: _x, exaConfigured: _exa,
-    settings, ...rest } = plan;
+  // OpenRouter adds its own web plugin to an ":online" model: a second search on the key, so that plan stays as it was.
+  if (row === "openrouter" && modelId.endsWith(":online")) return plan;
+  const { forwardSidecar: _forward, anthropicSidecar: _anthropic, xaiSidecar: _xai, geminiSidecar: _gemini, keySearchSidecar: _key, xaiSearchOptions: _x,
+    exaConfigured: _exa, settings, ...rest } = plan;
   const keyed = { providerName: providerName ?? row, provider };
   // Anthropic: the model the Claude helper search already uses; Gemini: the step's own model, one the key already serves.
   const ownSettings = { model: row === "anthropic" ? DEFAULT_ANTHROPIC_SIDECAR_MODEL : modelId, reasoning: settings.reasoning, timeoutMs: settings.timeoutMs,
     describeImages: settings.describeImages };
-  return row === "anthropic"
-    ? { ...rest, backend: "anthropic", anthropicSidecar: { ...keyed, config }, settings: ownSettings }
-    : { ...rest, backend: "gemini", geminiSidecar: keyed, settings: ownSettings };
+  // The raw-search rows and OpenRouter run through one internal backend that dispatches by the provider's row; OpenRouter's
+  // helper chat call runs on the step's own model like Gemini's.
+  if (row === "anthropic") return { ...rest, backend: "anthropic", anthropicSidecar: { ...keyed, config }, settings: ownSettings };
+  return row === "gemini"
+    ? { ...rest, backend: "gemini", geminiSidecar: keyed, settings: ownSettings }
+    : { ...rest, backend: "key", keySearchSidecar: keyed, settings: ownSettings };
 }
 
 function planSidecarWebSearch(

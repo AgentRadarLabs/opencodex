@@ -26,7 +26,8 @@ import type { AuxiliaryModelSend } from "../lib/request-execution-budget";
 import { runXaiWebSearch, type XaiSearchOptions } from "./xai-executor";
 import { runGeminiWebSearch } from "./gemini-executor";
 import { runExaWebSearch } from "./exa-executor";
-import type { WebSearchBackendId } from "./index";
+import { runKeyWebSearch } from "./key-search-executor";
+import type { PlannedSearchBackend } from "./sidecar-providers";
 import { pacingHeaderDeadline } from "./header-deadline";
 import { redactSecretString } from "../lib/redact";
 import { recordLocalFailureDetail, type FailureDetail } from "../server/request-log-failure-detail";
@@ -395,7 +396,7 @@ export interface WebSearchLoopDeps {
    * (audit F4). The widened ids (xai/gemini/exa) cannot reach the loop yet: planWebSearch returns
    * no plan for them (inert 060 arms), and the dispatch below only branches on "anthropic".
    */
-  backend?: WebSearchBackendId;
+  backend?: PlannedSearchBackend;
   /** Required for the openai backend; unused (and typically undefined) for the anthropic backend. */
   forwardProvider?: OcxProviderConfig;
   /** Required for the anthropic backend: the stored-OAuth provider that runs web_search_20250305. */
@@ -405,6 +406,8 @@ export interface WebSearchLoopDeps {
   xaiSidecar?: { providerName: string; provider: OcxProviderConfig };
   /** Required for the gemini backend: the stored Antigravity CCA provider (L8). */
   geminiSidecar?: { providerName: string; provider: OcxProviderConfig };
+  /** Required for the internal key backend: the step's own provider, searched with its own API key. */
+  keySearchSidecar?: { providerName: string; provider: OcxProviderConfig };
   /** Required for the exa backend: the operator key, read from config at plan unpack (L9). */
   exaApiKey?: string;
   /** Opt-in x_search options for the xai backend. */
@@ -1211,6 +1214,11 @@ export async function runWithWebSearch(deps: WebSearchLoopDeps): Promise<Respons
             outcome = deps.geminiSidecar
               ? await runGeminiWebSearch(query, deps.geminiSidecar.providerName, deps.geminiSidecar.provider, settings, signal)
               : { text: "", sources: [], error: "gemini backend selected without a resolved Antigravity provider" };
+          } else if (backend === "key") {
+            // AGE-8746: the step's own API key; fail closed without its provider.
+            outcome = deps.keySearchSidecar
+              ? await runKeyWebSearch(query, deps.keySearchSidecar.provider, settings, signal)
+              : { text: "", sources: [], error: "key backend selected without a resolved provider" };
           } else if (backend === "exa") {
             // L9: non-LLM lane; key comes from the loop deps, never the plan. Fail closed.
             outcome = deps.exaApiKey

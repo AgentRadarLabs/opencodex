@@ -1,0 +1,13 @@
+{
+  "search_result": [
+    {
+      "title": "<string>",
+      "content": "<string>",
+      "link": "<string>",
+      "media": "<string>",
+      "icon": "<string>",
+      "refer": "<string>",
+      "publish_date": "<string>"
+    }
+  ]
+}

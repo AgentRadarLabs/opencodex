@@ -37,6 +37,7 @@ import type { AuxiliaryModelSend } from "../lib/request-execution-budget";
 import { runXaiWebSearch } from "./xai-executor";
 import { runGeminiWebSearch } from "./gemini-executor";
 import { runExaWebSearch } from "./exa-executor";
+import { runKeyWebSearch } from "./key-search-executor";
 import { formatWebSearchResults } from "./format-result";
 import { cloneProviderOpaqueToolCallMetadata } from "../responses/provider-opaque-metadata";
 import { redactSecretString } from "../lib/redact";
@@ -293,14 +294,23 @@ export async function* runTurnWebSearchLoop(
           return plan.geminiSidecar
             ? await runGeminiWebSearch(query, plan.geminiSidecar.providerName, plan.geminiSidecar.provider, plan.settings, signal)
             : { text: "", sources: [], error: "gemini backend selected without a resolved Antigravity provider" };
+        case "key":
+          return plan.keySearchSidecar
+            ? await runKeyWebSearch(query, plan.keySearchSidecar.provider, plan.settings, signal)
+            : { text: "", sources: [], error: "key backend selected without a resolved provider" };
         case "exa":
           return deps.exaApiKey
             ? await runExaWebSearch(query, deps.exaApiKey, plan.settings, signal)
             : { text: "", sources: [], error: "exa backend selected without an exaApiKey" };
-        default:
+        case "openai":
           return deps.forwardProvider
             ? await runWebSearch(query, plan.hostedTool, deps.forwardProvider, deps.forwardHeaders ?? new Headers(), plan.settings, signal, deps.recordSidecarOutcome, plan.forwardSidecar?.beforeDispatch)
             : { text: "", sources: [], error: "openai backend selected without a resolved forward sidecar" };
+        default: {
+          // A new backend id that is not handled above is a compile error here.
+          const unhandled: never = plan.backend;
+          return { text: "", sources: [], error: `unknown search backend ${String(unhandled)}` };
+        }
       }
     } catch (e) {
       return { text: "", sources: [], error: `sidecar failed: ${redactSecretString(e instanceof Error ? e.message : String(e))}` };

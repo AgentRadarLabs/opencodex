@@ -12,8 +12,28 @@ export const AGENTRADAR_KEY_SEARCH = {
   anthropic: { host: "api.anthropic.com", adapter: "anthropic", switch: "OPENCODEX_AGENTRADAR_ANTHROPIC_KEY_SEARCH" },
   /** Gemini's google_search grounding: $14 per 1,000 searches after the free monthly allowance. */
   gemini: { host: "generativelanguage.googleapis.com", adapter: "google", switch: "OPENCODEX_AGENTRADAR_GEMINI_KEY_SEARCH" },
+  /** Raw search APIs on the same key (src/web-search/key-search-executor.ts); a search is billed to that key by its vendor. */
+  deepseek: { host: "api.deepseek.com", adapter: "openai-chat", switch: "OPENCODEX_AGENTRADAR_DEEPSEEK_KEY_SEARCH" },
+  moonshot: { host: "api.moonshot.ai", adapter: "openai-chat", basePath: "/v1", switch: "OPENCODEX_AGENTRADAR_MOONSHOT_KEY_SEARCH" },
+  kimiCode: { host: "api.kimi.com", adapter: "openai-chat", basePath: "/coding/v1", switch: "OPENCODEX_AGENTRADAR_KIMI_CODE_KEY_SEARCH" },
+  /** Pay-as-you-go only: the coding-plan address shares the host but not the base path. */
+  zhipu: { host: "open.bigmodel.cn", adapter: "openai-chat", basePath: "/api/paas/v4", switch: "OPENCODEX_AGENTRADAR_ZHIPU_KEY_SEARCH" },
+  /** A separate chat call with OpenRouter's web plugin on the Exa engine, on the step's own model. */
+  openrouter: { host: "openrouter.ai", adapter: "openai-chat", basePath: "/api/v1", switch: "OPENCODEX_AGENTRADAR_OPENROUTER_KEY_SEARCH" },
 } as const;
+/** Rows whose search is one separate request to a raw-search or chat API (everything but the two native executors). */
+export type AgentRadarRawKeySearch = Exclude<AgentRadarKeySearch, "anthropic" | "gemini">;
+interface KeySearchRow { host: string | readonly string[]; adapter: string; switch: string; basePath?: string }
 export type AgentRadarKeySearch = keyof typeof AGENTRADAR_KEY_SEARCH;
+
+function pathOf(baseUrl: string | undefined): string | undefined {
+  try { return baseUrl ? new URL(baseUrl).pathname.replace(/\/+$/, "") : undefined; } catch { return undefined; }
+}
+
+/** The raw-search and OpenRouter rows send to https on the default port only; a plain-http or ported address never matches them. */
+function isPlainHttps(baseUrl: string | undefined): boolean {
+  try { if (!baseUrl) return false; const u = new URL(baseUrl); return u.protocol === "https:" && u.port === ""; } catch { return false; }
+}
 
 function hostOf(baseUrl: string | undefined): string | undefined {
   try { return baseUrl ? new URL(baseUrl).hostname : undefined; } catch { return undefined; }
@@ -29,8 +49,10 @@ export function agentRadarKeySearch(provider: OcxProviderConfig): AgentRadarKeyS
   const pool = provider.apiKeyPool ?? [];
   if (pool.length > 1 || (pool.length === 1 && (pool[0]!.disabled === true || pool[0]!.key !== provider.apiKey))) return undefined;
   const host = hostOf(provider.baseUrl);
-  for (const [row, entry] of Object.entries(AGENTRADAR_KEY_SEARCH) as [AgentRadarKeySearch, (typeof AGENTRADAR_KEY_SEARCH)[AgentRadarKeySearch]][]) {
-    if (provider.adapter !== entry.adapter || host !== entry.host || (row === "gemini" && provider.googleMode === "vertex")) continue;
+  for (const [row, entry] of Object.entries(AGENTRADAR_KEY_SEARCH) as [AgentRadarKeySearch, KeySearchRow][]) {
+    if (provider.adapter !== entry.adapter || !host || !([] as readonly string[]).concat(entry.host).includes(host)
+      || (entry.basePath !== undefined && pathOf(provider.baseUrl) !== entry.basePath) || (row === "gemini" && provider.googleMode === "vertex")
+      || (row !== "anthropic" && row !== "gemini" && !isPlainHttps(provider.baseUrl))) continue;
     return process.env[entry.switch] === "1" ? row : undefined;
   }
   return undefined;

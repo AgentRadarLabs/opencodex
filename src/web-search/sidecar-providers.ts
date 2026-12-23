@@ -12,6 +12,10 @@ import type { XaiSearchOptions } from "./xai-executor";
 /** Every backend id the config union admits. New ids are explicit-only and inert until their executor ships. */
 export type WebSearchBackendId = "openai" | "anthropic" | "xai" | "gemini" | "exa";
 
+/** What a plan may name: the config ids plus the internal "key" id of a search on the step's own API key (never a user setting,
+ * so the config validators and management routes, which list WebSearchBackendId only, keep refusing it). */
+export type PlannedSearchBackend = WebSearchBackendId | "key";
+
 /**
  * Precedence: explicit config wins; unset defaults to "openai" (ChatGPT forward path). The
  * anthropic backend (web_search_20250305) is only used when explicitly configured — auto-selecting
