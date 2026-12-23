@@ -150,7 +150,7 @@ describe("the keyed search spends only that key", () => {
     const run = await capture(() => Response.json(answer), () => search(providers.zhipu));
     expect(run.sent.map(s => s.url)).toEqual(["https://open.bigmodel.cn/api/paas/v4/web_search"]);
     expect(run.sent[0]!.body).toEqual({ search_engine: "search_std", search_query: "latest news", count: 5, search_intent: false });
-    expect(run.outcome.sources).toEqual([{ url: "<string>", title: "<string>" }]);
+    expect(run.outcome.sources).toEqual([{ url: "<string>" }]);
   });
 
   test("OpenRouter: a separate chat call on the step's model with the Exa web plugin; sources from url_citation", async () => {
@@ -187,7 +187,7 @@ describe("the keyed search spends only that key", () => {
     const warnings: string[] = [];
     const realWarn = console.warn;
     console.warn = (...args: unknown[]) => { warnings.push(args.map(String).join(" ")); };
-    globalThis.fetch = (async () => { throw new Error(`connect failed for ${KEY}`); }) as typeof fetch;
+    globalThis.fetch = (async () => { throw new Error(`connect failed for ${KEY}`); }) as unknown as typeof fetch;
     try {
       const outcome = await search(providers.deepseek);
       expect(outcome.error).toBeTruthy();

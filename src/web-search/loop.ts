@@ -27,7 +27,7 @@ import { runXaiWebSearch, type XaiSearchOptions } from "./xai-executor";
 import { runGeminiWebSearch } from "./gemini-executor";
 import { runExaWebSearch } from "./exa-executor";
 import { runKeyWebSearch } from "./key-search-executor";
-import type { PlannedSearchBackend } from "./index";
+import type { PlannedSearchBackend } from "./sidecar-providers";
 import { pacingHeaderDeadline } from "./header-deadline";
 import { redactSecretString } from "../lib/redact";
 import { recordLocalFailureDetail, type FailureDetail } from "../server/request-log-failure-detail";
