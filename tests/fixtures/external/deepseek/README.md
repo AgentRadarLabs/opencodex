@@ -1,0 +1,1 @@
+Source: https://api-docs.deepseek.com/guides/search/ (section "Search API", Response example), read 2026-12-23. search-response.json is that example, re-indented, values unchanged. Request shape (POST https://api.deepseek.com/v1/tools/search, Bearer key, query/count/need_content) is on the same page.
