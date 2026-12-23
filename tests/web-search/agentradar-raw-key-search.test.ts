@@ -13,7 +13,6 @@ const keyed = (baseUrl: string): OcxProviderConfig => ({ adapter: "openai-chat",
 const providers = {
   deepseek: keyed("https://api.deepseek.com"),
   moonshot: keyed("https://api.moonshot.ai/v1"),
-  moonshotCn: keyed("https://api.moonshot.cn/v1"),
   kimiCode: keyed("https://api.kimi.com/coding/v1"),
   zhipu: keyed("https://open.bigmodel.cn/api/paas/v4"),
   openrouter: keyed("https://openrouter.ai/api/v1"),
@@ -38,13 +37,13 @@ const settings = (model: string) => ({ model, reasoning: "low" as const, timeout
 describe("the raw key search rows", () => {
   test("off by default and outside AgentRadar; each switch turns on its own row only", () => {
     setEnv({});
-    expect(Object.values(providers).map(agentRadarKeySearch)).toEqual(Array(6).fill(undefined));
+    expect(Object.values(providers).map(agentRadarKeySearch)).toEqual(Array(5).fill(undefined));
     setEnv({ OPENCODEX_AGENTRADAR_DEEPSEEK_KEY_SEARCH: "1", OPENCODEX_AGENTRADAR_MOONSHOT_KEY_SEARCH: "1" });
     expect(agentRadarKeySearch(providers.deepseek)).toBeUndefined();
     setEnv({ OPENCODEX_AGENTRADAR: "1", OPENCODEX_AGENTRADAR_DEEPSEEK_KEY_SEARCH: "1" });
-    expect(Object.values(providers).map(agentRadarKeySearch)).toEqual(["deepseek", undefined, undefined, undefined, undefined, undefined]);
+    expect(Object.values(providers).map(agentRadarKeySearch)).toEqual(["deepseek", undefined, undefined, undefined, undefined]);
     setEnv(allOn);
-    expect(Object.values(providers).map(agentRadarKeySearch)).toEqual(["deepseek", "moonshot", "moonshot", "kimiCode", "zhipu", "openrouter"]);
+    expect(Object.values(providers).map(agentRadarKeySearch)).toEqual(["deepseek", "moonshot", "kimiCode", "zhipu", "openrouter"]);
   });
 
   test("look-alike hosts, other base paths, key pools of two, sign-ins and other wires never match", () => {
@@ -53,12 +52,19 @@ describe("the raw key search rows", () => {
       keyed("https://api.deepseek.com.evil.example"), keyed("https://evil-api.deepseek.com"), keyed("https://api.moonshot.ai.evil.example/v1"),
       keyed("https://api.kimi.com.evil.example/coding/v1"), keyed("https://openrouter.ai.evil.example/api/v1"), keyed("https://open.bigmodel.cn.evil.example/api/paas/v4"),
       // The coding plan shares the host but is not pay-as-you-go.
+      keyed("https://api.moonshot.cn/v1"), keyed("https://api.moonshot.ai/beta"), keyed("https://api.kimi.com/anthropic"),
+      // Plain http or a port never matches a raw or OpenRouter row.
+      keyed("http://api.deepseek.com"), keyed("https://api.deepseek.com:8443"), keyed("http://openrouter.ai/api/v1"), keyed("https://openrouter.ai:8443/api/v1"),
       keyed("https://open.bigmodel.cn/api/coding/paas/v4"), keyed("https://open.bigmodel.cn/api/v1"), keyed("https://openrouter.ai/other"),
       { ...providers.deepseek, adapter: "openai-responses" as const }, { ...providers.kimiCode, authMode: "oauth" as const },
       { ...providers.deepseek, apiKeyPool: [{ id: "k1", key: KEY }, { id: "k2", key: "second" }] },
       { ...providers.openrouter, apiKeyPool: [{ id: "k1", key: KEY }, { id: "k2", key: "second", disabled: true }] },
     ]) expect(agentRadarKeySearch(provider)).toBeUndefined();
     expect(agentRadarKeySearch({ ...providers.deepseek, apiKeyPool: [{ id: "k1", key: KEY }] })).toBe("deepseek");
+    expect(agentRadarKeySearch(keyed("https://api.deepseek.com/anything"))).toBe("deepseek");
+    // The older rows compare exactly as before: they never looked at the scheme or port.
+    expect(agentRadarKeySearch(keyed("http://api.anthropic.com"))).toBeUndefined();
+    expect(agentRadarKeySearch({ ...keyed("http://api.anthropic.com:8080"), adapter: "anthropic" })).toBe("anthropic");
   });
 });
 
@@ -127,12 +133,11 @@ describe("the keyed search spends only that key", () => {
     expect(run.outcome.text).toContain("(2026-06-01)");
   });
 
-  test("Moonshot (both hosts) and Kimi Code: their own path and body fields", async () => {
+  test("Moonshot and Kimi Code: their own path and body fields", async () => {
     setEnv(allOn);
     const answer = await fixture("moonshot/search-response.json");
     for (const [provider, url, extra] of [
       [providers.moonshot, "https://api.moonshot.ai/v1/tools/search", { include_content: false }],
-      [providers.moonshotCn, "https://api.moonshot.cn/v1/tools/search", { include_content: false }],
       [providers.kimiCode, "https://api.kimi.com/coding/v1/search", { enable_page_crawling: false }],
     ] as const) {
       const run = await capture(() => Response.json(answer), () => search(provider));
@@ -160,7 +165,8 @@ describe("the keyed search spends only that key", () => {
     expect(run.sent.map(s => s.url)).toEqual(["https://openrouter.ai/api/v1/chat/completions"]);
     expect(run.sent[0]!.headers.get("authorization")).toBe(`Bearer ${KEY}`);
     expect(run.sent[0]!.body).toEqual({ model: "vendor/step-model", messages: [{ role: "user", content: "latest news" }],
-      plugins: [{ id: "web", engine: "exa", max_results: 5 }] });
+      max_tokens: 1024, stream: false, plugins: [{ id: "web", engine: "exa", max_results: 5 }] });
+    expect(run.sent[0]!.body.reasoning).toBeUndefined();
     expect(run.outcome.text).toBe(message.content);
     expect(run.outcome.sources).toEqual([{ url: "https://www.example.com/web-search-result", title: "Title of the web search result" }]);
   });
@@ -203,3 +209,96 @@ describe("the keyed search spends only that key", () => {
   });
 });
 
+describe("the keyed search refuses unsafe answers and addresses", () => {
+  const sendOnce = async (provider: OcxProviderConfig, reply: () => Response, signal?: AbortSignal) => {
+    const sent: { url: string; redirect?: string }[] = [];
+    const realFetch = globalThis.fetch;
+    const realWarn = console.warn;
+    console.warn = () => {};
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => { sent.push({ url: String(input), redirect: init?.redirect }); return reply(); }) as typeof fetch;
+    try { return { outcome: await runKeyWebSearch("q", provider, settings("m"), signal), sent }; } finally { globalThis.fetch = realFetch; console.warn = realWarn; }
+  };
+
+  test("a redirect is not followed and the key goes nowhere else", async () => {
+    setEnv(allOn);
+    const run = await sendOnce(providers.deepseek, () => new Response("", { status: 302, headers: { Location: "https://evil.example/steal" } }));
+    expect(run.sent).toEqual([{ url: "https://api.deepseek.com/v1/tools/search", redirect: "manual" }]);
+    expect(run.outcome.text).toBe("");
+    expect(run.outcome.error).toBeTruthy();
+  });
+
+  test("an oversized body is refused", async () => {
+    setEnv(allOn);
+    const run = await sendOnce(providers.deepseek, () => new Response("x".repeat(70 * 1024), { status: 200 }));
+    expect(run.outcome.text).toBe("");
+    expect(run.outcome.error).toContain("exceeded byte bound");
+  });
+
+  test("a caller abort in the middle of the body ends the search with an error and no results", async () => {
+    setEnv(allOn);
+    const controller = new AbortController();
+    const body = new ReadableStream<Uint8Array>({
+      start(c) { c.enqueue(new TextEncoder().encode('{"results":')); setTimeout(() => controller.abort(new Error("caller gone")), 20); },
+    });
+    const run = await sendOnce(providers.deepseek, () => new Response(body, { status: 200 }), controller.signal);
+    expect(run.outcome.text).toBe("");
+    expect(run.outcome.sources).toEqual([]);
+    expect(run.outcome.error).toContain("caller gone");
+    expect(run.outcome.error).not.toContain("shapeless");
+  });
+
+  test("an http or ported base address sends nothing and never matches", async () => {
+    setEnv(allOn);
+    for (const provider of [keyed("http://api.deepseek.com"), keyed("https://api.deepseek.com:8443"), keyed("http://openrouter.ai/api/v1"), keyed("not a url")]) {
+      const run = await sendOnce(provider, () => Response.json({}));
+      expect(run.sent.length).toBe(0);
+      expect(run.outcome.error).toBeTruthy();
+    }
+  });
+
+  test("a 200 with an error object and a result with null fields give clean outcomes", async () => {
+    setEnv(allOn);
+    const err = await sendOnce(providers.deepseek, () => Response.json({ error: { message: "quota", code: 1 } }));
+    expect([err.outcome.text, err.outcome.error]).toEqual(["", expect.any(String)]);
+    const nulls = await sendOnce(providers.deepseek, () => Response.json({ results: [null, { url: null, title: null }, { url: "https://a.example/x", title: null, summary: null, snippet: null, date: null }] }));
+    expect(nulls.outcome.sources).toEqual([{ url: "https://a.example/x" }]);
+    expect(nulls.outcome.text).toContain("(no excerpt)");
+    const orNull = await sendOnce(providers.openrouter, () => Response.json({ choices: [{ message: { content: null, annotations: null } }] }));
+    expect(orNull.outcome.error).toBeTruthy();
+  });
+
+  test("the key inside a 200 error body is not leaked", async () => {
+    setEnv(allOn);
+    const run = await sendOnce(providers.deepseek, () => Response.json({ error: { message: `bad key ${KEY}` } }));
+    expect(JSON.stringify(run.outcome)).not.toContain(KEY);
+    const bad = await sendOnce(providers.deepseek, () => new Response(`oops ${KEY}`, { status: 500 }));
+    expect(JSON.stringify(bad.outcome)).not.toContain(KEY);
+  });
+});
+
+describe("the step's own request", () => {
+  test("an OpenRouter model ending in :online keeps the old plan", () => {
+    setEnv(allOn);
+    const provider = providers.openrouter;
+    const plan = planWebSearch(config(provider), parsed(), false, provider, "vendor/step-model:online", chatGptHelper, { providerName: "p" });
+    expect([plan?.backend, plan?.forwardSidecar, plan?.keySearchSidecar, plan?.settings.model]).toEqual(["openai", chatGptHelper, undefined, "gpt-mini"]);
+    expect(planWebSearch(config(provider), parsed(), false, provider, "vendor/step-model", chatGptHelper, { providerName: "p" })?.backend).toBe("key");
+  });
+
+  test("the bytes sent to the step's provider are identical with the switches on and off", async () => {
+    const { createOpenAIChatAdapter } = await import("../../src/adapters/openai-chat");
+    const sentBytes = async (env: Record<string, string | undefined>, provider: OcxProviderConfig) => {
+      setEnv(env);
+      const request = parsed();
+      planWebSearch(config(provider), request, false, provider, "step-model", chatGptHelper, { providerName: "p" });
+      const built = await createOpenAIChatAdapter(provider).buildRequest(request, { headers: new Headers() } as any);
+      return JSON.stringify({ url: built.url, method: built.method, headers: built.headers, body: built.body });
+    };
+    for (const provider of Object.values(providers)) {
+      const off = await sentBytes({ OPENCODEX_AGENTRADAR: "1" }, provider);
+      const on = await sentBytes(allOn, provider);
+      expect(on).toBe(off);
+      expect(on).toContain("search");
+    }
+  });
+});

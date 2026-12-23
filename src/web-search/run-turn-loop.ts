@@ -302,10 +302,15 @@ export async function* runTurnWebSearchLoop(
           return deps.exaApiKey
             ? await runExaWebSearch(query, deps.exaApiKey, plan.settings, signal)
             : { text: "", sources: [], error: "exa backend selected without an exaApiKey" };
-        default:
+        case "openai":
           return deps.forwardProvider
             ? await runWebSearch(query, plan.hostedTool, deps.forwardProvider, deps.forwardHeaders ?? new Headers(), plan.settings, signal, deps.recordSidecarOutcome, plan.forwardSidecar?.beforeDispatch)
             : { text: "", sources: [], error: "openai backend selected without a resolved forward sidecar" };
+        default: {
+          // A new backend id that is not handled above is a compile error here.
+          const unhandled: never = plan.backend;
+          return { text: "", sources: [], error: `unknown search backend ${String(unhandled)}` };
+        }
       }
     } catch (e) {
       return { text: "", sources: [], error: `sidecar failed: ${redactSecretString(e instanceof Error ? e.message : String(e))}` };

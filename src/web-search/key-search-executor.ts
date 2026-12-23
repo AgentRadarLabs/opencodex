@@ -99,10 +99,13 @@ async function runKeySearchInHelperScope(
   // The executor KNOWS the secret: scrub the literal value before the pattern-based redaction.
   const scrub = (s: string) => redactSecretString(s.split(key).join("[redacted-key]"));
   // The host already matched the row's own address; the path is fixed per row, never taken from the saved address.
-  const origin = `https://${new URL(provider.baseUrl).hostname}`;
+  let origin: string;
+  try { origin = `https://${new URL(provider.baseUrl).hostname}`; } catch { return { text: "", sources: [], error: "key search is unavailable" }; }
   const url = row === "openrouter" ? `${origin}/api/v1/chat/completions` : `${origin}${RAW_ROWS[row].path}`;
+  // The helper call is capped: one short answer, no stream, so a search cannot bill a long completion on the key.
   const body = row === "openrouter"
-    ? { model: settings.model, messages: [{ role: "user", content: query }], plugins: [{ id: "web", engine: "exa", max_results: RESULTS }] }
+    ? { model: settings.model, messages: [{ role: "user", content: query }], max_tokens: 1024, stream: false,
+      plugins: [{ id: "web", engine: "exa", max_results: RESULTS }] }
     : RAW_ROWS[row].body(query, settings.timeoutMs);
   const linkedSignal = signalWithTimeout(settings.timeoutMs, abortSignal);
   const sidecarExit = sidecarEnter("web-search");
@@ -120,9 +123,9 @@ async function runKeySearchInHelperScope(
       let bounded: Awaited<ReturnType<typeof readBoundedResponseBytes>> | null = null;
       try {
         bounded = await readBoundedResponseBytes(res, { maxBytes: MAX_SIDECAR_RESPONSE_BYTES, signal: linkedSignal.signal });
-      } catch {
-        const reason = linkedSignal.signal.reason;
-        if (linkedSignal.signal.aborted && reason instanceof Error && reason.name === "TimeoutError") throw reason;
+      } catch (e) {
+        // A timeout or a caller abort ends the search; any other read error falls through to the shapeless-body outcome.
+        if (linkedSignal.signal.aborted) throw linkedSignal.signal.reason instanceof Error ? linkedSignal.signal.reason : e;
       }
       if (bounded?.oversized) {
         return { text: "", sources: [], error: `${label} sidecar ${res.ok ? "response" : `HTTP ${res.status} response`} exceeded byte bound` };

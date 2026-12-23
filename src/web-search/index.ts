@@ -164,6 +164,8 @@ function onTheStepsOwnKey(plan: SidecarPlan | undefined, provider: OcxProviderCo
   // Only a search on a signed-in account is replaced; an operator's own Exa key is not another account's.
   const row = plan && plan.backend !== "exa" ? agentRadarKeySearch(provider) : undefined;
   if (!plan || !row) return plan;
+  // OpenRouter adds its own web plugin to an ":online" model: a second search on the key, so that plan stays as it was.
+  if (row === "openrouter" && modelId.endsWith(":online")) return plan;
   const { forwardSidecar: _forward, anthropicSidecar: _anthropic, xaiSidecar: _xai, geminiSidecar: _gemini, keySearchSidecar: _key, xaiSearchOptions: _x,
     exaConfigured: _exa, settings, ...rest } = plan;
   const keyed = { providerName: providerName ?? row, provider };
