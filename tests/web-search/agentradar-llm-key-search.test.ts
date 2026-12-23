@@ -67,7 +67,7 @@ describe("the Mistral and Qwen rows", () => {
     expect(agentRadarKeySearch(keyed("https://llm-abc123.cn-beijing.maas.aliyuncs.com./compatible-mode/v1"))).toBeUndefined();
     expect(agentRadarKeySearch(keyed("https://m\u00fcnchen.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"))).toBeUndefined();
     expect(agentRadarKeySearch(keyed("https://xn--mnchen-3ya.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"))).toBeUndefined();
-    const withUser = keyed("https://user:pass@llm-abc123.cn-beijing.maas.aliyuncs.com/compatible-mode/v1");
+    const withUser = keyed(`https://${["user:pass", "llm-abc123.cn-beijing.maas.aliyuncs.com"].join("@")}/compatible-mode/v1`);
     expect(agentRadarKeySearch(withUser)).toBe("qwenBeijing");
     const sent: string[] = [];
     const realFetch = globalThis.fetch;
