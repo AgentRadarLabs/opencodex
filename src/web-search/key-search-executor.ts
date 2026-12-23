@@ -10,7 +10,7 @@ import { cancelBodyOnAbort, signalWithTimeout } from "../lib/abort";
 import { readBoundedResponseBytes } from "../lib/bounded-body";
 import { sidecarEnter } from "../lib/sidecar-tracker";
 import { redactSecretString } from "../lib/redact";
-import { agentRadarKeySearch } from "../lib/agentradar-native-search";
+import { agentRadarKeySearch, type AgentRadarKeySearch } from "../lib/agentradar-native-search";
 import { resolveProviderApiKey } from "../providers/api-key-resolve";
 import type { OcxProviderConfig } from "../types";
 import { MAX_SIDECAR_RESPONSE_BYTES, type WebSearchSource } from "./parse";
@@ -138,6 +138,44 @@ export function mapQwenResponsesResponse(payload: unknown): SidecarOutcome {
   return { text, sources };
 }
 
+interface KeySearchRequest { label: string; path: string; body: Record<string, unknown>; map: (payload: unknown) => SidecarOutcome }
+
+/** The request of one row. Exhaustive over the rows that search through this executor; never throws. The helper call is capped:
+ * one short answer, no stream, so a search cannot bill a long completion on the key. */
+function requestFor(row: AgentRadarKeySearch, query: string, settings: SidecarSettings): KeySearchRequest | undefined {
+  switch (row) {
+    case "anthropic":
+    case "gemini":
+      return undefined;
+    case "openrouter":
+      return { label: "openrouter", path: "/api/v1/chat/completions", map: mapOpenRouterSearchResponse,
+        body: { model: settings.model, messages: [{ role: "user", content: query }], max_tokens: 1024, stream: false,
+          plugins: [{ id: "web", engine: "exa", max_results: RESULTS }] } };
+    case "mistral":
+      return { label: "mistral", path: "/v1/conversations", map: mapMistralConversationResponse,
+        body: { model: settings.model, inputs: query, tools: [{ type: "web_search" }], store: false, stream: false, completion_args: { max_tokens: 1024 } } };
+    case "qwenSingapore":
+    case "qwenBeijing":
+    case "qwenGlobal":
+      // 2500 is the vendor's own example cap and counts reasoning tokens; the Responses page documents no store field and no reasoning switch,
+      // so neither is sent. A cut-off answer with no message text is the ordinary "no results" outcome of the mapper.
+      return { label: "qwen", path: "/compatible-mode/v1/responses", map: mapQwenResponsesResponse,
+        body: { model: settings.model, input: query, tools: [{ type: "web_search" }], max_output_tokens: 2500 } };
+    case "deepseek":
+    case "moonshot":
+    case "kimiCode":
+    case "zhipu": {
+      const raw = RAW_ROWS[row];
+      return { label: raw.label, path: raw.path, map: payload => mapRawSearchResponse(row, payload), body: raw.body(query, settings.timeoutMs) };
+    }
+    default: {
+      const unreachable: never = row;
+      void unreachable;
+      return undefined;
+    }
+  }
+}
+
 async function runKeySearchInHelperScope(
   query: string,
   provider: OcxProviderConfig,
@@ -147,22 +185,15 @@ async function runKeySearchInHelperScope(
   const row = agentRadarKeySearch(provider);
   const key = resolveProviderApiKey(provider.apiKey);
   if (!row || row === "anthropic" || row === "gemini" || !key) return { text: "", sources: [], error: "key search is unavailable" };
-  const label = row === "openrouter" ? "openrouter" : row === "mistral" ? "mistral" : row.startsWith("qwen") ? "qwen" : RAW_ROWS[row as SearchApiRow].label;
+  const request = requestFor(row, query, settings);
+  if (!request) return { text: "", sources: [], error: "key search is unavailable" };
+  const { label, path, body, map } = request;
   // The executor KNOWS the secret: scrub the literal value before the pattern-based redaction.
   const scrub = (s: string) => redactSecretString(s.split(key).join("[redacted-key]"));
   // The host already matched the row's own address; the path is fixed per row, never taken from the saved address.
   let origin: string;
   try { origin = `https://${new URL(provider.baseUrl).hostname}`; } catch { return { text: "", sources: [], error: "key search is unavailable" }; }
-  const url = row === "openrouter" ? `${origin}/api/v1/chat/completions` : row === "mistral" ? `${origin}/v1/conversations`
-    : row.startsWith("qwen") ? `${origin}/compatible-mode/v1/responses` : `${origin}${RAW_ROWS[row as SearchApiRow].path}`;
-  // The helper call is capped: one short answer, no stream, so a search cannot bill a long completion on the key.
-  const body = row === "openrouter"
-    ? { model: settings.model, messages: [{ role: "user", content: query }], max_tokens: 1024, stream: false,
-      plugins: [{ id: "web", engine: "exa", max_results: RESULTS }] }
-    : row === "mistral"
-      ? { model: settings.model, inputs: query, tools: [{ type: "web_search" }], store: false, stream: false, completion_args: { max_tokens: 1024 } }
-      : row.startsWith("qwen") ? { model: settings.model, input: query, tools: [{ type: "web_search" }], max_output_tokens: 2500 }
-        : RAW_ROWS[row as SearchApiRow].body(query, settings.timeoutMs);
+  const url = `${origin}${path}`;
   const linkedSignal = signalWithTimeout(settings.timeoutMs, abortSignal);
   const sidecarExit = sidecarEnter("web-search");
   const t0 = Date.now();
@@ -191,8 +222,7 @@ async function runKeySearchInHelperScope(
       if (!res.ok) return { text: "", sources: [], error: `${label} sidecar HTTP ${res.status}: ${scrub(text).slice(0, 200)}` };
       let payload: unknown = null;
       try { payload = JSON.parse(text); } catch { /* the mapper owns the stable malformed-body outcome */ }
-      return row === "openrouter" ? mapOpenRouterSearchResponse(payload) : row === "mistral" ? mapMistralConversationResponse(payload)
-        : row.startsWith("qwen") ? mapQwenResponsesResponse(payload) : mapRawSearchResponse(row as SearchApiRow, payload);
+      return map(payload);
     } finally {
       detachBodyGuard();
     }

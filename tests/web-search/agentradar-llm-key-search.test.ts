@@ -12,9 +12,9 @@ const KEY = "stored-key-sentinel-llm";
 const keyed = (baseUrl: string): OcxProviderConfig => ({ adapter: "openai-chat", baseUrl, authMode: "key", apiKey: KEY });
 const providers = {
   mistral: keyed("https://api.mistral.ai/v1"),
-  qwenSingapore: keyed("https://ws1.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"),
-  qwenBeijing: keyed("https://ws1.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"),
-  qwenGlobal: keyed("https://ws1.us-east-1.maas.aliyuncs.com/compatible-mode/v1"),
+  qwenSingapore: keyed("https://llm-ws1.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"),
+  qwenBeijing: keyed("https://llm-ws1.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"),
+  qwenGlobal: keyed("https://llm-ws1.us-east-1.maas.aliyuncs.com/compatible-mode/v1"),
 };
 const ENV = ["OPENCODEX_AGENTRADAR", ...Object.values(AGENTRADAR_KEY_SEARCH).map(row => row.switch)];
 const saved = Object.fromEntries(ENV.map(name => [name, process.env[name]]));
@@ -47,9 +47,50 @@ describe("the Mistral and Qwen rows", () => {
   test("every Global-scope region matches its group, others do not", () => {
     setEnv(allOn);
     for (const region of ["us-east-1", "eu-central-1", "ap-northeast-1", "cn-hongkong"]) {
-      expect(agentRadarKeySearch(keyed(`https://abc-123.${region}.maas.aliyuncs.com/compatible-mode/v1`))).toBe("qwenGlobal");
+      expect(agentRadarKeySearch(keyed(`https://llm-abc123.${region}.maas.aliyuncs.com/compatible-mode/v1`))).toBe("qwenGlobal");
     }
-    expect(agentRadarKeySearch(keyed("https://abc.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1/"))).toBe("qwenSingapore");
+    expect(agentRadarKeySearch(keyed("https://llm-abc.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1/"))).toBe("qwenSingapore");
+  });
+
+  test("only the documented workspace label shape matches: other labels under a real suffix are refused", () => {
+    setEnv(allOn);
+    for (const region of ["ap-southeast-1", "cn-beijing", "us-east-1"]) {
+      for (const label of ["coding", "coding-intl", "token-plan", "token-plan-x", "trial", "ws1", "llm-", "llm-a-b", "xn--llm-abc", "x.llm-abc"]) {
+        expect(agentRadarKeySearch(keyed(`https://${label}.${region}.maas.aliyuncs.com/compatible-mode/v1`))).toBeUndefined();
+      }
+    }
+  });
+
+  test("upper case, trailing dot, internationalised names and user:pass@ hosts", async () => {
+    setEnv(allOn);
+    expect(agentRadarKeySearch(keyed("https://LLM-ABC123.CN-BEIJING.MAAS.ALIYUNCS.COM/compatible-mode/v1"))).toBe("qwenBeijing");
+    expect(agentRadarKeySearch(keyed("https://llm-abc123.cn-beijing.maas.aliyuncs.com./compatible-mode/v1"))).toBeUndefined();
+    expect(agentRadarKeySearch(keyed("https://m\u00fcnchen.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"))).toBeUndefined();
+    expect(agentRadarKeySearch(keyed("https://xn--mnchen-3ya.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"))).toBeUndefined();
+    const withUser = keyed("https://user:pass@llm-abc123.cn-beijing.maas.aliyuncs.com/compatible-mode/v1");
+    expect(agentRadarKeySearch(withUser)).toBe("qwenBeijing");
+    const sent: string[] = [];
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL) => { sent.push(String(input)); return Response.json({ output: [] }); }) as typeof fetch;
+    try { await runKeyWebSearch("q", withUser, settings("m")); } finally { globalThis.fetch = realFetch; }
+    expect(sent).toEqual(["https://llm-abc123.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/responses"]);
+  });
+
+  test("the Anthropic, Gemini and part-2 rows match exactly as before", () => {
+    setEnv(allOn);
+    const cases: [string, OcxProviderConfig, string | undefined][] = [
+      ["anthropic", { adapter: "anthropic", baseUrl: "https://api.anthropic.com", authMode: "key", apiKey: KEY }, "anthropic"],
+      ["gemini", { adapter: "google", baseUrl: "https://generativelanguage.googleapis.com", authMode: "key", apiKey: KEY }, "gemini"],
+      ["deepseek", keyed("https://api.deepseek.com"), "deepseek"],
+      ["moonshot", keyed("https://api.moonshot.ai/v1"), "moonshot"],
+      ["kimiCode", keyed("https://api.kimi.com/coding/v1"), "kimiCode"],
+      ["zhipu", keyed("https://open.bigmodel.cn/api/paas/v4"), "zhipu"],
+      ["openrouter", keyed("https://openrouter.ai/api/v1"), "openrouter"],
+      ["anthropic look-alike", { adapter: "anthropic", baseUrl: "https://api.anthropic.com.evil.example", authMode: "key", apiKey: KEY }, undefined],
+      ["deepseek subdomain", keyed("https://x.api.deepseek.com"), undefined],
+      ["zhipu coding plan path", keyed("https://open.bigmodel.cn/api/coding/paas/v4"), undefined],
+    ];
+    for (const [name, provider, expected] of cases) expect([name, agentRadarKeySearch(provider)]).toEqual([name, expected]);
   });
 
   test("look-alike hosts, the coding plan, token plan and DashScope hosts, other paths, ports, http, pools of two never match", () => {
@@ -57,11 +98,11 @@ describe("the Mistral and Qwen rows", () => {
     for (const provider of [
       keyed("https://api.mistral.ai.evil.example/v1"), keyed("https://evil-api.mistral.ai/v1"), keyed("https://api.mistral.ai/v1/other"), keyed("https://api.mistral.ai"),
       keyed("http://api.mistral.ai/v1"), keyed("https://api.mistral.ai:8443/v1"), keyed("https://codestral.mistral.ai/v1"),
-      keyed("https://ws1.ap-southeast-1.maas.aliyuncs.com.evil.example/compatible-mode/v1"), keyed("https://ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"),
+      keyed("https://llm-ws1.ap-southeast-1.maas.aliyuncs.com.evil.example/compatible-mode/v1"), keyed("https://ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"),
       keyed("https://a.b.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"), keyed("https://trial.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"),
-      keyed("https://-x.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"), keyed("https://ws1.cn-beijing.maas.aliyuncs.com/apps/anthropic"),
-      keyed("https://ws1.cn-beijing.maas.aliyuncs.com/api/v1"), keyed("https://ws1.cn-beijing.maas.aliyuncs.com"),
-      keyed("https://ws1.cn-beijing.maas.aliyuncs.com:8443/compatible-mode/v1"), keyed("http://ws1.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"),
+      keyed("https://-x.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"), keyed("https://llm-ws1.cn-beijing.maas.aliyuncs.com/apps/anthropic"),
+      keyed("https://llm-ws1.cn-beijing.maas.aliyuncs.com/api/v1"), keyed("https://llm-ws1.cn-beijing.maas.aliyuncs.com"),
+      keyed("https://llm-ws1.cn-beijing.maas.aliyuncs.com:8443/compatible-mode/v1"), keyed("http://llm-ws1.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"),
       // Hosts the vendor page does not document for the Responses search, and the coding and token plans.
       keyed("https://dashscope.aliyuncs.com/compatible-mode/v1"), keyed("https://dashscope-intl.aliyuncs.com/compatible-mode/v1"),
       keyed("https://coding-intl.dashscope.aliyuncs.com/v1"), keyed("https://token-plan.maas.qwencloudapi.com/compatible-mode/v1"),
@@ -193,6 +234,38 @@ describe("the keyed search spends only that key", () => {
     expect(qwen.outcome).toEqual({ text: "Answer", sources: [{ url: "https://b.example/y" }] });
   });
 
+  test("a cut-off answer with reasoning and no message text is the ordinary no-results outcome", async () => {
+    setEnv(allOn);
+    const run = await capture(() => Response.json({ status: "incomplete", incomplete_details: { reason: "max_output_tokens" }, output: [
+      { type: "reasoning", content: [{ type: "reasoning_text", text: "thinking" }] }, { type: "web_search_call", action: { sources: [] } }] }), () => search(providers.qwenBeijing));
+    expect(run.sent.length).toBe(1);
+    expect(run.outcome).toEqual({ text: "", sources: [], error: "qwen sidecar returned no results" });
+  });
+
+  test("Mistral text chunks are joined exactly as sent", async () => {
+    setEnv(allOn);
+    const run = await capture(() => Response.json({ outputs: [{ type: "message.output", content: [{ type: "text", text: "a b" }, { type: "text", text: "c\nd " }, { type: "text", text: "e" }] }] }), () => search(providers.mistral));
+    expect(run.outcome.text).toBe("a bc\nd e");
+  });
+
+  test("a search that outlasts its timeout ends with an error and no results", async () => {
+    setEnv(allOn);
+    const realFetch = globalThis.fetch;
+    const realWarn = console.warn;
+    console.warn = () => {};
+    globalThis.fetch = ((_: RequestInfo | URL, init?: RequestInit) => new Promise<Response>((_res, rej) => {
+      init?.signal?.addEventListener("abort", () => rej(init.signal!.reason));
+    })) as typeof fetch;
+    try {
+      for (const provider of [providers.mistral, providers.qwenBeijing]) {
+        const outcome = await runKeyWebSearch("q", provider, { ...settings("m"), timeoutMs: 50 });
+        expect(outcome.text).toBe("");
+        expect(outcome.sources).toEqual([]);
+        expect(outcome.error).toBeTruthy();
+      }
+    } finally { globalThis.fetch = realFetch; console.warn = realWarn; }
+  });
+
   test("a row whose switch is off sends nothing", async () => {
     setEnv({ OPENCODEX_AGENTRADAR: "1" });
     for (const provider of Object.values(providers)) {
@@ -249,8 +322,8 @@ describe("the keyed search refuses unsafe answers and addresses", () => {
 
   test("an http, ported or look-alike base address sends nothing", async () => {
     setEnv(allOn);
-    for (const provider of [keyed("http://api.mistral.ai/v1"), keyed("https://api.mistral.ai:8443/v1"), keyed("https://ws1.cn-beijing.maas.aliyuncs.com:8443/compatible-mode/v1"),
-      keyed("https://ws1.cn-beijing.maas.aliyuncs.com.evil.example/compatible-mode/v1"), keyed("not a url")]) {
+    for (const provider of [keyed("http://api.mistral.ai/v1"), keyed("https://api.mistral.ai:8443/v1"), keyed("https://llm-ws1.cn-beijing.maas.aliyuncs.com:8443/compatible-mode/v1"),
+      keyed("https://llm-ws1.cn-beijing.maas.aliyuncs.com.evil.example/compatible-mode/v1"), keyed("not a url")]) {
       const run = await sendOnce(provider, () => Response.json({}));
       expect(run.sent.length).toBe(0);
       expect(run.outcome.error).toBeTruthy();

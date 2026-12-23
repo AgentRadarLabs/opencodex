@@ -25,15 +25,20 @@ export const AGENTRADAR_KEY_SEARCH = {
   /** Qwen on Alibaba Model Studio pay-as-you-go (never the coding plan or a token plan): the Responses endpoint with its web_search tool.
    * The vendor's web-search page prices a call per workspace scope, not per host, so the switches follow the page's price groups:
    * Singapore $10.00 per 1,000 calls (International scope) or $0.573411 (Global scope); Beijing $0.573411; Global scope regions $0.573411. */
+  // Singapore: the price depends on the workspace scope, which the host cannot tell: $0.573411 per 1,000 calls (Global scope) or $10.00 per 1,000 (International scope), as the vendor's web-search page states. Turn this switch on only for a company whose workspace scope is known.
   qwenSingapore: { hostSuffix: ".ap-southeast-1.maas.aliyuncs.com", adapter: "openai-chat", basePath: "/compatible-mode/v1", switch: "OPENCODEX_AGENTRADAR_QWEN_SINGAPORE_KEY_SEARCH" },
   qwenBeijing: { hostSuffix: ".cn-beijing.maas.aliyuncs.com", adapter: "openai-chat", basePath: "/compatible-mode/v1", switch: "OPENCODEX_AGENTRADAR_QWEN_BEIJING_KEY_SEARCH" },
   qwenGlobal: { hostSuffix: [".us-east-1.maas.aliyuncs.com", ".eu-central-1.maas.aliyuncs.com", ".ap-northeast-1.maas.aliyuncs.com", ".cn-hongkong.maas.aliyuncs.com"],
     adapter: "openai-chat", basePath: "/compatible-mode/v1", switch: "OPENCODEX_AGENTRADAR_QWEN_GLOBAL_KEY_SEARCH" },
-} as const;
+} as const satisfies Record<string, KeySearchRow>;
 /** Rows whose search is one separate request to a raw-search or chat API (everything but the two native executors). */
 export type AgentRadarRawKeySearch = Exclude<AgentRadarKeySearch, "anthropic" | "gemini">;
-/** host is an exact name; hostSuffix is a region's workspace address, exactly one workspace label in front of it ("trial" is evaluation only, "token-plan" and "coding" are the plan hosts; none match). */
-interface KeySearchRow { host?: string | readonly string[]; hostSuffix?: string | readonly string[]; adapter: string; switch: string; basePath?: string }
+/** A row has exactly one of host (an exact name) or hostSuffix (a region's workspace address, with exactly one workspace label in front of it:
+ * only the vendor's documented shape "<WorkspaceId>.<region>.maas.aliyuncs.com", WorkspaceId like "llm-xxx", matches; see WORKSPACE_LABEL). */
+type KeySearchRow = ({ host: string | readonly string[]; hostSuffix?: never } | { hostSuffix: string | readonly string[]; host?: never })
+  & { adapter: string; switch: string; basePath?: string };
+/** The workspace id label the vendor's regions page documents ("llm-xxx"). Every other label (trial, coding, token-plan and the like) is refused. */
+const WORKSPACE_LABEL = /^llm-[a-z0-9]+$/;
 export type AgentRadarKeySearch = keyof typeof AGENTRADAR_KEY_SEARCH;
 
 function pathOf(baseUrl: string | undefined): string | undefined {
@@ -48,7 +53,7 @@ function isPlainHttps(baseUrl: string | undefined): boolean {
 function hostMatches(entry: KeySearchRow, host: string): boolean {
   if (([] as readonly string[]).concat(entry.host ?? []).includes(host)) return true;
   return ([] as readonly string[]).concat(entry.hostSuffix ?? []).some(suffix =>
-    host.endsWith(suffix) && /^(?!(?:trial|token-plan|coding)$)[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(host.slice(0, -suffix.length)));
+    host.endsWith(suffix) && WORKSPACE_LABEL.test(host.slice(0, -suffix.length)));
 }
 
 function hostOf(baseUrl: string | undefined): string | undefined {
