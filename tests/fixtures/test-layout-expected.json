@@ -1285,6 +1285,7 @@
   "web-search-anthropic-instance.test.ts": "web-search",
   "agentradar-key-search.test.ts": "web-search",
   "agentradar-raw-key-search.test.ts": "web-search",
+  "agentradar-llm-key-search.test.ts": "web-search",
   "web-search-anthropic.test.ts": "web-search",
   "web-search-backend-union.test.ts": "web-search",
   "web-search-bridge-replay.test.ts": "web-search",

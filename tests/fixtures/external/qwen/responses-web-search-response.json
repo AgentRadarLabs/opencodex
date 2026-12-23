@@ -1,0 +1,95 @@
+{
+  "background": false,
+  "completed_at": 1796008024,
+  "created_at": 1796007945,
+  "frequency_penalty": 0.0,
+  "id": "resp_1c1963a2-7fca-938d-8609-7db63b053615",
+  "max_output_tokens": 2500,
+  "metadata": {},
+  "model": "qwen4-max",
+  "object": "response",
+  "output": [
+    {
+      "content": [
+        {
+          "text": "The user wants to know Singapore's current weather and recent visitor notices for Gardens by the Bay. Let me search.",
+          "type": "reasoning_text"
+        }
+      ],
+      "id": "rs_0eeda71c-0c2d-4377-999a-a382576dba52",
+      "status": "completed",
+      "summary": [],
+      "type": "reasoning"
+    },
+    {
+      "action": {
+        "queries": [
+          "Singapore current weather temperature rain November 30 2026",
+          "... (remaining entries omitted)"
+        ],
+        "query": "Singapore current weather temperature rain November 30 2026",
+        "sources": [
+          {
+            "type": "url",
+            "url": "https://www.accuweather.com/en/sg/singapore/300597/november-weather/300597"
+          },
+          "... (remaining entries omitted)"
+        ],
+        "type": "search"
+      },
+      "id": "ws_fa48f5f4-349c-4ac0-96a8-80b8d2cd3a82",
+      "status": "completed",
+      "type": "web_search_call"
+    },
+    {
+      "content": [
+        {
+          "annotations": [],
+          "logprobs": [],
+          "text": "**Weather now (Mon 30 Nov):** ~26\u201328\u00b0C across stations at ~11am; today 23\u201332\u00b0C, humidity 65\u201395%. Light\u2013moderate rain cleared this morning, cloudy after; heavy rain hit West Coast (... (remaining text omitted)",
+          "type": "output_text"
+        }
+      ],
+      "id": "msg_be94e81c-87cc-4fc0-af41-61a83d81fe4a",
+      "role": "assistant",
+      "status": "completed",
+      "type": "message"
+    }
+  ],
+  "parallel_tool_calls": true,
+  "presence_penalty": 0.0,
+  "service_tier": "default",
+  "status": "completed",
+  "store": true,
+  "temperature": 1.0,
+  "text": {
+    "format": {
+      "type": "text"
+    }
+  },
+  "tool_choice": "auto",
+  "tool_usage": {
+    "web_search": {
+      "num_requests": 1
+    }
+  },
+  "tools": [
+    {
+      "type": "web_search"
+    }
+  ],
+  "top_logprobs": 0,
+  "top_p": 1.0,
+  "usage": {
+    "input_tokens": 20063,
+    "input_tokens_details": {
+      "cache_write_tokens": 0,
+      "cached_tokens": 13312
+    },
+    "output_tokens": 1135,
+    "output_tokens_details": {
+      "reasoning_tokens": 317
+    },
+    "total_tokens": 21198
+  }
+}
