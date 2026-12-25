@@ -28,12 +28,13 @@ function createAnthropicModelQuota(instance: AnthropicInstanceId) {
   let nextFamilyGeneration = 1;
   let emptyGeneration = 0;
   /** A refusal that named one exact model id: every other model keeps using the account. */
-  let modelHolds: Map<string, { generation: string; until: number }> | undefined;
-  function holdAnthropicModel(id: string, model: string, until: number): void {
+  let modelHolds: Map<string, { generation: string; until: number; restUntil: number }> | undefined;
+  /** `restUntil` is when the account-wide cool-down this refusal used to cause would have ended. */
+  function holdAnthropicModel(id: string, model: string, until: number, restUntil: number): void {
     const credential = getAccountCredential(instance, id);
     if (!credential) return;
     const end = Math.max(until, anthropicModelHeldUntil(id, model) ?? 0);
-    (modelHolds ??= new Map()).set(keyFor(id, model), { generation: credentialGeneration(credential), until: end });
+    (modelHolds ??= new Map()).set(keyFor(id, model), { generation: credentialGeneration(credential), until: end, restUntil });
   }
   function anthropicModelHeldUntil(id: string, model?: string, now = Date.now()): number | undefined {
     const hold = model ? modelHolds?.get(keyFor(id, model)) : undefined;
@@ -42,6 +43,11 @@ function createAnthropicModelQuota(instance: AnthropicInstanceId) {
     if (hold.until > now && credential && credentialGeneration(credential) === hold.generation) return hold.until;
     modelHolds!.delete(keyFor(id, model!));
     return undefined;
+  }
+  /** Some model of this account is held; with "restUntil", only one refused too recently for base to have sent anything. */
+  function anthropicAccountRefused(id: string, field: "until" | "restUntil" = "until", now = Date.now()): boolean {
+    for (const [key, hold] of modelHolds ?? []) if (hold[field] > now && key.startsWith(`${id}\0`)) return true;
+    return false;
   }
   function releaseAnthropicModelHolds(id: string): boolean {
     let released = false;
@@ -153,7 +159,7 @@ function createAnthropicModelQuota(instance: AnthropicInstanceId) {
     captureAnthropicFamilyQuotaGeneration,
     observeAnthropicFamilyQuota, anthropicFamilyRejected, claimAnthropicFamilyRevalidation,
     clearAnthropicRequestedFamilyQuota, clearAnthropicFamilyQuota, anthropicFamilyRetryAt, anthropicFamilyHoldState,
-    reconcileAnthropicFamilyQuota, holdAnthropicModel, anthropicModelHeldUntil, releaseAnthropicModelHolds });
+    reconcileAnthropicFamilyQuota, holdAnthropicModel, anthropicModelHeldUntil, anthropicAccountRefused, releaseAnthropicModelHolds });
 }
 
 export type AnthropicModelQuota = ReturnType<typeof createAnthropicModelQuota>;

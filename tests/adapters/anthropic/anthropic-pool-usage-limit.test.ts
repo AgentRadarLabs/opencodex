@@ -873,6 +873,63 @@ describe("credits_required for one model", () => {
     });
   });
 
+  describe.each([2, 3, 4])("a keyless caller whose account is briefly paused, %i accounts", count => {
+    // Recorded from base eac5faac3, where the refusal cools all of A for 60 s: B, B, then C for good,
+    // and with 2 accounts a local 429 during the pause and B again. A = refused account, B = its sibling.
+    const BASE = count === 2 ? ["B", "B", "429", "B", "B"] : ["B", "B", "C", "C", "C"];
+    test.each(STRATEGIES)("goes where the base goes and does not come back (strategy: %s)", async strategy => {
+      await seed(count);
+      let refused: string | undefined;
+      const config = creditsConfig((bearer, model) => model === FABLE && bearer === (refused ??= bearer));
+      config.anthropicAccountPool = { enabled: true, strategy };
+      expect((await call(config, FABLE, "")).status).toBe(200);
+      const [a, b] = [calls[0]!.bearer, calls[1]!.bearer];
+      const serve = async () => {
+        const response = await call(config, SONNET, "");
+        if (response.status !== 200) return String(response.status);
+        const bearer = calls.at(-1)!.bearer;
+        return bearer === a ? "A" : bearer === b ? "B" : "C";
+      };
+      const seen = [await serve(), await serve()];
+      const bearerIndex = [...Array(count).keys()].find(i => b === `Bearer ${credential(i).access}`)!;
+      pauseAnthropicRateAdmission(getAccountSet("anthropic")!.accounts[bearerIndex]!.id, Date.now() + 2_000);
+      seen.push(await serve());
+      const later = Date.now.bind(Date);
+      const clock = spyOn(Date, "now").mockImplementation(() => later() + 61_000);
+      try { seen.push(await serve(), await serve()); } finally { clock.mockRestore(); }
+      expect(seen).toEqual(BASE);
+    });
+  });
+
+  // Base moves the whole session off the refused account, so a later rate pause there cannot touch it.
+  test.each(STRATEGIES)("other models do not flap while the refusing home is rate-paused (strategy: %s)", async strategy => {
+    const { ids, homeId, serve } = await moved(strategy);
+    pauseAnthropicRateAdmission(homeId, Date.now() + 60_000);
+    const accounts: string[] = [];
+    for (let turn = 0; turn < 6; turn++) {
+      // The other accounts take turns being over the switch threshold, so a fresh pick each call would follow.
+      for (const [index, id] of ids.filter(id => id !== homeId).entries()) {
+        setCachedProviderAccountQuotaForTests("anthropic", id, { fiveHourPercent: (turn + index) % 2 ? 90 : 10, updatedAt: Date.now() });
+      }
+      accounts.push(await serve(SONNET));
+    }
+    expect(moves(accounts)).toBe(0);
+  });
+
+  test("keyless callers are released once every seat has been idle for a day", async () => {
+    await seed(2);
+    for (const i of [0, 1]) await saveCredential("anthropic", { ...credential(i), expires: Date.now() + 40 * 24 * 3_600_000 });
+    let refused: string | undefined;
+    const config = creditsConfig((bearer, model) => model === FABLE && bearer === (refused ??= bearer));
+    expect((await call(config, FABLE)).status).toBe(200);
+    const later = Date.now.bind(Date);
+    const clock = spyOn(Date, "now").mockImplementation(() => later() + 25 * 3_600_000);
+    try {
+      expect((await call(config, SONNET, "")).status).toBe(200);
+      expect(anthropicModelSeatSizeForTests()).toBe(0);
+    } finally { clock.mockRestore(); }
+  });
+
   test.each(["quota", "round-robin", "fill-first", "reset-near-weighted"] as const)("the refused model stays on one sibling while it is held (strategy: %s)", async strategy => {
     const { ids, home, homeId, sibling, serve } = await moved(strategy);
     for (let turn = 0; turn < 4; turn++) {

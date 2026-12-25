@@ -400,7 +400,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
   const PROVIDER = instance;
   const poolKey = anthropicPoolKey(instance);
   const { anthropicFamilyRejected, anthropicFamilyRetryAt, anthropicFamilyHoldState, anthropicModelExhausted, clearAnthropicFamilyQuota,
-    anthropicModelHeldUntil, holdAnthropicModel, releaseAnthropicModelHolds } = anthropicModelQuotaFor(instance);
+    anthropicModelHeldUntil, anthropicAccountRefused, holdAnthropicModel, releaseAnthropicModelHolds } = anthropicModelQuotaFor(instance);
   const { anthropicRatePauseUntil, anthropicRatePausedRecently, clearAnthropicRatePauses, pauseAnthropicRateAdmission } = anthropicRatePolicyFor(instance);
   const { anthropicCooldownGeneration, clearAnthropicCooldownGenerations, noteAnthropicCooldownMutation } = anthropicCooldownRecoveryFor(instance);
   // Request-owned config authorizes selection/commit. Namespace-only credential and roster
@@ -734,6 +734,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
       .filter(account =>
         account.paused !== true && account.needsReauth !== true
         && !isCooled(account.id, now) && !anthropicRatePauseUntil(account.id, now) && !anthropicFamilyRejected(account.id, model, now)
+        && !(skipResting && anthropicAccountRefused(account.id, "restUntil", now))
         && isPoolCredentialUsable(account.id, now))
       .map(account => account.id);
   }
@@ -1121,11 +1122,18 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     return winner;
   }
 
+  /** AGE-4873: true only while resolving for a keyless caller that is leaving a rate-paused account. */
+  let skipResting = false;
+
+  function resolveAnthropicAccountForSession(...args: Parameters<typeof resolveForSession>): AnthropicAccountSelection {
+    try { return resolveForSession(...args); } finally { skipResting = false; }
+  }
+
   /**
    * Resolve which Anthropic OAuth account should serve this session.
    * When the pool is disabled, retain the active account unless the operator paused it.
    */
-  function resolveAnthropicAccountForSession(
+  function resolveForSession(
     sessionKey: string | null | undefined,
     config: OcxConfig,
     now = Date.now(),
@@ -1147,6 +1155,8 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
         : null;
     }
 
+    // Such a caller also avoids a just-refused account, for as long as the account-wide cool-down would have.
+    skipResting = !affinityKey(sessionKey) && modelSeats.keylessPaused(model, set, now, set.activeAccountId);
     const eligible = routeCandidates(getEligibleAnthropicAccounts(now, model), decision);
     if (eligible.length === 0) {
       // Pause, removal and reauthentication are not cooldown evidence. Classify only
@@ -1154,7 +1164,8 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
       const recoverable = set.accounts.filter(account =>
         (!decision || decision.fallback || decision.accounts.includes(account.id))
         && account.paused !== true && account.needsReauth !== true && isPoolCredentialUsable(account.id, now));
-      const cooled = recoverable.length > 0 && recoverable.every(account => isCooled(account.id, now) || anthropicRatePauseUntil(account.id, now) || anthropicFamilyRejected(account.id, model, now));
+      const cooled = recoverable.length > 0 && recoverable.every(account => isCooled(account.id, now) || anthropicRatePauseUntil(account.id, now) || anthropicFamilyRejected(account.id, model, now)
+        || (skipResting && anthropicAccountRefused(account.id, "restUntil", now)));
       if (cooled || decision) return { accountId: null, reason: cooled ? "all-cooled" : "none", routePosition: decision?.position };
     }
 
@@ -1427,7 +1438,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     // A spent-extra-usage 400 names no reset of its own: keep the account out as long as an entitlement refusal.
     const cooldownMs = parsedRetry ?? resetDerived?.delayMs ?? (status === 429 ? DEFAULT_COOLDOWN_MS : ACCOUNT_REFUSAL_COOLDOWN_MS);
     if (status === 429 && onlyModel && !rejectedQuotaWindowsIn(rateLimitHeaders).length) {
-      holdAnthropicModel(failedAccountId, onlyModel, now + Math.max(ANTHROPIC_MODEL_CREDITS_HOLD_MS, parsedRetry ?? 0));
+      holdAnthropicModel(failedAccountId, onlyModel, now + Math.max(ANTHROPIC_MODEL_CREDITS_HOLD_MS, parsedRetry ?? 0), now + cooldownMs);
       return true;
     }
     const cooldownGeneration = noteAnthropicCooldownMutation(failedAccountId);
@@ -1518,10 +1529,12 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
       // the alternate's credential and this commit were awaited (#7813). Shared-quota and
       // entitlement refusals clear the binding explicitly before any alternate is committed,
       // and measured exhaustion of the bound account always outranks a recent throttle.
+      // AGE-4873: a home with a held model is one the base moved the session off, so a later rate
+      // pause there rebinds its other models rather than picking them afresh on every call.
       const preservePausedAffinity = bound && bound.accountId !== accountId
         && !(options.model && anthropicModelExhausted(bound.accountId, options.model))
-        && (anthropicRatePauseUntil(bound.accountId) !== undefined || anthropicRatePausedRecently(bound.accountId)
-          || anthropicFamilyRejected(bound.accountId, options.model));
+        && (((anthropicRatePauseUntil(bound.accountId) !== undefined || anthropicRatePausedRecently(bound.accountId))
+          && !anthropicAccountRefused(bound.accountId)) || anthropicFamilyRejected(bound.accountId, options.model));
       // AGE-4873: a model held on the bound account, or already seated elsewhere, moves alone and then stays.
       const modelDetour = modelSeats.commit(normalizeAffinityComponent(options.sessionKey), options.model, accountId, key ? bound?.accountId : expectedSelection.accountId);
       if (key && bound && (preserveExcludedAffinity || preservePausedAffinity || modelDetour)) sessionAffinity.set(key, { ...bound, lastUsedAt: Date.now() });
