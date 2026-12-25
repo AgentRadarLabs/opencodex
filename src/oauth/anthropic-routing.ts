@@ -57,6 +57,7 @@ import { anthropicPoolKey, normalizeAccountPriority, selectPriorityTier } from "
 import type { GenerationContext } from "../lib/state-store-sweeper";
 import { AnthropicSessionAffinityStore, anthropicAffinityDigest, AFFINITY_IDLE_TTL_MS } from "./anthropic-session-affinity-store";
 import { AnthropicModelSeatStore } from "./anthropic-model-seats";
+import { delayUntil, parseRetryAfterMs } from "./anthropic-retry-delay";
 
 /**
  * The read side of a `Headers` object, so a caller can pass the live upstream response's
@@ -169,23 +170,6 @@ interface AnthropicAccountHold {
 function normalizeAffinityComponent(value: string | null | undefined): string {
   const normalized = value?.trim() ?? "";
   return normalized && retainedUtf8Bytes(normalized) <= MAX_AFFINITY_COMPONENT_BYTES ? normalized : "";
-}
-
-function delayUntil(timestamp: number, now: number): number | undefined {
-  const delay = timestamp - now;
-  return Number.isFinite(new Date(timestamp).getTime()) && Number.isFinite(delay) && delay > 0
-    ? delay : undefined;
-}
-
-function parseRetryAfterMs(value: string | null | undefined, now: number): number | undefined {
-  const text = value?.trim();
-  if (!text) return undefined;
-  if (/^\d+(?:\.\d+)?$/.test(text)) {
-    const seconds = Number(text);
-    if (!Number.isFinite(seconds) || seconds <= 0) return undefined;
-    return delayUntil(now + Math.max(Math.ceil(seconds * 1000), 1), now);
-  }
-  return delayUntil(Date.parse(text), now);
 }
 
 /** Windows whose unified status a refusal reported as rejected, independent of any reset header. */
@@ -426,7 +410,8 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
   const sessionAffinity = new AnthropicSessionAffinityStore(instance);
   const affinityKey = (key: string | null | undefined) => anthropicAffinityDigest(instance, normalizeAffinityComponent(key));
   const modelSeats = new AnthropicModelSeatStore(instance, { exhausted: anthropicModelExhausted, held: (id, model) => anthropicModelHeldUntil(id, model) !== undefined,
-    ratePaused: id => anthropicRatePauseUntil(id) !== undefined || anthropicRatePausedRecently(id) });
+    briefPause: (id, model) => (anthropicRatePauseUntil(id) !== undefined || anthropicRatePausedRecently(id))
+      && !anthropicFamilyRejected(id, model) && !anthropicModelExhausted(id, model) && !isCooled(id, Date.now()) });
   // Undefined means this runtime has not admitted a selection yet; null means consumed.
   // The startup baseline comes from the authoritative store, never a second persisted pin.
   let manualPreference: OAuthAccountSelection | null | undefined;
@@ -1538,7 +1523,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
         && (anthropicRatePauseUntil(bound.accountId) !== undefined || anthropicRatePausedRecently(bound.accountId)
           || anthropicFamilyRejected(bound.accountId, options.model));
       // AGE-4873: a model held on the bound account, or already seated elsewhere, moves alone and then stays.
-      const modelDetour = modelSeats.commit(normalizeAffinityComponent(options.sessionKey), options.model, accountId, bound?.accountId);
+      const modelDetour = modelSeats.commit(normalizeAffinityComponent(options.sessionKey), options.model, accountId, key ? bound?.accountId : expectedSelection.accountId);
       if (key && bound && (preserveExcludedAffinity || preservePausedAffinity || modelDetour)) sessionAffinity.set(key, { ...bound, lastUsedAt: Date.now() });
       else bindAnthropicSessionAffinity(options.sessionKey, accountId);
     }

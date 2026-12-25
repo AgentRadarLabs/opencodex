@@ -790,8 +790,8 @@ describe("credits_required for one model", () => {
   }
 
   /** A session on the first account, whose FABLE call was refused there and moved once. */
-  async function moved(strategy: "quota" | "round-robin" | "fill-first" | "reset-near-weighted") {
-    const ids = await seed(3);
+  async function moved(strategy: "quota" | "round-robin" | "fill-first" | "reset-near-weighted", count = 3) {
+    const ids = await seed(count);
     let home: string | undefined;
     const refused = new Set<string>();
     const config = creditsConfig((bearer, model) => model === FABLE && (bearer === home || refused.has(bearer)));
@@ -801,7 +801,7 @@ describe("credits_required for one model", () => {
     expect((await call(config, FABLE)).status).toBe(200);
     expect(calls).toHaveLength(3);
     const sibling = calls[2]!.bearer;
-    const index = (bearer: string) => [0, 1, 2].find(i => bearer === `Bearer ${credential(i).access}`)!;
+    const index = (bearer: string) => ids.map((_, i) => i).find(i => bearer === `Bearer ${credential(i).access}`)!;
     const homeId = getAccountSet("anthropic")!.accounts[index(home)]!.id;
     const serve = async (model: string, session?: string) => {
       const before = calls.length;
@@ -809,8 +809,69 @@ describe("credits_required for one model", () => {
       expect(calls).toHaveLength(before + 1);
       return calls[before]!.bearer;
     };
-    return { ids, config, home, homeId, sibling, refused, serve };
+    const siblingId = getAccountSet("anthropic")!.accounts[index(sibling)]!.id;
+    return { ids, config, home, homeId, sibling, siblingId, refused, serve };
   }
+
+  const STRATEGIES = ["quota", "round-robin", "fill-first", "reset-near-weighted"] as const;
+  const moves = (accounts: string[]) => accounts.filter((account, i) => i > 0 && account !== accounts[i - 1]).length;
+
+  describe.each([3, 4])("with %i accounts", count => {
+    test.each(STRATEGIES)("a seat that was briefly paused and then refuses the model is replaced once (strategy: %s)", async strategy => {
+      const { ids, config, home, homeId, sibling, siblingId, refused, serve } = await moved(strategy, count);
+      pauseAnthropicRateAdmission(siblingId, Date.now() + 20);
+      await Bun.sleep(40);
+      refused.add(sibling);
+      expect((await call(config, FABLE)).status).toBe(200);
+      const next = calls.at(-1)!.bearer;
+      expect([home, sibling]).not.toContain(next);
+      const accounts: string[] = [];
+      for (let turn = 0; turn < 6; turn++) {
+        takeTurns(ids, homeId, turn);
+        accounts.push(await serve(FABLE));
+      }
+      expect(accounts).toEqual(Array(6).fill(next));
+    });
+  });
+
+  describe.each([2, 3, 4])("callers without a session key, %i accounts", count => {
+    test.each(STRATEGIES)("move at most once beside a session that switches models (strategy: %s)", async strategy => {
+      const { ids, homeId, serve } = await moved(strategy, count);
+      const sonnet: string[] = [];
+      const fable: string[] = [];
+      for (let turn = 0; turn < 6; turn++) {
+        takeTurns(ids, homeId, turn);
+        await serve(FABLE);
+        sonnet.push(await serve(SONNET, ""));
+        await serve(SONNET);
+        sonnet.push(await serve(SONNET, ""));
+        fable.push(await serve(FABLE, ""));
+      }
+      expect(moves(sonnet)).toBeLessThanOrEqual(1);
+      expect(moves(fable)).toBe(0);
+    });
+
+    test.each(STRATEGIES)("do not alternate when their own refusal is the only one (strategy: %s)", async strategy => {
+      const ids = await seed(count);
+      let home: string | undefined;
+      const config = creditsConfig((bearer, model) => model === FABLE && bearer === home);
+      config.anthropicAccountPool = { enabled: true, strategy };
+      expect((await call(config, SONNET)).status).toBe(200);
+      home = calls[0]!.bearer;
+      expect((await call(config, FABLE, "")).status).toBe(200);
+      const sonnet: string[] = [];
+      const fable: string[] = [];
+      for (let turn = 0; turn < 6; turn++) {
+        takeTurns(ids, ids[0]!, turn);
+        for (const [accounts, model, session] of [[sonnet, SONNET, ""], [null, SONNET, undefined], [fable, FABLE, ""]] as const) {
+          expect((await call(config, model, session)).status).toBe(200);
+          accounts?.push(calls.at(-1)!.bearer);
+        }
+      }
+      expect(moves(sonnet)).toBeLessThanOrEqual(1);
+      expect(moves(fable)).toBe(0);
+    });
+  });
 
   test.each(["quota", "round-robin", "fill-first", "reset-near-weighted"] as const)("the refused model stays on one sibling while it is held (strategy: %s)", async strategy => {
     const { ids, home, homeId, sibling, serve } = await moved(strategy);

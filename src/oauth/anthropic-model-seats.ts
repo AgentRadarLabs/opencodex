@@ -1,6 +1,7 @@
 /**
  * AGE-4873: where a session's calls for one held model went. Memory only, bounded and swept like the
- * session binding, which a seat never changes.
+ * session binding, which a seat never changes. Callers without a session key (session "") share one
+ * seat per model once any model has moved, so the shared active account moving cannot alternate them.
  */
 import { AnthropicSessionAffinityStore, anthropicAffinityDigest } from "./anthropic-session-affinity-store";
 import type { AnthropicInstanceId } from "../providers/anthropic-instance-id";
@@ -10,7 +11,8 @@ import type { getAccountSet } from "./store";
 export interface AnthropicModelSeatAccounts {
   exhausted(accountId: string, model: string | undefined): boolean;
   held(accountId: string, model: string | undefined): boolean;
-  ratePaused(accountId: string): boolean;
+  /** Paused just now or recently for rate, and otherwise still able to serve the model. */
+  briefPause(accountId: string, model: string | undefined): boolean;
 }
 
 export class AnthropicModelSeatStore extends AnthropicSessionAffinityStore {
@@ -19,30 +21,33 @@ export class AnthropicModelSeatStore extends AnthropicSessionAffinityStore {
   }
 
   private keyOf(session: string, model: string | undefined): string {
-    return session && model ? anthropicAffinityDigest(this.seatInstance, `${session}\0${model}`) : "";
+    return model ? anthropicAffinityDigest(this.seatInstance, `${session}\0${model}`) : "";
   }
 
   /** The seated account, while it can serve. An unusable seat is kept: the next pick is still a detour, not a new home. */
   pick(session: string, model: string | undefined, set: ReturnType<typeof getAccountSet>, now: number,
     usable: (accountId: string) => boolean): string | undefined {
     const key = this.keyOf(session, model);
-    const seat = key ? this.get(key, set, now) : undefined;
+    const seat = key && this.size ? this.get(key, set, now) : undefined;
     if (!seat || !usable(seat.accountId) || this.accounts.exhausted(seat.accountId, model)) return undefined;
     this.set(key, { ...seat, lastUsedAt: now }, set);
     return seat.accountId;
   }
 
-  /** True when only this model moves (held on the bound account, or already seated): the session binding stays. */
-  commit(session: string, model: string | undefined, accountId: string, boundAccountId: string | undefined): boolean {
+  /**
+   * `from` is the session's bound account, or for a keyless caller the previously active one.
+   * True when only this model moves (held there, or already seated): the session binding stays.
+   */
+  commit(session: string, model: string | undefined, accountId: string, from: string | undefined): boolean {
     const key = this.keyOf(session, model);
     if (!key) return false;
-    const seat = this.get(key);
-    const detour = boundAccountId !== undefined && boundAccountId !== accountId
-      && (seat !== undefined || this.accounts.held(boundAccountId, model));
+    const seat = this.size ? this.get(key) : undefined;
+    const left = from !== undefined && from !== accountId && this.accounts.held(from, model);
+    const detour = session !== "" && from !== undefined && from !== accountId && (seat !== undefined || left);
     // A transient pause on the seat is no reason to move it, as for the session binding.
-    if (seat && seat.accountId !== accountId && this.accounts.ratePaused(seat.accountId)) return detour;
-    if (detour) this.set(key, { accountId, lastUsedAt: Date.now() });
-    else if (seat && boundAccountId === accountId) this.delete(key);
+    if (seat && seat.accountId !== accountId && this.accounts.briefPause(seat.accountId, model)) return detour;
+    if (session ? detour : this.size > 0 || left) this.set(key, { accountId, lastUsedAt: Date.now() });
+    else if (seat && from === accountId && !this.accounts.held(accountId, model)) this.delete(key);
     return detour;
   }
 }
