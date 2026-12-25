@@ -936,6 +936,8 @@ export async function executeResponsesSidecars(
       xaiSidecar: wsPlan.xaiSidecar,
       geminiSidecar: wsPlan.geminiSidecar,
       keySearchSidecar: wsPlan.keySearchSidecar,
+      ownKeyRow: wsPlan.ownKeyRow,
+      fallback: wsPlan.fallback,
       xaiSearchOptions: wsPlan.xaiSearchOptions,
       // The exa key never rides the plan: read it from config at unpack time (L9).
       ...(wsPlan.exaConfigured ? { exaApiKey: config.webSearchSidecar?.exaApiKey } : {}),

@@ -91,9 +91,13 @@ describe("planWebSearch on a company key", () => {
     expect(plan?.settings.model).toBe("gemini-3-pro");
   });
 
-  test("on: a request with no planned search gets none, so its lane and bytes are as before", () => {
+  test("on: without a ChatGPT sign-in the key searches alone, unless its own server search already rides the request", () => {
     setEnv(allOn);
-    expect(planWebSearch(config(), parsed(), false, anthropicKey, "claude-opus-5", undefined, { providerName: "anthropic-apikey" })).toBeUndefined();
+    const plan = planWebSearch(config(), parsed(), false, anthropicKey, "claude-opus-5", undefined, { providerName: "anthropic-apikey" });
+    expect([plan?.backend, plan?.ownKeyRow, plan?.fallback, plan?.forwardSidecar]).toEqual(["anthropic", "anthropic", undefined, undefined]);
+    const typed = parsed();
+    typed._anthropicServerTools = [{ type: "web_search_20250305", name: "web_search" }];
+    expect(planWebSearch(config(), typed, false, anthropicKey, "claude-opus-5", undefined, { providerName: "anthropic-apikey" })).toBeUndefined();
     expect(planWebSearch({ ...config(), webSearchSidecar: { enabled: false } }, parsed(), false, geminiKey, "gemini-3-pro", undefined)).toBeUndefined();
   });
 });
