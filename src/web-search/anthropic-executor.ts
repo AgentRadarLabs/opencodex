@@ -364,7 +364,7 @@ async function runAnthropicWebSearchInHelperScope(
       // bounded prefix instead of buffering an arbitrarily large response.
       const t = await readBoundedText(res);
       detachBodyGuard();
-      console.warn(`[web-search] anthropic sidecar HTTP ${res.status} for query "${query.slice(0, 80)}" (${Date.now() - t0}ms)`);
+      console.warn(`[web-search] anthropic sidecar HTTP ${res.status} (${Date.now() - t0}ms)`);
       if (res.status === 401) {
         return { text: "", sources: [], error: `anthropic sidecar auth failed: ${publicOAuthAuthenticationErrorMessage(new Error(t))}` };
       }
@@ -379,7 +379,7 @@ async function runAnthropicWebSearchInHelperScope(
   } catch (e) {
     const kind = e instanceof SendBudgetExhaustedError ? "send_budget_exhausted"
       : e instanceof Error && e.name === "TimeoutError" ? "timeout" : "connect_error";
-    console.warn(`[web-search] anthropic sidecar ${kind} for query "${query.slice(0, 80)}" (${Date.now() - t0}ms)`);
+    console.warn(`[web-search] anthropic sidecar ${kind} (${Date.now() - t0}ms)`);
     return { text: "", sources: [], error: `anthropic sidecar ${kind}` };
   } finally {
     sidecarExit();

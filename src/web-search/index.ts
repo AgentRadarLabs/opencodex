@@ -4,6 +4,7 @@ import { requiresVisionPreprocessing } from "../vision";
 import type { SidecarSettings } from "./executor";
 import type { CodexAuthPolicyConfig } from "../codex/auth-context";
 import { isCodexReserveRequestEligible } from "../codex/loopback-target";
+import { hasChatGptSignIn } from "../codex/chatgpt-sign-in";
 import type { DataPlaneAdmission } from "../server/auth-cors";
 import type { ResolvedOpenAiForwardSidecar } from "../providers/openai-sidecar";
 import { resolveSidecarAuth, resolveAnthropicHelperInstance, withAnthropicHelperRefusal } from "../sidecar/auth";
@@ -156,7 +157,7 @@ export function shouldResolveOpenAiWebSearchSidecar(
  * and the caller forwarded ChatGPT auth. Returns undefined otherwise (request takes the normal path).
  */
 export function planWebSearch(...args: Parameters<typeof planSidecarWebSearch>): SidecarPlan | undefined {
-  return onTheStepsOwnKey(planSidecarWebSearch(...args), args[3], args[0], args[4], args[6]?.providerName, args[1]);
+  return onTheStepsOwnKey(planSidecarWebSearch(...args), args[3], args[0], args[4], args[6]?.providerName, args[1], args[6]?.callerSignedIn);
 }
 
 /** False for no plan and for a search that exists only because of the step's own key (no sign-in could run it). */
@@ -167,25 +168,27 @@ export function searchesWithoutOwnKey(plan: SidecarPlan | undefined): boolean {
 /**
  * AGE-8746: on AgentRadar a search that would run on another account (a ChatGPT login, a stored Claude, Grok or Gemini sign-in) runs instead on the
  * company's own Anthropic or Gemini key that served the step, when that key's row is switched on (src/lib/agentradar-native-search.ts).
- * The replaced plan stays as the fallback. Without a ChatGPT sign-in the own key is the only way to search, so there it adds one.
+ * The replaced plan stays as the fallback. With no ChatGPT sign-in at all the own key is the only way to search, so there it adds one.
  */
 function onTheStepsOwnKey(plan: SidecarPlan | undefined, provider: OcxProviderConfig, config: OcxConfig, modelId: string,
-  providerName: string | undefined, parsed: OcxParsedRequest): SidecarPlan | undefined {
-  // No ChatGPT sign-in: the openai plan has nothing to run on, so only the step's own key can carry the search.
-  const signedOut = plan?.backend === "openai" && !plan.forwardSidecar;
-  const unchanged = signedOut ? undefined : plan;
+  providerName: string | undefined, parsed: OcxParsedRequest, callerSignedIn?: boolean): SidecarPlan | undefined {
+  // No usable ChatGPT helper: the openai plan has nothing to run on.
+  const noHelper = plan?.backend === "openai" && !plan.forwardSidecar;
+  const unchanged = noHelper ? undefined : plan;
   // Only a search on a signed-in account is replaced; an operator's own Exa key is not another account's.
   const row = plan && plan.backend !== "exa" ? agentRadarKeySearch(provider) : undefined;
   if (!plan || !row) return unchanged;
   // OpenRouter adds its own web plugin to an ":online" model: a second search on the key, so that plan stays as it was.
   if (row === "openrouter" && modelId.endsWith(":online")) return unchanged;
+  // A sign-in that cannot be used right now keeps today's request: a synthetic tool that comes and goes would change the cached prefix.
+  if (noHelper && (callerSignedIn || hasChatGptSignIn(config))) return undefined;
   // A typed server search already rides the step's own request to Anthropic; a synthetic tool would replace it and change the request.
-  if (signedOut && row === "anthropic" && parsed._anthropicServerTools?.some(tool => String(tool.type).startsWith("web_search_"))) return undefined;
+  if (noHelper && row === "anthropic" && parsed._anthropicServerTools?.some(tool => String(tool.type).startsWith("web_search_"))) return undefined;
   const { forwardSidecar: _forward, anthropicSidecar: _anthropic, xaiSidecar: _xai, geminiSidecar: _gemini, keySearchSidecar: _key, xaiSearchOptions: _x,
     exaConfigured: _exa, settings, ...rest } = plan;
   const keyed = { providerName: providerName ?? row, provider };
   // A pinned step never searches on another account.
-  const fallback = signedOut || agentRadarPin(config) ? undefined : plan;
+  const fallback = noHelper || agentRadarPin(config) ? undefined : plan;
   const own = { ...rest, ownKeyRow: row, ...(fallback ? { fallback,
     // Both searches run with nothing sent to the client, so the stall deadline covers the two.
     stallTimeoutSec: Math.max(rest.stallTimeoutSec, Math.ceil(finiteCeil(settings.timeoutMs, 0) * 2 / 1000) + STALL_MARGIN_SEC) } : {}) };
@@ -212,6 +215,8 @@ function planSidecarWebSearch(
     codexAuthPolicy?: CodexAuthPolicyConfig;
     providerName?: string;
     routedTransport?: "http" | "runTurn";
+    /** The caller brought its own ChatGPT sign-in with the request. */
+    callerSignedIn?: boolean;
   } = {},
 ): SidecarPlan | undefined {
   if (!parsed._webSearch || isPassthrough) return undefined;

@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { AGENTRADAR_KEY_SEARCH, agentRadarKeySearch } from "../../src/lib/agentradar-native-search";
 import { planWebSearch, searchesWithoutOwnKey, type SidecarPlan } from "../../src/web-search";
 import { agentRadarPinnedConfig } from "../../src/lib/agentradar-account-pin";
@@ -9,6 +11,11 @@ import type { ProviderAdapter } from "../../src/adapters/base";
 import type { AdapterEvent, OcxMessage, OcxParsedRequest } from "../../src/types";
 import { runKeyWebSearch } from "../../src/web-search/key-search-executor";
 import { parseRequest } from "../../src/responses/parser";
+import { handleResponses } from "../../src/server/responses/core";
+import type { RequestLogContext } from "../../src/server/request-log";
+import { saveCodexAccountCredential } from "../../src/codex/account-store";
+import { clearCodexUpstreamHealth, recordCodexUpstreamOutcome } from "../../src/codex/routing";
+import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import type { OcxConfig, OcxProviderConfig } from "../../src/types";
 import type { ResolvedOpenAiForwardSidecar } from "../../src/providers/openai-sidecar";
 
@@ -390,7 +397,7 @@ async function runLoop(kind: "http" | "runTurn", plan: SidecarPlan, queries: str
       async *parseStream() { yield* events; },
     };
     const response = await runWithWebSearch({
-      parsed: request, adapter, backend: plan.backend, ownKeyRow: plan.ownKeyRow, fallback: plan.fallback, keySearchSidecar: plan.keySearchSidecar,
+      parsed: request, adapter, backend: plan.backend, ownKeyRow: plan.ownKeyRow, fallback: plan.fallback, keySearchSidecar: plan.keySearchSidecar, anthropicSidecar: plan.anthropicSidecar,
       forwardProvider: plan.forwardSidecar?.provider, hostedTool: plan.hostedTool, selectedForwardHeaders: plan.forwardSidecar?.headers ?? new Headers(),
       settings: plan.settings, maxSearches: plan.maxSearches, recordSidecarOutcome: plan.forwardSidecar?.recordOutcome, abortSignal: signal,
       incomingMeta: { headers: new Headers(), translatorBudget: createTestTranslatorBudget() },
@@ -498,7 +505,125 @@ for (const kind of ["http", "runTurn"] as const) describe(`the own-key search an
   });
 });
 
+const signedIn = (base: OcxConfig): OcxConfig => ({ ...base, codexAccounts: [{ id: "acc1", email: "a@example.test", isMain: false }] });
+
+describe("the log lines of a failed search", () => {
+  test("never carry the query or the key, whichever executors ran", async () => {
+    setEnv(allOn);
+    const anthropicKey: OcxProviderConfig = { adapter: "anthropic", baseUrl: "https://api.anthropic.com", authMode: "key", apiKey: KEY };
+    const refused: Reply = () => new Response(`no ${KEY}`, { status: 400 });
+    const dropped: Reply = () => { throw new Error("connection dropped"); };
+    for (const provider of [providers.mistral, anthropicKey]) {
+      for (const reply of [refused, dropped]) {
+        const logs: string[] = [];
+        const real = { log: console.log, warn: console.warn, error: console.error };
+        const plan = planWebSearch(config(provider), parsed(), false, provider, "step-model", chatGptHelper, { providerName: "p" })!;
+        const realFetch = globalThis.fetch;
+        console.log = console.warn = console.error = (...args: unknown[]) => { logs.push(args.map(String).join(" ")); };
+        let sends = 0;
+        globalThis.fetch = (async () => { sends++; return reply(); }) as unknown as typeof fetch;
+        try { await runLoop("http", plan, [QUERY]); } finally { globalThis.fetch = realFetch; Object.assign(console, real); }
+        expect(sends).toBe(2);
+        expect(logs.join("\n")).toContain("fallback failed");
+        expect(logs.join("\n")).not.toContain("query-sentinel");
+        expect(logs.join("\n")).not.toContain(KEY);
+      }
+    }
+  });
+});
+
+describe("the request the step's provider receives", () => {
+  const forward: OcxProviderConfig = { adapter: "openai-responses", baseUrl: "https://chatgpt.com/backend-api/codex", authMode: "forward" };
+  const server = (extra: Partial<OcxConfig>): OcxConfig => ({ port: 10100, defaultProvider: "p",
+    providers: { p: providers.mistral, openai: forward, xai: keyed("https://api.x.ai/v1") }, ...extra });
+  const account = { codexAccounts: [{ id: "acc1", email: "a@example.test", isMain: false }], activeCodexAccountId: "acc1" };
+
+  /** The bytes of the one call to the step's provider. */
+  async function sentToProvider(cfg: OcxConfig, tools: unknown[]): Promise<{ body: string; names: string[] }> {
+    const bodies: string[] = [];
+    const realFetch = globalThis.fetch;
+    const realWarn = console.warn;
+    console.warn = () => {};
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (new URL(String(input)).hostname !== "api.mistral.ai") return new Response("unexpected", { status: 500 });
+      bodies.push(String(init?.body));
+      return new Response(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`,
+        { headers: { "content-type": "text/event-stream" } });
+    }) as typeof fetch;
+    const release = acquireOwnedSpendHome();
+    try {
+      const response = await handleResponses(new Request("http://localhost/v1/responses", { method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "p/step-model", stream: true, input: "search", tools }) }), cfg, { model: "", provider: "" } as RequestLogContext, {});
+      expect(response.status).toBe(200);
+      await response.text();
+    } finally { release(); globalThis.fetch = realFetch; console.warn = realWarn; }
+    expect(bodies.length).toBe(1);
+    const body = JSON.parse(bodies[0]!);
+    return { body: bodies[0]!, names: (body.tools ?? []).map((tool: any) => tool.function.name) };
+  }
+
+  for (const [bridge, images, tool, name] of [
+    ["video", { videoBridgeEnabled: true }, [], "video_gen"],
+    ["image", { bridgeEnabled: true }, [{ type: "image_generation" }], "image_gen"],
+  ] as const) {
+    test(`without a ChatGPT sign-in the ${bridge} bridge stays and no key-only search is planned`, async () => {
+      const tools = [{ type: "web_search" }, ...tool];
+      setEnv({ OPENCODEX_AGENTRADAR: "1" });
+      const today = await sentToProvider(server({ images }), tools);
+      setEnv(allOn);
+      const on = await sentToProvider(server({ images }), tools);
+      expect(on.body).toBe(today.body);
+      expect(on.names).toContain(name);
+      expect(on.names).not.toContain("web_search");
+      // Without the bridge the same company does get the key-only search.
+      expect((await sentToProvider(server({}), tools)).names).toContain("web_search");
+    });
+
+    test(`a signed-in company keeps its search over the ${bridge} bridge`, async () => {
+      setEnv(allOn);
+      saveCodexAccountCredential("acc1", { accessToken: "access-acc1", refreshToken: "refresh-acc1", expiresAt: Date.now() + 3_600_000, chatgptAccountId: "chatgpt-acc1" });
+      clearCodexUpstreamHealth();
+      const tools = [{ type: "web_search" }, ...tool];
+      setEnv({ OPENCODEX_AGENTRADAR: "1" });
+      const today = await sentToProvider(server({ images, ...account }), tools);
+      setEnv(allOn);
+      const on = await sentToProvider(server({ images, ...account }), tools);
+      expect(on.body).toBe(today.body);
+      expect(on.names).toContain("web_search");
+    });
+  }
+
+  test("a cooling ChatGPT sign-in is not signed out: the request is today's, byte for byte", async () => {
+    saveCodexAccountCredential("acc1", { accessToken: "access-acc1", refreshToken: "refresh-acc1", expiresAt: Date.now() + 3_600_000, chatgptAccountId: "chatgpt-acc1" });
+    clearCodexUpstreamHealth();
+    const cfg = server(account);
+    const tools = [{ type: "web_search" }];
+    setEnv(allOn);
+    expect((await sentToProvider(cfg, tools)).names).toContain("web_search");
+    recordCodexUpstreamOutcome(cfg, "acc1", 429);
+    try {
+      setEnv({ OPENCODEX_AGENTRADAR: "1" });
+      const today = await sentToProvider(cfg, tools);
+      setEnv(allOn);
+      const on = await sentToProvider(cfg, tools);
+      expect(on.body).toBe(today.body);
+      expect(on.names).not.toContain("web_search");
+    } finally { clearCodexUpstreamHealth(); }
+  });
+});
+
 describe("the plan with and without the fallback", () => {
+  test("any ChatGPT sign-in that cannot be used right now means no plan, never a key-only search", () => {
+    setEnv(allOn);
+    expect(planFor(undefined, signedIn(config(providers.mistral)))).toBeUndefined();
+    expect(planWebSearch(config(providers.mistral), parsed(), false, providers.mistral, "step-model", undefined, { providerName: "p", callerSignedIn: true })).toBeUndefined();
+    const authFile = join(process.env.CODEX_HOME!, "auth.json");
+    expect(existsSync(authFile)).toBe(false);
+    writeFileSync(authFile, JSON.stringify({ tokens: { access_token: "main-access", account_id: "main-account" } }));
+    try { expect(planFor(undefined)).toBeUndefined(); } finally { rmSync(authFile); }
+    expect(planFor(undefined)!.ownKeyRow).toBe("mistral");
+  });
+
   test("every switch off: the plan is the replaced plan, and no sign-in means no plan", () => {
     setEnv(allOn);
     const replaced = planFor(chatGptHelper)!.fallback!;
