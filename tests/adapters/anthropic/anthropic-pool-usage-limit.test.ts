@@ -12,20 +12,23 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   clearAnthropicAccountCooldown, formatAnthropicProviderForLog,
-  AnthropicAccountCooldownError, anthropicPoolCooldownError, clearAnthropicAccountPoolState, forgetAnthropicFailoverQuorum,
+  AnthropicAccountCooldownError, anthropicModelSeatSizeForTests, reconcileAnthropicRoutingState, anthropicPoolCooldownError, clearAnthropicAccountPoolState, forgetAnthropicFailoverQuorum,
   getAnthropicAccountHealthSnapshot, recordAnthropicAccount429, recordAnthropicAccountRefusal,
 } from "../../../src/oauth/anthropic-routing";
 import { anthropicModelQuotaFor, claimAnthropicFamilyRevalidation, clearAllAnthropicFamilyQuota, observeAnthropicFamilyQuota } from "../../../src/oauth/anthropic-model-quota";
 import { clearAllAnthropicRatePauses, pauseAnthropicRateAdmission } from "../../../src/oauth/anthropic-rate-limit-policy";
 import { clearGenericFailoverHealth } from "../../../src/oauth/generic-account-failover";
 import { getAccountSet, saveCredential, setActiveAccount } from "../../../src/oauth/store";
-import { clearAccountQuotaCache, resetProviderQuotaReconcileStateForTests } from "../../../src/providers/quota";
+import { clearAccountQuotaCache, resetProviderQuotaReconcileStateForTests, setCachedProviderAccountQuotaForTests } from "../../../src/providers/quota";
 import { clearResponseStateForTests } from "../../../src/responses/state";
 import { handleResponses } from "../../../src/server/responses";
 import { cooledPoolAccountLabel } from "../../../src/server/responses/core-combo-failure";
 import { handleClaudeMessages } from "../../../src/server/claude-messages";
 import { fableLimitRateLimitHeaders } from "../../../src/server/anthropic-rate-limit-headers";
 import { anthropicPoolCooldownResponse } from "../../../src/server/responses/core-errors";
+import { agentRadarExactCountTokens } from "../../../src/server/agentradar-count-tokens";
+import { agentRadarPinnedConfig } from "../../../src/lib/agentradar-account-pin";
+import type { GenerationContext } from "../../../src/lib/state-store-sweeper";
 import type { OcxConfig, OcxProviderConfig } from "../../../src/types";
 import { removeTreeWithRetry } from "../../helpers/remove-tree";
 import { chatStream, chatSuccess } from "../../helpers/combo-failover-upstream";
@@ -641,9 +644,10 @@ describe("credits_required for one model", () => {
     return config;
   }
 
-  const call = (config: OcxConfig, model: string, session = "fixture-session") => handleClaudeMessages(
+  const call = (config: OcxConfig, model: string, session = "fixture-session", pinned?: string) => handleClaudeMessages(
     new Request("http://localhost/v1/messages", {
-      method: "POST", headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-claude-code-session-id": session },
+      method: "POST", headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-claude-code-session-id": session,
+        ...(pinned ? { "x-agentradar-account-id": pinned, "x-agentradar-account-provider": "claude" } : {}) },
       body: JSON.stringify({ model, messages: [{ role: "user", content: "fixture" }], max_tokens: 16, stream: false }),
     }), config, { model: "", provider: "" }, { admission, requestId: "fixture", start: Date.now() });
 
@@ -775,5 +779,136 @@ describe("credits_required for one model", () => {
     expect(calls.map(c => c.model)).toEqual([FABLE, SONNET]);
     expect((await post(config, { model: `anthropic/${FABLE}` })).status).toBe(429);
     expect(calls).toHaveLength(2);
+  });
+
+  /** The other accounts' 5h readings take turns, so a usage-ranked pick would alternate between them. */
+  function takeTurns(ids: readonly string[], home: string, turn: number): void {
+    const others = ids.filter(id => id !== home);
+    for (const [index, id] of others.entries()) {
+      setCachedProviderAccountQuotaForTests("anthropic", id, { fiveHourPercent: (turn + index) % 2 ? 60 : 10, updatedAt: Date.now() });
+    }
+  }
+
+  /** A session on the first account, whose FABLE call was refused there and moved once. */
+  async function moved(strategy: "quota" | "round-robin" | "fill-first" | "reset-near-weighted") {
+    const ids = await seed(3);
+    let home: string | undefined;
+    const refused = new Set<string>();
+    const config = creditsConfig((bearer, model) => model === FABLE && (bearer === home || refused.has(bearer)));
+    config.anthropicAccountPool = { enabled: true, strategy };
+    expect((await call(config, SONNET)).status).toBe(200);
+    home = calls[0]!.bearer;
+    expect((await call(config, FABLE)).status).toBe(200);
+    expect(calls).toHaveLength(3);
+    const sibling = calls[2]!.bearer;
+    const index = (bearer: string) => [0, 1, 2].find(i => bearer === `Bearer ${credential(i).access}`)!;
+    const homeId = getAccountSet("anthropic")!.accounts[index(home)]!.id;
+    const serve = async (model: string, session?: string) => {
+      const before = calls.length;
+      expect((await call(config, model, session)).status).toBe(200);
+      expect(calls).toHaveLength(before + 1);
+      return calls[before]!.bearer;
+    };
+    return { ids, config, home, homeId, sibling, refused, serve };
+  }
+
+  test.each(["quota", "round-robin", "fill-first", "reset-near-weighted"] as const)("the refused model stays on one sibling while it is held (strategy: %s)", async strategy => {
+    const { ids, home, homeId, sibling, serve } = await moved(strategy);
+    for (let turn = 0; turn < 4; turn++) {
+      takeTurns(ids, homeId, turn);
+      expect(await serve(FABLE)).toBe(sibling);
+      expect(await serve(SONNET)).toBe(home);
+    }
+    expect(anthropicModelSeatSizeForTests()).toBe(1);
+  });
+
+  test.each(["quota", "fill-first", "reset-near-weighted"] as const)("the refused model stays on the sibling after the hold ends (strategy: %s)", async strategy => {
+    const { home, homeId, sibling, serve } = await moved(strategy);
+    anthropicModelQuotaFor("anthropic").releaseAnthropicModelHolds(homeId);
+    for (let turn = 0; turn < 3; turn++) {
+      expect(await serve(FABLE)).toBe(sibling);
+      expect(await serve(SONNET)).toBe(home);
+    }
+  });
+
+  test.each(["quota", "reset-near-weighted"] as const)("an unusable sibling moves the refused model once and leaves the others (strategy: %s)", async strategy => {
+    const { ids, config, home, homeId, sibling, refused, serve } = await moved(strategy);
+    refused.add(sibling);
+    const before = calls.length;
+    expect((await call(config, FABLE)).status).toBe(200);
+    expect(calls).toHaveLength(before + 2);
+    const next = calls.at(-1)!.bearer;
+    expect([home, sibling]).not.toContain(next);
+    for (let turn = 0; turn < 3; turn++) {
+      takeTurns(ids, homeId, turn);
+      expect(await serve(FABLE)).toBe(next);
+      expect(await serve(SONNET)).toBe(home);
+    }
+  });
+
+  test("a new session and a gateway with no seat left are picked as before, and retired accounts are swept", async () => {
+    const { serve } = await moved("quota");
+    expect(anthropicModelSeatSizeForTests()).toBe(1);
+    // A session with no binding has nothing to protect: its held-model call binds it as before and makes no seat.
+    await serve(FABLE, "other-session");
+    expect(anthropicModelSeatSizeForTests()).toBe(1);
+    reconcileAnthropicRoutingState({ oauthAccountKeys: new Set() } as unknown as GenerationContext);
+    expect(anthropicModelSeatSizeForTests()).toBe(0);
+    clearAnthropicAccountPoolState();
+    expect(anthropicModelSeatSizeForTests()).toBe(0);
+  });
+
+  test.each(["native messages", "translated messages", "responses"] as const)("a pinned call on a held model answers the provider's refusal, not a sign-in (%s)", async lane => {
+    const [id] = await seed(2);
+    const base = creditsConfig((_bearer, model) => model === FABLE);
+    if (lane !== "native messages") base.providers.anthropic!.baseUrl = "https://anthropic-usage-limit.test";
+    // /v1/messages takes the pin from its headers; chat completions hands it to Responses as an option.
+    const pin = { provider: "claude" as const, accountId: id! };
+    const send = () => lane !== "responses" ? call(base, FABLE, "fixture-session", id)
+      : handleResponses(new Request("http://localhost/v1/responses", { method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: `anthropic/${FABLE}`, input: "fixture", stream: false }) }),
+      agentRadarPinnedConfig(base, pin), { model: "", provider: "" }, { agentRadarAccount: pin });
+    expect((await send()).status).toBe(429);
+    expect(calls).toHaveLength(1);
+    const again = await send();
+    const text = await again.text();
+    expect(again.status, text).toBe(429);
+    expect(calls).toHaveLength(1);
+    expect(text).toContain("Usage credits are required for this model.");
+    expect(text).not.toContain("login");
+    if (lane === "native messages") expect(JSON.parse(text).error.details.error_code).toBe("credits_required");
+    expect(Number(again.headers.get("retry-after"))).toBeGreaterThan(50);
+    expect(Number(again.headers.get("retry-after"))).toBeLessThanOrEqual(60);
+    if (lane === "native messages") {
+      const counted = await agentRadarExactCountTokens(new Request("http://localhost/v1/messages/count_tokens", { method: "POST",
+        headers: { "content-type": "application/json", "x-agentradar-account-id": id!, "x-agentradar-account-provider": "claude" },
+        body: JSON.stringify({ model: FABLE, messages: [{ role: "user", content: "fixture" }] }) }), base, undefined,
+        { model: FABLE, messages: [{ role: "user", content: "fixture" }] }, false, admission);
+      expect(counted!.status).toBe(429);
+      expect(await counted!.text()).toContain("Usage credits are required for this model.");
+      expect(calls).toHaveLength(1);
+    }
+    const other = await call(base, SONNET, "fixture-session", id);
+    // The translated lanes stream upstream, which this JSON fixture cannot answer: only the send is checked there.
+    if (lane === "native messages") expect(other.status).toBe(200);
+    expect(calls).toHaveLength(2);
+    expect(calls[1]!.bearer).toBe(calls[0]!.bearer);
+  });
+
+  // The hosted default seats a keyed round-robin session by hash, so it returns to its account as after any cool-down.
+  test("a hosted hash session keeps one sibling while the hold lasts and returns when it ends", async () => {
+    await seed(3);
+    let home: string | undefined;
+    let credits = false;
+    const config = creditsConfig((bearer, model) => !credits && model === FABLE && bearer === (home ??= bearer));
+    config.anthropicAccountPool = { enabled: true, strategy: "round-robin" };
+    expect((await call(config, FABLE)).status).toBe(200);
+    const sibling = calls[1]!.bearer;
+    for (let turn = 0; turn < 3; turn++) expect((await call(config, FABLE)).status).toBe(200);
+    expect(calls.slice(2).map(c => c.bearer)).toEqual([sibling, sibling, sibling]);
+    credits = true;
+    for (const account of getAccountSet("anthropic")!.accounts) anthropicModelQuotaFor("anthropic").releaseAnthropicModelHolds(account.id);
+    expect((await call(config, FABLE)).status).toBe(200);
+    expect(calls.at(-1)!.bearer).toBe(home!);
   });
 });

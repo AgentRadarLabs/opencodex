@@ -30,7 +30,8 @@ function warn(): void { console.warn("[anthropic-affinity] snapshot persistence 
 
 export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> {
   private scope?: Scope;
-  constructor(private readonly instance: AnthropicInstanceId, private readonly write = atomicWriteFileNoFollow) { owners.add(this); }
+  constructor(private readonly instance: AnthropicInstanceId, private readonly write = atomicWriteFileNoFollow,
+    private readonly memoryOnly = false) { owners.add(this); }
   private fences(snapshot: AccountSnapshot = getAccountSet(this.instance)): Fences {
     const fences = new Map<string, string | undefined>();
     for (const account of snapshot?.accounts ?? []) {
@@ -49,6 +50,7 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     this.resetMemory();
     const scope: Scope = { home, rows: new Map(), dirty: false, active: true, revision: 0 };
     this.scope = scope;
+    if (this.memoryOnly) return scope;
     // Starts synchronously; retained ACL children are joined by the tracked writer.
     registerOptionalShutdownHook(`anthropic-affinity:${this.instance}`, () => { void this.flush(); });
     try {
@@ -91,6 +93,7 @@ export class AnthropicSessionAffinityStore implements Iterable<[string, Entry]> 
     if (oldest) scope.rows.delete(oldest[0]);
   }
   private changed(scope: Scope): void {
+    if (this.memoryOnly) return;
     scope.dirty = true;
     scope.revision++;
     scope.timer ??= setTimeout(() => { scope.timer = undefined; void this.flushScope(scope); }, WRITE_DELAY_MS);

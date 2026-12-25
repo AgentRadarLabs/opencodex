@@ -10,7 +10,7 @@ export const ANTHROPIC_PASSIVE_FAMILY_MAX_AGE_MS = 30 * 60_000;
 /** How long a per-model credits refusal keeps an account off that model, unless Retry-After is longer. */
 export const ANTHROPIC_MODEL_CREDITS_HOLD_MS = 30 * 60_000;
 /** A client is never told to wait longer than this for a model hold: it would sleep through the whole hold. */
-const MODEL_HOLD_ADVERTISED_MS = 60_000;
+export const MODEL_HOLD_ADVERTISED_MS = 60_000;
 import { anthropicModelFamily } from "./anthropic-model-family";
 export { anthropicModelFamily, type AnthropicModelFamily } from "./anthropic-model-family";
 
