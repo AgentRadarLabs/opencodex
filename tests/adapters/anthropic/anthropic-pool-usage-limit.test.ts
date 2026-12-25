@@ -15,7 +15,7 @@ import {
   AnthropicAccountCooldownError, anthropicPoolCooldownError, clearAnthropicAccountPoolState, forgetAnthropicFailoverQuorum,
   getAnthropicAccountHealthSnapshot, recordAnthropicAccount429, recordAnthropicAccountRefusal,
 } from "../../../src/oauth/anthropic-routing";
-import { claimAnthropicFamilyRevalidation, clearAllAnthropicFamilyQuota, observeAnthropicFamilyQuota } from "../../../src/oauth/anthropic-model-quota";
+import { anthropicModelQuotaFor, claimAnthropicFamilyRevalidation, clearAllAnthropicFamilyQuota, observeAnthropicFamilyQuota } from "../../../src/oauth/anthropic-model-quota";
 import { clearAllAnthropicRatePauses, pauseAnthropicRateAdmission } from "../../../src/oauth/anthropic-rate-limit-policy";
 import { clearGenericFailoverHealth } from "../../../src/oauth/generic-account-failover";
 import { getAccountSet, saveCredential, setActiveAccount } from "../../../src/oauth/store";
@@ -661,6 +661,7 @@ describe("credits_required for one model", () => {
 
     const again = await call(config, FABLE);
     expect(again.status).toBe(429);
+    // Held 30 minutes, but the client is told to wait no longer than for today's pool answer.
     expect(Number(again.headers.get("retry-after"))).toBeGreaterThan(50);
     expect(Number(again.headers.get("retry-after"))).toBeLessThanOrEqual(60);
     expect((await errorOf(again)).message).toBe("All Anthropic OAuth accounts are temporarily rate-limited");
@@ -698,18 +699,58 @@ describe("credits_required for one model", () => {
     let refused: string | undefined;
     const config = creditsConfig((bearer, model) => model === FABLE && bearer === (refused ??= bearer));
     config.anthropicAccountPool = { enabled: true, strategy };
+    expect((await call(config, SONNET)).status).toBe(200);
+    const home = calls[0]!.bearer;
+
     expect((await call(config, FABLE)).status).toBe(200);
     // The existing single move of the refused call itself: one refused send, one on the sibling.
+    expect(calls).toHaveLength(3);
+    expect(refused).toBe(home);
+    const sibling = calls[2]!.bearer;
+    expect(sibling).not.toBe(home);
+
+    // Then each model goes straight to its account: one send per call, no further move.
+    for (const [model, bearer] of [[SONNET, home], [FABLE, sibling], [SONNET, home]] as const) {
+      const sent = calls.length;
+      expect((await call(config, model)).status).toBe(200);
+      expect(calls.slice(sent)).toEqual([{ bearer, model }]);
+    }
+  });
+
+  test("when every account refuses the model the caller gets the provider's refusal, and other models are untouched", async () => {
+    await seed(2);
+    const config = creditsConfig((_bearer, model) => model === FABLE);
+    const first = await call(config, FABLE);
+    expect(first.status).toBe(429);
+    expect(await first.text()).toContain("Usage credits are required for this model.");
     expect(calls).toHaveLength(2);
-    expect(calls[1]!.bearer).not.toBe(refused!);
+    expect(new Set(calls.map(c => c.bearer)).size).toBe(2);
+
+    const again = await call(config, FABLE);
+    expect(again.status).toBe(429);
+    expect(Number(again.headers.get("retry-after"))).toBeLessThanOrEqual(60);
+    expect((await errorOf(again)).message).toBe("All Anthropic OAuth accounts are temporarily rate-limited");
+    expect(calls).toHaveLength(2);
 
     expect((await call(config, SONNET)).status).toBe(200);
     expect(calls).toHaveLength(3);
-    expect(calls[2]!.bearer).toBe(refused!);
+    expect(anthropicPoolCooldownError(Date.now(), null, SONNET).retryAfterSeconds).toBeNull();
+    expect(anthropicPoolCooldownError().retryAfterSeconds).toBeNull();
+    for (const account of getAccountSet("anthropic")!.accounts) expect(getAnthropicAccountHealthSnapshot(account.id)).toBeNull();
+  });
 
-    expect((await call(config, FABLE)).status).toBe(200);
-    expect(calls).toHaveLength(4);
-    expect(calls[3]!.bearer).toBe(calls[1]!.bearer);
+  test.each([
+    ["no Retry-After", {}, 30],
+    ["a shorter Retry-After", { "retry-after": "5" }, 30],
+    ["a longer Retry-After", { "retry-after": "3600" }, 60],
+  ] as const)("the model is held for the right time with %s", async (_name, headers, minutes) => {
+    const [id] = await seed(1);
+    const start = Date.now();
+    await call(creditsConfig((_bearer, model) => model === FABLE, recorded, headers), FABLE);
+    const until = anthropicModelQuotaFor("anthropic").anthropicModelHeldUntil(id!, FABLE)!;
+    expect(until).toBeGreaterThanOrEqual(start + minutes * 60_000);
+    expect(until).toBeLessThanOrEqual(Date.now() + minutes * 60_000);
+    expect(anthropicModelQuotaFor("anthropic").anthropicModelHeldUntil(id!, FABLE, until)).toBeUndefined();
   });
 
   test.each([

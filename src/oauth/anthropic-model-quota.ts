@@ -7,6 +7,10 @@ import type { GenerationContext } from "../lib/state-store-sweeper";
 import { familyWeeklyEquivalentPercent } from "../providers/quota/anthropic-usage-windows";
 
 export const ANTHROPIC_PASSIVE_FAMILY_MAX_AGE_MS = 30 * 60_000;
+/** How long a per-model credits refusal keeps an account off that model, unless Retry-After is longer. */
+export const ANTHROPIC_MODEL_CREDITS_HOLD_MS = 30 * 60_000;
+/** A client is never told to wait longer than this for a model hold: it would sleep through the whole hold. */
+const MODEL_HOLD_ADVERTISED_MS = 60_000;
 import { anthropicModelFamily } from "./anthropic-model-family";
 export { anthropicModelFamily, type AnthropicModelFamily } from "./anthropic-model-family";
 
@@ -27,7 +31,9 @@ function createAnthropicModelQuota(instance: AnthropicInstanceId) {
   let modelHolds: Map<string, { generation: string; until: number }> | undefined;
   function holdAnthropicModel(id: string, model: string, until: number): void {
     const credential = getAccountCredential(instance, id);
-    if (credential) (modelHolds ??= new Map()).set(keyFor(id, model), { generation: credentialGeneration(credential), until });
+    if (!credential) return;
+    const end = Math.max(until, anthropicModelHeldUntil(id, model) ?? 0);
+    (modelHolds ??= new Map()).set(keyFor(id, model), { generation: credentialGeneration(credential), until: end });
   }
   function anthropicModelHeldUntil(id: string, model?: string, now = Date.now()): number | undefined {
     const hold = model ? modelHolds?.get(keyFor(id, model)) : undefined;
@@ -123,7 +129,8 @@ function createAnthropicModelQuota(instance: AnthropicInstanceId) {
     return removed;
   }
   function anthropicFamilyRetryAt(id: string, model?: string, now = Date.now()): number | undefined {
-    const held = anthropicModelHeldUntil(id, model, now);
+    const until = anthropicModelHeldUntil(id, model, now);
+    const held = until === undefined ? undefined : Math.min(until, now + MODEL_HOLD_ADVERTISED_MS);
     const family = anthropicModelFamily(model);
     const entry = family && ownedObservation(id, family);
     if (!entry || !observationRejects(entry, now)) return held;

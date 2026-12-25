@@ -1,7 +1,7 @@
 import { agentRadarPin } from "../lib/agentradar-account-pin";
 import { setComboPoolEligibilityProbe } from "../combos/failover";
 import { anthropicModelFamily } from "./anthropic-model-family";
-import { clearAllAnthropicFamilyQuota, anthropicModelQuotaFor, anthropicModelPercents, anthropicModelRankPercent, anthropicModelWeeklyPercent } from "./anthropic-model-quota";
+import { ANTHROPIC_MODEL_CREDITS_HOLD_MS, clearAllAnthropicFamilyQuota, anthropicModelQuotaFor, anthropicModelPercents, anthropicModelRankPercent, anthropicModelWeeklyPercent } from "./anthropic-model-quota";
 import { resetNearWeightOf } from "../routing/machine-weighted-routing";
 import { getAnthropicResetNearQuota } from "../providers/quota/account-cache";
 /**
@@ -1412,7 +1412,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     // A spent-extra-usage 400 names no reset of its own: keep the account out as long as an entitlement refusal.
     const cooldownMs = parsedRetry ?? resetDerived?.delayMs ?? (status === 429 ? DEFAULT_COOLDOWN_MS : ACCOUNT_REFUSAL_COOLDOWN_MS);
     if (status === 429 && onlyModel && !rejectedQuotaWindowsIn(rateLimitHeaders).length) {
-      holdAnthropicModel(failedAccountId, onlyModel, now + cooldownMs);
+      holdAnthropicModel(failedAccountId, onlyModel, now + Math.max(ANTHROPIC_MODEL_CREDITS_HOLD_MS, parsedRetry ?? 0));
       return true;
     }
     const cooldownGeneration = noteAnthropicCooldownMutation(failedAccountId);
