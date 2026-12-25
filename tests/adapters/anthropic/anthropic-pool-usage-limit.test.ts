@@ -7,10 +7,11 @@
  */
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { acquireOwnedSpendHome } from "../../helpers/owned-spend-home";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  clearAnthropicAccountCooldown, formatAnthropicProviderForLog,
   AnthropicAccountCooldownError, anthropicPoolCooldownError, clearAnthropicAccountPoolState, forgetAnthropicFailoverQuorum,
   getAnthropicAccountHealthSnapshot, recordAnthropicAccount429, recordAnthropicAccountRefusal,
 } from "../../../src/oauth/anthropic-routing";
@@ -21,6 +22,7 @@ import { getAccountSet, saveCredential, setActiveAccount } from "../../../src/oa
 import { clearAccountQuotaCache, resetProviderQuotaReconcileStateForTests } from "../../../src/providers/quota";
 import { clearResponseStateForTests } from "../../../src/responses/state";
 import { handleResponses } from "../../../src/server/responses";
+import { cooledPoolAccountLabel } from "../../../src/server/responses/core-combo-failure";
 import { handleClaudeMessages } from "../../../src/server/claude-messages";
 import { fableLimitRateLimitHeaders } from "../../../src/server/anthropic-rate-limit-headers";
 import { anthropicPoolCooldownResponse } from "../../../src/server/responses/core-errors";
@@ -608,5 +610,129 @@ describe("AGE-4873 hosted pool lane", () => {
       "anthropic-ratelimit-unified-7d_oi-status": "rejected", "anthropic-ratelimit-unified-7d_oi-utilization": "1",
       "anthropic-ratelimit-unified-7d_oi-reset": String(Math.floor(limit.resetsAt / 1000)) });
     expect(fableLimitRateLimitHeaders(null)).toEqual({});
+  });
+});
+
+/**
+ * A per-model credits refusal cools the account for that model only. The body is a recorded Anthropic answer
+ * (ids removed); it carried no Retry-After and no unified rate-limit status.
+ */
+describe("credits_required for one model", () => {
+  const recorded = readFileSync(new URL("../../fixtures/anthropic-credits-required-429.json", import.meta.url), "utf8");
+  const SONNET = "claude-sonnet-4-5";
+  let before: string | undefined;
+  let calls: Array<{ bearer: string; model: string }>;
+  beforeEach(() => { before = process.env.OPENCODEX_AGENTRADAR; process.env.OPENCODEX_AGENTRADAR = "1"; calls = []; });
+  afterEach(() => { if (before === undefined) delete process.env.OPENCODEX_AGENTRADAR; else process.env.OPENCODEX_AGENTRADAR = before; });
+
+  /** `refuses` decides per physical send; everything else succeeds. */
+  function creditsConfig(refuses: (bearer: string, model: string) => boolean, body = recorded, headers: Record<string, string> = {}): OcxConfig {
+    const config = hostedPoolLane(configFor(true));
+    (config.providers.anthropic as OcxProviderConfig & { fetch: typeof fetch }).fetch = (async (_input, init) => {
+      const bearer = new Headers(init?.headers).get("authorization") ?? "";
+      const model = (JSON.parse(String(init?.body)) as { model: string }).model;
+      calls.push({ bearer, model });
+      if (refuses(bearer, model)) {
+        return new Response(body, { status: 429, headers: { "content-type": "application/json", ...headers } });
+      }
+      return Response.json({ id: "msg_fixture", type: "message", role: "assistant", model,
+        content: [{ type: "text", text: "ok" }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } });
+    }) as typeof fetch;
+    return config;
+  }
+
+  const call = (config: OcxConfig, model: string, session = "fixture-session") => handleClaudeMessages(
+    new Request("http://localhost/v1/messages", {
+      method: "POST", headers: { "content-type": "application/json", "anthropic-version": "2023-06-01", "x-claude-code-session-id": session },
+      body: JSON.stringify({ model, messages: [{ role: "user", content: "fixture" }], max_tokens: 16, stream: false }),
+    }), config, { model: "", provider: "" }, { admission, requestId: "fixture", start: Date.now() });
+
+  test("a lone account keeps serving other models; the refused model is refused locally", async () => {
+    await seed(1);
+    const config = creditsConfig((_bearer, model) => model === FABLE);
+    const first = await call(config, FABLE);
+    expect(first.status).toBe(429);
+    expect(await first.text()).toContain("Usage credits are required for this model.");
+    expect(calls.map(c => c.model)).toEqual([FABLE]);
+
+    const other = await call(config, SONNET);
+    expect(other.status).toBe(200);
+    expect(calls.map(c => c.model)).toEqual([FABLE, SONNET]);
+
+    const again = await call(config, FABLE);
+    expect(again.status).toBe(429);
+    expect(Number(again.headers.get("retry-after"))).toBeGreaterThan(50);
+    expect(Number(again.headers.get("retry-after"))).toBeLessThanOrEqual(60);
+    expect((await errorOf(again)).message).toBe("All Anthropic OAuth accounts are temporarily rate-limited");
+    expect(calls).toHaveLength(2);
+    // Exact model id: a sibling id of the same family is not held.
+    expect(anthropicPoolCooldownError(Date.now(), null, FABLE).retryAfterSeconds).not.toBeNull();
+    expect(anthropicPoolCooldownError(Date.now(), null, "claude-fable-5-2").retryAfterSeconds).toBeNull();
+    const id = getAccountSet("anthropic")!.accounts[0]!.id;
+    expect(getAnthropicAccountHealthSnapshot(id)).toBeNull();
+    // A combo still reads the refusal as this account's, so it does not park the whole target.
+    const label = formatAnthropicProviderForLog("anthropic", id);
+    expect(cooledPoolAccountLabel(config, "anthropic", FABLE, label)).toBe(label);
+    expect(cooledPoolAccountLabel(config, "anthropic", SONNET, label)).toBeUndefined();
+    // The operator's clear-cooldown releases the hold.
+    expect(clearAnthropicAccountCooldown(id)).toBe(true);
+    await call(config, FABLE);
+    expect(calls).toHaveLength(3);
+  });
+
+  test("a leftover family record does not word the hold as a usage limit", async () => {
+    const [id] = await seed(1);
+    const now = Date.now();
+    observeAnthropicFamilyQuota(id!, [{ label: "Fable", scope: "model", percent: 100, rejected: true, resetAt: now - 1_000 }], now, true);
+    const config = creditsConfig((_bearer, model) => model === FABLE);
+    await call(config, FABLE);
+    expect(calls).toHaveLength(1);
+    const refusal = anthropicPoolCooldownError(Date.now(), null, FABLE);
+    expect(refusal.retryAfterSeconds).not.toBeNull();
+    expect(refusal.usageLimit).toBeNull();
+    expect(refusal.fableLimit).toBeNull();
+  });
+
+  test.each(["quota", "round-robin"] as const)("a session keeps its account for other models (strategy: %s)", async strategy => {
+    await seed(2);
+    let refused: string | undefined;
+    const config = creditsConfig((bearer, model) => model === FABLE && bearer === (refused ??= bearer));
+    config.anthropicAccountPool = { enabled: true, strategy };
+    expect((await call(config, FABLE)).status).toBe(200);
+    // The existing single move of the refused call itself: one refused send, one on the sibling.
+    expect(calls).toHaveLength(2);
+    expect(calls[1]!.bearer).not.toBe(refused!);
+
+    expect((await call(config, SONNET)).status).toBe(200);
+    expect(calls).toHaveLength(3);
+    expect(calls[2]!.bearer).toBe(refused!);
+
+    expect((await call(config, FABLE)).status).toBe(200);
+    expect(calls).toHaveLength(4);
+    expect(calls[3]!.bearer).toBe(calls[1]!.bearer);
+  });
+
+  test.each([
+    ["the same code with another sentence", recorded.replace("Usage credits are required for this model.", "Usage credits are required for long context requests."), {}],
+    ["a rejected shared window", recorded, { "anthropic-ratelimit-unified-5h-status": "rejected" }],
+  ] as const)("%s still cools the whole account", async (_name, body, headers) => {
+    await seed(1);
+    const config = creditsConfig((_bearer, model) => model === FABLE, body, headers);
+    expect((await call(config, FABLE)).status).toBe(429);
+    expect((await call(config, SONNET)).status).toBe(429);
+    expect(calls.map(c => c.model)).toEqual([FABLE]);
+    expect(getAnthropicAccountHealthSnapshot(getAccountSet("anthropic")!.accounts[0]!.id)).not.toBeNull();
+  });
+
+  test("the Responses wire holds only the refused model too", async () => {
+    await seed(1);
+    const config = creditsConfig((_bearer, model) => model === FABLE);
+    config.providers.anthropic!.baseUrl = "https://anthropic-usage-limit.test";
+    expect((await post(config, { model: `anthropic/${FABLE}` })).status).toBe(429);
+    expect(calls.map(c => c.model)).toEqual([FABLE]);
+    await post(config);
+    expect(calls.map(c => c.model)).toEqual([FABLE, SONNET]);
+    expect((await post(config, { model: `anthropic/${FABLE}` })).status).toBe(429);
+    expect(calls).toHaveLength(2);
   });
 });

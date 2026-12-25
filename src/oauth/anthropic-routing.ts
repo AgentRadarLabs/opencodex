@@ -403,7 +403,8 @@ const handlers = new Map<AnthropicInstanceId, RoutingHandlers>();
 function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting {
   const PROVIDER = instance;
   const poolKey = anthropicPoolKey(instance);
-  const { anthropicFamilyRejected, anthropicFamilyRetryAt, anthropicFamilyHoldState, anthropicModelExhausted, clearAnthropicFamilyQuota } = anthropicModelQuotaFor(instance);
+  const { anthropicFamilyRejected, anthropicFamilyRetryAt, anthropicFamilyHoldState, anthropicModelExhausted, clearAnthropicFamilyQuota,
+    holdAnthropicModel, releaseAnthropicModelHolds } = anthropicModelQuotaFor(instance);
   const { anthropicRatePauseUntil, anthropicRatePausedRecently, clearAnthropicRatePauses, pauseAnthropicRateAdmission } = anthropicRatePolicyFor(instance);
   const { anthropicCooldownGeneration, clearAnthropicCooldownGenerations, noteAnthropicCooldownMutation } = anthropicCooldownRecoveryFor(instance);
   // Request-owned config authorizes selection/commit. Namespace-only credential and roster
@@ -538,7 +539,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
   function clearAnthropicAccountCooldown(accountId: string): boolean {
     const cleared = upstreamHealth.delete(accountId);
     if (cleared) noteAnthropicCooldownMutation(accountId);
-    return cleared;
+    return releaseAnthropicModelHolds(accountId) || cleared;
   }
 
   /**
@@ -836,7 +837,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     consider(anthropicRatePauseUntil(accountId, now), false);
     const weeklyReset = weeklySpentUntil(accountId, now);
     consider(weeklyReset, true, weeklyReset);
-    const family = anthropicFamilyHoldState(accountId, model);
+    const family = anthropicFamilyHoldState(accountId, model, now);
     consider(anthropicFamilyRetryAt(accountId, model, now), family?.revalidating === false, family?.resetAt);
     if (latest.until === 0) return null;
     return { until: latest.until, quota: latest.quota,
@@ -1331,8 +1332,9 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     decision: AnthropicRouteDecision | null = null,
     model?: string,
     excludedAccountIds?: ReadonlySet<string>,
+    onlyModel?: string,
   ): string | null {
-    if (!recordAnthropicAccountRefusal(config, failedAccountId, status, retryAfterHeader, now, rateLimitHeaders) || agentRadarPin(config)) return null;
+    if (!recordAnthropicAccountRefusal(config, failedAccountId, status, retryAfterHeader, now, rateLimitHeaders, onlyModel) || agentRadarPin(config)) return null;
 
     // The pool's strategy is a PROACTIVE policy. When the pool is disabled, reactive
     // presence-only recovery must not silently reactivate round-robin/fill-first merely
@@ -1376,6 +1378,8 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     retryAfterHeader: string | null | undefined,
     now = Date.now(),
     rateLimitHeaders?: AnthropicRateLimitHeaders | null,
+    /** The answer refused only this model: hold it, not the account, its affinity or its health. */
+    onlyModel?: string,
   ): boolean {
     if (!admitted(config)) return false;
     // Reactive 429 failover is NOT gated on the pool flag. That flag buys PROACTIVE routing --
@@ -1407,6 +1411,10 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     const quotaResetAt = status !== 403 ? rejectedWindowsResetAt(rateLimitHeaders, now) : undefined;
     // A spent-extra-usage 400 names no reset of its own: keep the account out as long as an entitlement refusal.
     const cooldownMs = parsedRetry ?? resetDerived?.delayMs ?? (status === 429 ? DEFAULT_COOLDOWN_MS : ACCOUNT_REFUSAL_COOLDOWN_MS);
+    if (status === 429 && onlyModel && !rejectedQuotaWindowsIn(rateLimitHeaders).length) {
+      holdAnthropicModel(failedAccountId, onlyModel, now + cooldownMs);
+      return true;
+    }
     const cooldownGeneration = noteAnthropicCooldownMutation(failedAccountId);
     upstreamHealth.set(failedAccountId, {
       cooldownUntil: now + cooldownMs,
@@ -1851,8 +1859,9 @@ export function rotateAnthropicAccountOnRefusal(
   decision: AnthropicRouteDecision | null = null,
   model?: string,
   excludedAccountIds?: ReadonlySet<string>,
+  onlyModel?: string,
 ): string | null {
-  return anthropicRoutingFor("anthropic").rotateAnthropicAccountOnRefusal(config, failedAccountId, status, retryAfterHeader, sessionKey, now, rateLimitHeaders, decision, model, excludedAccountIds);
+  return anthropicRoutingFor("anthropic").rotateAnthropicAccountOnRefusal(config, failedAccountId, status, retryAfterHeader, sessionKey, now, rateLimitHeaders, decision, model, excludedAccountIds, onlyModel);
 }
 
 export function recordAnthropicAccount429(
@@ -1872,8 +1881,9 @@ export function recordAnthropicAccountRefusal(
   retryAfterHeader: string | null | undefined,
   now = Date.now(),
   rateLimitHeaders?: AnthropicRateLimitHeaders | null,
+  onlyModel?: string,
 ): boolean {
-  return anthropicRoutingFor("anthropic").recordAnthropicAccountRefusal(config, failedAccountId, status, retryAfterHeader, now, rateLimitHeaders);
+  return anthropicRoutingFor("anthropic").recordAnthropicAccountRefusal(config, failedAccountId, status, retryAfterHeader, now, rateLimitHeaders, onlyModel);
 }
 
 export function promoteAnthropicActiveAccount(

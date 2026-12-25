@@ -23,6 +23,25 @@ function createAnthropicModelQuota(instance: AnthropicInstanceId) {
   let familyGenerations: Map<string, number> | undefined;
   let nextFamilyGeneration = 1;
   let emptyGeneration = 0;
+  /** A refusal that named one exact model id: every other model keeps using the account. */
+  let modelHolds: Map<string, { generation: string; until: number }> | undefined;
+  function holdAnthropicModel(id: string, model: string, until: number): void {
+    const credential = getAccountCredential(instance, id);
+    if (credential) (modelHolds ??= new Map()).set(keyFor(id, model), { generation: credentialGeneration(credential), until });
+  }
+  function anthropicModelHeldUntil(id: string, model?: string, now = Date.now()): number | undefined {
+    const hold = model ? modelHolds?.get(keyFor(id, model)) : undefined;
+    if (!hold) return undefined;
+    const credential = getAccountCredential(instance, id);
+    if (hold.until > now && credential && credentialGeneration(credential) === hold.generation) return hold.until;
+    modelHolds!.delete(keyFor(id, model!));
+    return undefined;
+  }
+  function releaseAnthropicModelHolds(id: string): boolean {
+    let released = false;
+    for (const key of modelHolds?.keys() ?? []) if (key.startsWith(`${id}\0`)) released = modelHolds!.delete(key);
+    return released;
+  }
   function bump(id: string): void { (familyGenerations ??= new Map()).set(id, nextFamilyGeneration++); }
   function anthropicFamilyQuotaGeneration(id: string): number { return familyGenerations?.get(id) ?? emptyGeneration; }
   /** Reserving an asynchronous probe is a write; ordinary generation reads stay allocation-free. */
@@ -56,9 +75,12 @@ function createAnthropicModelQuota(instance: AnthropicInstanceId) {
     }
   }
   function anthropicFamilyRejected(id: string, model?: string, now = Date.now()): boolean {
+    if (anthropicModelHeldUntil(id, model, now) !== undefined) return true;
     const family = anthropicModelFamily(model);
     const entry = family && ownedObservation(id, family);
-    if (!entry) return false;
+    return !!entry && observationRejects(entry, now);
+  }
+  function observationRejects(entry: FamilyObservation, now: number): boolean {
     if (entry.resetAt !== undefined && entry.resetAt <= now) return entry.busy;
     return entry.busy || now - entry.seenAt < ANTHROPIC_PASSIVE_FAMILY_MAX_AGE_MS;
   }
@@ -80,6 +102,7 @@ function createAnthropicModelQuota(instance: AnthropicInstanceId) {
     // A prior zero-generation claim must stay stale even after an identical account is re-added.
     emptyGeneration = nextFamilyGeneration++;
     spentFamilies = undefined;
+    modelHolds = undefined;
     familyGenerations = undefined;
   }
   function reconcileAnthropicFamilyQuota(context: GenerationContext): number {
@@ -90,6 +113,9 @@ function createAnthropicModelQuota(instance: AnthropicInstanceId) {
       if (context.oauthAccountKeys.has(`${instance}\0${id}`)) continue;
       spentFamilies!.delete(key); retired.add(id); removed++;
     }
+    for (const key of modelHolds?.keys() ?? []) {
+      if (!context.oauthAccountKeys.has(`${instance}\0${key.slice(0, key.indexOf("\0"))}`)) { modelHolds!.delete(key); removed++; }
+    }
     for (const id of familyGenerations?.keys() ?? []) {
       if (!context.oauthAccountKeys.has(`${instance}\0${id}`)) retired.add(id);
     }
@@ -97,10 +123,12 @@ function createAnthropicModelQuota(instance: AnthropicInstanceId) {
     return removed;
   }
   function anthropicFamilyRetryAt(id: string, model?: string, now = Date.now()): number | undefined {
+    const held = anthropicModelHeldUntil(id, model, now);
     const family = anthropicModelFamily(model);
     const entry = family && ownedObservation(id, family);
-    if (!entry || !anthropicFamilyRejected(id, model, now)) return undefined;
-    return entry.busy ? now + 1000 : Math.min(entry.resetAt ?? Infinity, entry.seenAt + ANTHROPIC_PASSIVE_FAMILY_MAX_AGE_MS);
+    if (!entry || !observationRejects(entry, now)) return held;
+    const familyAt = entry.busy ? now + 1000 : Math.min(entry.resetAt ?? Infinity, entry.seenAt + ANTHROPIC_PASSIVE_FAMILY_MAX_AGE_MS);
+    return Math.max(held ?? 0, familyAt);
   }
   /**
    * The requested family's exclusion as a usage-limit fact: whether a revalidation send is in flight
@@ -108,16 +136,17 @@ function createAnthropicModelQuota(instance: AnthropicInstanceId) {
    * The admission deadline `anthropicFamilyRetryAt` is not that reset: passive evidence also expires
    * after thirty minutes.
    */
-  function anthropicFamilyHoldState(id: string, model?: string): { revalidating: boolean; resetAt?: number } | undefined {
+  function anthropicFamilyHoldState(id: string, model?: string, now = Date.now()): { revalidating: boolean; resetAt?: number } | undefined {
     const family = anthropicModelFamily(model);
     const entry = family && ownedObservation(id, family);
-    return entry ? { revalidating: entry.busy, ...(entry.resetAt !== undefined ? { resetAt: entry.resetAt } : {}) } : undefined;
+    // A spent record no longer excluding anything must not word a model hold as a usage limit.
+    return entry && observationRejects(entry, now) ? { revalidating: entry.busy, ...(entry.resetAt !== undefined ? { resetAt: entry.resetAt } : {}) } : undefined;
   }
   return Object.freeze({ instance, anthropicModelExhausted, anthropicFamilyQuotaGeneration,
     captureAnthropicFamilyQuotaGeneration,
     observeAnthropicFamilyQuota, anthropicFamilyRejected, claimAnthropicFamilyRevalidation,
     clearAnthropicRequestedFamilyQuota, clearAnthropicFamilyQuota, anthropicFamilyRetryAt, anthropicFamilyHoldState,
-    reconcileAnthropicFamilyQuota });
+    reconcileAnthropicFamilyQuota, holdAnthropicModel, anthropicModelHeldUntil, releaseAnthropicModelHolds });
 }
 
 export type AnthropicModelQuota = ReturnType<typeof createAnthropicModelQuota>;
