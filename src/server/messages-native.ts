@@ -102,7 +102,7 @@ import {
 import { stampApiKeyAccountLabel } from "../providers/label";
 import { affinityLaneFromRequest } from "./request-log-conversation";
 import { publicOAuthErrorPresentation, OAuthAccountPausedError, OAuthLoginRequiredError, publicOAuthAuthenticationErrorMessage } from "../oauth";
-import { AnthropicAccountCooldownError, anthropicRoutingFor, stampAnthropicAccountForLog } from "../oauth/anthropic-routing";
+import { AnthropicAccountCooldownError, AnthropicModelCreditsError, anthropicRoutingFor, stampAnthropicAccountForLog } from "../oauth/anthropic-routing";
 import { fableLimitRateLimitHeaders } from "./anthropic-rate-limit-headers";
 import { configuredAnthropicInstance } from "../providers/anthropic-instance";
 import { resolveProtocolSettings } from "../protocols/settings";
@@ -617,6 +617,16 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
   const watchFirstOutput = (body: ReadableStream<Uint8Array>) => onFirstOutput
     ? observeNativeMessagesChunks(body, onFirstOutput, () => logCtx.generationStartedAt !== undefined) : body;
   const localOAuthFailure = (error: unknown, upstream?: Headers): Response | null => {
+    // AGE-4873: a pinned call on a held model answers in the provider's own credits shape.
+    if (error instanceof AnthropicModelCreditsError) {
+      finishLog(429, error.message);
+      const response = markProxyError(Response.json({ type: "error", error: { type: "rate_limit_error", message: error.message,
+        details: { error_code: "credits_required" } } }, { status: 429 }));
+      const advice = formatClientRetryAfter(error.retryAfterSeconds!);
+      if (advice !== undefined) response.headers.set("retry-after", advice);
+      if (committed) markResponseNonReplayable(response);
+      return response;
+    }
     if (error instanceof AnthropicAccountCooldownError) {
       const scope = error.routePosition === undefined ? "All Anthropic OAuth accounts" : "Anthropic OAuth accounts for this model route";
       const reset = error.usageLimit?.resetsAt;

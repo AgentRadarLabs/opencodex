@@ -103,6 +103,19 @@ async function isAccountRefusal(response: Response, signal?: AbortSignal): Promi
   }
 }
 
+/** Anthropic refusing one model for want of usage credits. The same code carries other sentences. */
+async function isModelCreditsRefusal(response: Response, signal?: AbortSignal): Promise<boolean> {
+  try {
+    const body = await readBoundedResponseBody(response.clone(), { signal });
+    if (!body.displaySafe || body.truncated) return false;
+    const { error } = JSON.parse(body.text);
+    return error.details.error_code === "credits_required"
+      && /^Usage credits are required for this model[.!]?$/i.test(error.message.trim());
+  } catch {
+    return false;
+  }
+}
+
 export async function rotateAnthropicAccountOnResponseForInstance(
   instance: AnthropicInstanceId,
   response: Response,
@@ -151,6 +164,7 @@ export async function rotateAnthropicAccountOnResponseForInstance(
       && (!sent.checkProviderUuid || row.credential.accountId === sent.providerAccountUuid) ? row : undefined;
   };
   let orgDisabled = false;
+  let onlyModel: string | undefined;
   if (response.status === 401) {
     if (options.allowAccountRefusal === false || options.orgDisabledRefusalOnly) return null;
     let verdict = verdicts.get(response);
@@ -178,13 +192,20 @@ export async function rotateAnthropicAccountOnResponseForInstance(
     return next;
   }
   if (response.status === 429) {
-    const current = ownedCurrent();
+    let current = ownedCurrent();
     if (!current) return null;
+    if (options.model && classifyAnthropic429(response.headers, Date.now(), options.model) === "shared-quota"
+      && await isModelCreditsRefusal(response, options.signal)) {
+      // A credential replaced while the body was read gets no hold.
+      current = ownedCurrent();
+      if (options.signal?.aborted || !current) return null;
+      onlyModel = options.model;
+    }
     if (replayBlocked) {
       logAnthropic429Kind(classifyAnthropic429(response.headers, Date.now(), options.model), response.headers, { model: options.model, replayBlocked: true });
       // A genuine 429 can update its sending account without consulting recovery routing.
       recordAnthropicAccountRefusal(options.config, sent.accountId, 429,
-        response.headers.get("retry-after"), Date.now(), response.headers);
+        response.headers.get("retry-after"), Date.now(), response.headers, onlyModel);
       return null;
     }
     options.currentDecision?.();
@@ -236,7 +257,7 @@ export async function rotateAnthropicAccountOnResponseForInstance(
     }
     if (options.allow429Recovery === false) {
       options.currentDecision?.();
-      recordAnthropicAccountRefusal(options.config, options.accountId, 429, response.headers.get("retry-after"), Date.now(), response.headers);
+      recordAnthropicAccountRefusal(options.config, options.accountId, 429, response.headers.get("retry-after"), Date.now(), response.headers, onlyModel);
       return null;
     }
   } else {
@@ -279,9 +300,9 @@ export async function rotateAnthropicAccountOnResponseForInstance(
   const status = response.status === 429 ? 429 : response.status === 400 ? 400 : 403;
   const next = options.canRetry
     ? rotateAnthropicAccountOnRefusal(options.config, options.accountId, status,
-      response.headers.get("retry-after"), options.sessionKey, Date.now(), response.headers, decision, options.model, options.excludedAccountIds)
+      response.headers.get("retry-after"), options.sessionKey, Date.now(), response.headers, decision, options.model, options.excludedAccountIds, onlyModel)
     : (recordAnthropicAccountRefusal(options.config, options.accountId, status,
-      response.headers.get("retry-after"), Date.now(), response.headers), null);
+      response.headers.get("retry-after"), Date.now(), response.headers, onlyModel), null);
   // AgentRadar gateways keep the hosted contract: an organization that turned subscription access off
   // will not come back by waiting, so after rotating the account needs a new login, not a retry per cooldown.
   if (orgDisabled) {

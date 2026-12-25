@@ -17,7 +17,7 @@ import { formatClientRetryAfter } from "../lib/client-retry-after";
 import { agentRadarAccountPin, agentRadarPinnedConfig } from "../lib/agentradar-account-pin";
 import { createTranslatorBudget, isTranslatorBudgetExceededError } from "../lib/translator-budget";
 import { applyUpstreamRecoveryInit } from "../lib/upstream-retry";
-import { anthropicSessionKeyFromParts } from "../oauth/anthropic-routing";
+import { AnthropicModelCreditsError, anthropicSessionKeyFromParts } from "../oauth/anthropic-routing";
 import { publicOAuthAuthenticationErrorMessage } from "../oauth";
 import { createProtocolEnvelope } from "../protocols/envelope";
 import { featuresFromMessagesBody } from "../protocols/features";
@@ -145,6 +145,12 @@ export async function agentRadarExactCountTokens(
         provider = { ...provider, apiKey: binding.snapshot.accessToken };
         providerAccountUuid = binding.providerAccountUuid;
       } catch (error) {
+        // AGE-4873: a held model is the provider's credits refusal, not a sign-in one.
+        if (error instanceof AnthropicModelCreditsError) {
+          const response = anthropicErrorResponse(429, error.message, "rate_limit_error");
+          response.headers.set("retry-after", String(error.retryAfterSeconds));
+          return response;
+        }
         // Fail closed for a pin: never estimate as if its own account had answered.
         if (pin) return anthropicErrorResponse(401, publicOAuthAuthenticationErrorMessage(error), "authentication_error");
         return undefined;

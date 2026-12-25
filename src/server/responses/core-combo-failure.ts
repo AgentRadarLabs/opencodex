@@ -1,3 +1,4 @@
+import { anthropicModelQuotaFor } from "../../oauth/anthropic-model-quota";
 import { isProjectedNativeTerminalResponse } from "./non-replayable-error";
 import type { RequestLogContext } from "../request-log";
 import { attributeFinalRequest } from "../request-log-failure-attribution";
@@ -124,7 +125,9 @@ export function cooledPoolAccountLabel(config: OcxConfig, providerName: string, 
   if (instance && config.providers[providerName]?.authMode === "oauth") {
     const matches = getAccountSet(instance)?.accounts.filter(account =>
       formatAnthropicProviderForLog(instance, account.id) === label) ?? [];
-    return matches.length === 1 && anthropicRoutingFor(instance).getAnthropicAccountHealthSnapshot(matches[0]!.id) ? label : undefined;
+    const held = matches.length === 1 && (anthropicRoutingFor(instance).getAnthropicAccountHealthSnapshot(matches[0]!.id)
+      || anthropicModelQuotaFor(instance).anthropicModelHeldUntil(matches[0]!.id, modelId));
+    return held ? label : undefined;
   }
   const provider = config.providers[providerName];
   if (!provider || !isCanonicalOpenAiForwardProvider(provider)) return undefined;
