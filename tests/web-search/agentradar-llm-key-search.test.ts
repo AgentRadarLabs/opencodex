@@ -1,8 +1,21 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { AGENTRADAR_KEY_SEARCH, agentRadarKeySearch } from "../../src/lib/agentradar-native-search";
-import { planWebSearch } from "../../src/web-search";
+import { planWebSearch, searchesWithoutOwnKey, type SidecarPlan } from "../../src/web-search";
+import { agentRadarPinnedConfig } from "../../src/lib/agentradar-account-pin";
+import { runWithWebSearch } from "../../src/web-search/loop";
+import { runTurnWebSearchLoop } from "../../src/web-search/run-turn-loop";
+import { createTestTranslatorBudget } from "../helpers/translator-budget";
+import type { ProviderAdapter } from "../../src/adapters/base";
+import type { AdapterEvent, OcxMessage, OcxParsedRequest } from "../../src/types";
 import { runKeyWebSearch } from "../../src/web-search/key-search-executor";
 import { parseRequest } from "../../src/responses/parser";
+import { handleResponses } from "../../src/server/responses/core";
+import type { RequestLogContext } from "../../src/server/request-log";
+import { saveCodexAccountCredential } from "../../src/codex/account-store";
+import { clearCodexUpstreamHealth, recordCodexUpstreamOutcome } from "../../src/codex/routing";
+import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import type { OcxConfig, OcxProviderConfig } from "../../src/types";
 import type { ResolvedOpenAiForwardSidecar } from "../../src/providers/openai-sidecar";
 
@@ -133,7 +146,7 @@ describe("planWebSearch on these keys", () => {
       expect([plan?.backend, plan?.settings.model]).toEqual(["key", "step-model"]);
       expect(plan?.keySearchSidecar).toEqual({ providerName: "p", provider });
       expect(JSON.stringify(request)).toBe(before);
-      expect(planWebSearch(config(provider), parsed(), false, provider, "m", undefined, { providerName: "p" })).toBeUndefined();
+      expect(plan?.fallback?.forwardSidecar).toBe(chatGptHelper);
     }
   });
 
@@ -338,5 +351,310 @@ describe("the keyed search refuses unsafe answers and addresses", () => {
     expect(echoed.outcome.text).toBe("answer");
     const bad = await sendOnce(providers.mistral, () => new Response(`oops ${KEY}`, { status: 500 }));
     expect(JSON.stringify(bad.outcome)).not.toContain(KEY);
+  });
+});
+
+// AGE-8509: an own-key search that gives nothing runs once more on the plan it replaced. The ChatGPT helper answers with the
+// recorded Responses answer of tests/fixtures/external/qwen/ (the same wire format), sent as its final stream event.
+const QUERY = "query-sentinel latest news";
+type Reply = () => Response | Promise<Response>;
+const searchPass = (queries: string[]): AdapterEvent[] => [
+  { type: "tool_call_start", id: "s1", name: "web_search" },
+  { type: "tool_call_delta", arguments: JSON.stringify(queries.length > 1 ? { queries } : { query: queries[0] }) },
+  { type: "tool_call_end" }, { type: "done" },
+];
+const answerPass: AdapterEvent[] = [{ type: "text_delta", text: "answer" }, { type: "done" }];
+
+async function helperAnswer(): Promise<Response> {
+  const response = await fixture("qwen/responses-web-search-response.json");
+  return new Response(`event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response })}\n\n`,
+    { headers: { "content-type": "text/event-stream" } });
+}
+
+/** The toolResult the routed model is handed on its second pass. */
+async function runLoop(kind: "http" | "runTurn", plan: SidecarPlan, queries: string[], signal?: AbortSignal): Promise<string | undefined> {
+  const request: OcxParsedRequest = { modelId: "fixture", stream: true, options: {}, context: { messages: [{ role: "user", content: "search", timestamp: 0 }], tools: [] } };
+  let seen: OcxMessage[] | undefined;
+  if (kind === "runTurn") {
+    async function* stream(events: AdapterEvent[]) { yield* events; }
+    for await (const _ of runTurnWebSearchLoop(stream(searchPass(queries)), {
+      parsed: request, plan, forwardProvider: plan.forwardSidecar?.provider, forwardHeaders: plan.forwardSidecar?.headers ?? new Headers(),
+      recordSidecarOutcome: plan.forwardSidecar?.recordOutcome, abortSignal: signal,
+      dispatch: next => { seen = next.context.messages; return stream(answerPass); },
+    })) { /* drain */ }
+  } else {
+    const passes = [searchPass(queries), answerPass];
+    let events: AdapterEvent[] = [];
+    let iteration = 0;
+    const adapter: ProviderAdapter = {
+      name: "fixture",
+      buildRequest(next) {
+        if (iteration > 0) seen = structuredClone(next.context.messages);
+        events = passes[iteration++]!;
+        return { url: "https://routed.test/v1", method: "POST", headers: {}, body: "{}" };
+      },
+      fetchResponse: async (_req, ctx) => { ctx?.onPhysicalSend?.({ ordinal: 1 }); return new Response("wire"); },
+      async *parseStream() { yield* events; },
+    };
+    const response = await runWithWebSearch({
+      parsed: request, adapter, backend: plan.backend, ownKeyRow: plan.ownKeyRow, fallback: plan.fallback, keySearchSidecar: plan.keySearchSidecar, anthropicSidecar: plan.anthropicSidecar,
+      forwardProvider: plan.forwardSidecar?.provider, hostedTool: plan.hostedTool, selectedForwardHeaders: plan.forwardSidecar?.headers ?? new Headers(),
+      settings: plan.settings, maxSearches: plan.maxSearches, recordSidecarOutcome: plan.forwardSidecar?.recordOutcome, abortSignal: signal,
+      incomingMeta: { headers: new Headers(), translatorBudget: createTestTranslatorBudget() },
+    });
+    await response.text();
+  }
+  const result = seen?.find(message => message.role === "toolResult");
+  return result?.role === "toolResult" ? String(result.content) : undefined;
+}
+
+async function withWire<T>(own: Reply, helper: Reply, run: () => Promise<T>) {
+  const sent: { to: "own" | "chatgpt"; body: any }[] = [];
+  const logs: string[] = [];
+  const realFetch = globalThis.fetch;
+  const realWarn = console.warn;
+  console.warn = (...args: unknown[]) => { logs.push(args.map(String).join(" ")); };
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const to = new URL(String(input)).hostname === "chatgpt.com" ? "chatgpt" as const : "own" as const;
+    sent.push({ to, body: JSON.parse(String(init?.body)) });
+    return to === "own" ? own() : helper();
+  }) as typeof fetch;
+  try {
+    const value = await run();
+    return { value, sent, to: sent.map(s => s.to), lines: logs.filter(line => line.includes("own-key search")) };
+  } finally { globalThis.fetch = realFetch; console.warn = realWarn; }
+}
+
+const planFor = (helper: ResolvedOpenAiForwardSidecar | undefined, base = config(providers.mistral)) =>
+  planWebSearch(base, parsed(), false, providers.mistral, "step-model", helper, { providerName: "p" });
+
+for (const kind of ["http", "runTurn"] as const) describe(`the own-key search and its fallback (${kind} loop)`, () => {
+  const good: Reply = async () => Response.json(await fixture("mistral/conversation-response.json"));
+  const broken: Reply = () => new Response("busy", { status: 503 });
+  const nothing: Reply = () => Response.json({ outputs: [] });
+
+  test("a good own search never calls ChatGPT", async () => {
+    setEnv(allOn);
+    const run = await withWire(good, helperAnswer, () => runLoop(kind, planFor(chatGptHelper)!, [QUERY]));
+    expect(run.to).toEqual(["own"]);
+    expect(run.value).toContain("The last winner of the European Football Cup was Spain");
+    expect(run.lines).toEqual([expect.stringMatching(/^\[web-search\] mistral own-key search ok, 3 sources \(\d+ms\), fallback none$/)]);
+  });
+
+  for (const [name, own, result] of [["an HTTP error", broken, "failed"], ["an empty answer", nothing, "empty"]] as const) {
+    test(`${name} runs the same query once on ChatGPT, with the replaced plan's settings and hooks`, async () => {
+      setEnv(allOn);
+      const events: string[] = [];
+      const helper = { ...chatGptHelper, beforeDispatch: () => { events.push("before"); }, recordOutcome: (status: unknown) => { events.push(String(status)); } } as ResolvedOpenAiForwardSidecar;
+      const run = await withWire(own, helperAnswer, () => runLoop(kind, planFor(helper)!, [QUERY]));
+      expect(run.to).toEqual(["own", "chatgpt"]);
+      expect([run.sent[1]!.body.model, run.sent[1]!.body.input[0].content[0].text]).toEqual(["gpt-mini", QUERY]);
+      expect(events).toEqual(["before", "200"]);
+      expect(run.value).toContain("Weather now (Mon 30 Nov)");
+      expect(run.value).not.toContain("mistral sidecar");
+      expect(run.lines).toEqual([expect.stringMatching(new RegExp(`^\\[web-search\\] mistral own-key search ${result}, 0 sources \\(\\d+ms\\), fallback ok$`))]);
+      expect(run.lines.join("")).not.toContain("query-sentinel");
+      expect(run.lines.join("")).not.toContain(KEY);
+    });
+  }
+
+  test("when both fail the model gets the fallback's error", async () => {
+    setEnv(allOn);
+    const run = await withWire(broken, () => new Response("no", { status: 400 }), () => runLoop(kind, planFor(chatGptHelper)!, [QUERY]));
+    expect(run.to).toEqual(["own", "chatgpt"]);
+    expect(run.value).toContain("sidecar HTTP 400");
+    expect(run.value).not.toContain("mistral");
+    expect(run.lines).toEqual([expect.stringContaining("search failed, 0 sources")]);
+    expect(run.lines[0]).toEndWith("fallback failed");
+  });
+
+  test("a query with a fallback counts once against the search limit", async () => {
+    setEnv(allOn);
+    const run = await withWire(broken, helperAnswer, () => runLoop(kind, { ...planFor(chatGptHelper)!, maxSearches: 2 }, ["one", "two", "three"]));
+    expect(run.to).toEqual(["own", "chatgpt", "own", "chatgpt"]);
+    expect(run.value).toContain("web search limit reached");
+  });
+
+  test("a client abort during the own search never falls back", async () => {
+    setEnv(allOn);
+    const controller = new AbortController();
+    const run = await withWire(() => { controller.abort(); throw controller.signal.reason; }, helperAnswer,
+      () => runLoop(kind, planFor(chatGptHelper)!, [QUERY], controller.signal).catch(() => undefined));
+    expect(run.to).toEqual(["own"]);
+  });
+
+  test("without a ChatGPT sign-in the own key searches alone", async () => {
+    setEnv(allOn);
+    const plan = planFor(undefined)!;
+    expect([plan.backend, plan.ownKeyRow, plan.fallback, plan.forwardSidecar]).toEqual(["key", "mistral", undefined, undefined]);
+    const ok = await withWire(good, helperAnswer, () => runLoop(kind, plan, [QUERY]));
+    expect(ok.to).toEqual(["own"]);
+    expect(ok.value).toContain("The last winner of the European Football Cup was Spain");
+    const failed = await withWire(broken, helperAnswer, () => runLoop(kind, plan, [QUERY]));
+    expect(failed.to).toEqual(["own"]);
+    expect(failed.value).toContain("mistral sidecar HTTP 503");
+    expect(failed.lines[0]).toEndWith("fallback none");
+  });
+
+  test("a pinned step searches without a fallback", async () => {
+    setEnv(allOn);
+    const plan = planFor(chatGptHelper, agentRadarPinnedConfig(config(providers.mistral), { provider: "codex", accountId: "pinned" }))!;
+    expect([plan.ownKeyRow, plan.fallback]).toEqual(["mistral", undefined]);
+    const run = await withWire(broken, helperAnswer, () => runLoop(kind, plan, [QUERY]));
+    expect(run.to).toEqual(["own"]);
+  });
+});
+
+const signedIn = (base: OcxConfig): OcxConfig => ({ ...base, codexAccounts: [{ id: "acc1", email: "a@example.test", isMain: false }] });
+
+describe("the log lines of a failed search", () => {
+  test("never carry the query or the key, whichever executors ran", async () => {
+    setEnv(allOn);
+    const anthropicKey: OcxProviderConfig = { adapter: "anthropic", baseUrl: "https://api.anthropic.com", authMode: "key", apiKey: KEY };
+    const refused: Reply = () => new Response(`no ${KEY}`, { status: 400 });
+    const dropped: Reply = () => { throw new Error("connection dropped"); };
+    for (const provider of [providers.mistral, anthropicKey]) {
+      for (const reply of [refused, dropped]) {
+        const logs: string[] = [];
+        const real = { log: console.log, warn: console.warn, error: console.error };
+        const plan = planWebSearch(config(provider), parsed(), false, provider, "step-model", chatGptHelper, { providerName: "p" })!;
+        const realFetch = globalThis.fetch;
+        console.log = console.warn = console.error = (...args: unknown[]) => { logs.push(args.map(String).join(" ")); };
+        let sends = 0;
+        globalThis.fetch = (async () => { sends++; return reply(); }) as unknown as typeof fetch;
+        try { await runLoop("http", plan, [QUERY]); } finally { globalThis.fetch = realFetch; Object.assign(console, real); }
+        expect(sends).toBe(2);
+        expect(logs.join("\n")).toContain("fallback failed");
+        expect(logs.join("\n")).not.toContain("query-sentinel");
+        expect(logs.join("\n")).not.toContain(KEY);
+      }
+    }
+  });
+});
+
+describe("the request the step's provider receives", () => {
+  const forward: OcxProviderConfig = { adapter: "openai-responses", baseUrl: "https://chatgpt.com/backend-api/codex", authMode: "forward" };
+  const server = (extra: Partial<OcxConfig>): OcxConfig => ({ port: 10100, defaultProvider: "p",
+    providers: { p: providers.mistral, openai: forward, xai: keyed("https://api.x.ai/v1") }, ...extra });
+  const account = { codexAccounts: [{ id: "acc1", email: "a@example.test", isMain: false }], activeCodexAccountId: "acc1" };
+
+  /** The bytes of the one call to the step's provider. */
+  async function sentToProvider(cfg: OcxConfig, tools: unknown[]): Promise<{ body: string; names: string[] }> {
+    const bodies: string[] = [];
+    const realFetch = globalThis.fetch;
+    const realWarn = console.warn;
+    console.warn = () => {};
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (new URL(String(input)).hostname !== "api.mistral.ai") return new Response("unexpected", { status: 500 });
+      bodies.push(String(init?.body));
+      return new Response(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`,
+        { headers: { "content-type": "text/event-stream" } });
+    }) as typeof fetch;
+    const release = acquireOwnedSpendHome();
+    try {
+      const response = await handleResponses(new Request("http://localhost/v1/responses", { method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "p/step-model", stream: true, input: "search", tools }) }), cfg, { model: "", provider: "" } as RequestLogContext, {});
+      expect(response.status).toBe(200);
+      await response.text();
+    } finally { release(); globalThis.fetch = realFetch; console.warn = realWarn; }
+    expect(bodies.length).toBe(1);
+    const body = JSON.parse(bodies[0]!);
+    return { body: bodies[0]!, names: (body.tools ?? []).map((tool: any) => tool.function.name) };
+  }
+
+  for (const [bridge, images, tool, name] of [
+    ["video", { videoBridgeEnabled: true }, [], "video_gen"],
+    ["image", { bridgeEnabled: true }, [{ type: "image_generation" }], "image_gen"],
+  ] as const) {
+    test(`without a ChatGPT sign-in the ${bridge} bridge stays and no key-only search is planned`, async () => {
+      const tools = [{ type: "web_search" }, ...tool];
+      setEnv({ OPENCODEX_AGENTRADAR: "1" });
+      const today = await sentToProvider(server({ images }), tools);
+      setEnv(allOn);
+      const on = await sentToProvider(server({ images }), tools);
+      expect(on.body).toBe(today.body);
+      expect(on.names).toContain(name);
+      expect(on.names).not.toContain("web_search");
+      // Without the bridge the same company does get the key-only search.
+      expect((await sentToProvider(server({}), tools)).names).toContain("web_search");
+    });
+
+    test(`a signed-in company keeps its search over the ${bridge} bridge`, async () => {
+      setEnv(allOn);
+      saveCodexAccountCredential("acc1", { accessToken: "access-acc1", refreshToken: "refresh-acc1", expiresAt: Date.now() + 3_600_000, chatgptAccountId: "chatgpt-acc1" });
+      clearCodexUpstreamHealth();
+      const tools = [{ type: "web_search" }, ...tool];
+      setEnv({ OPENCODEX_AGENTRADAR: "1" });
+      const today = await sentToProvider(server({ images, ...account }), tools);
+      setEnv(allOn);
+      const on = await sentToProvider(server({ images, ...account }), tools);
+      expect(on.body).toBe(today.body);
+      expect(on.names).toContain("web_search");
+    });
+  }
+
+  test("a cooling ChatGPT sign-in is not signed out: the request is today's, byte for byte", async () => {
+    saveCodexAccountCredential("acc1", { accessToken: "access-acc1", refreshToken: "refresh-acc1", expiresAt: Date.now() + 3_600_000, chatgptAccountId: "chatgpt-acc1" });
+    clearCodexUpstreamHealth();
+    const cfg = server(account);
+    const tools = [{ type: "web_search" }];
+    setEnv(allOn);
+    expect((await sentToProvider(cfg, tools)).names).toContain("web_search");
+    recordCodexUpstreamOutcome(cfg, "acc1", 429);
+    try {
+      setEnv({ OPENCODEX_AGENTRADAR: "1" });
+      const today = await sentToProvider(cfg, tools);
+      setEnv(allOn);
+      const on = await sentToProvider(cfg, tools);
+      expect(on.body).toBe(today.body);
+      expect(on.names).not.toContain("web_search");
+    } finally { clearCodexUpstreamHealth(); }
+  });
+});
+
+describe("the plan with and without the fallback", () => {
+  test("any ChatGPT sign-in that cannot be used right now means no plan, never a key-only search", () => {
+    setEnv(allOn);
+    expect(planFor(undefined, signedIn(config(providers.mistral)))).toBeUndefined();
+    expect(planWebSearch(config(providers.mistral), parsed(), false, providers.mistral, "step-model", undefined, { providerName: "p", callerSignedIn: true })).toBeUndefined();
+    const authFile = join(process.env.CODEX_HOME!, "auth.json");
+    expect(existsSync(authFile)).toBe(false);
+    writeFileSync(authFile, JSON.stringify({ tokens: { access_token: "main-access", account_id: "main-account" } }));
+    try { expect(planFor(undefined)).toBeUndefined(); } finally { rmSync(authFile); }
+    expect(planFor(undefined)!.ownKeyRow).toBe("mistral");
+  });
+
+  test("every switch off: the plan is the replaced plan, and no sign-in means no plan", () => {
+    setEnv(allOn);
+    const replaced = planFor(chatGptHelper)!.fallback!;
+    setEnv({ OPENCODEX_AGENTRADAR: "1" });
+    expect(planFor(chatGptHelper)).toEqual(replaced);
+    expect([replaced.ownKeyRow, replaced.fallback]).toEqual([undefined, undefined]);
+    expect(planFor(undefined)).toBeUndefined();
+  });
+
+  test("the stall deadline covers both searches", () => {
+    setEnv(allOn);
+    const slow = { ...config(providers.mistral), webSearchSidecar: { timeoutMs: 600_000 } };
+    expect(planFor(chatGptHelper, slow)!.stallTimeoutSec).toBe(1230);
+    expect(planFor(chatGptHelper, slow)!.fallback!.stallTimeoutSec).toBe(630);
+    expect(planFor(undefined, slow)!.stallTimeoutSec).toBe(630);
+  });
+
+  test("a search that only the own key can run does not count for the native Messages lane", () => {
+    setEnv(allOn);
+    expect(searchesWithoutOwnKey(planFor(undefined))).toBe(false);
+    expect(searchesWithoutOwnKey(planFor(chatGptHelper))).toBe(true);
+    expect(searchesWithoutOwnKey(undefined)).toBe(false);
+    setEnv({});
+    expect(searchesWithoutOwnKey(planFor(chatGptHelper))).toBe(true);
+  });
+
+  test("without a sign-in every other reason for no plan stays", () => {
+    setEnv(allOn);
+    expect(planFor(undefined, { ...config(providers.mistral), webSearchSidecar: { enabled: false } })).toBeUndefined();
+    expect(planWebSearch(config(providers.mistral), parsed(), true, providers.mistral, "m", undefined)).toBeUndefined();
+    const refused = parseRequest({ model: "m", input: "search", stream: true, tools: [{ type: "web_search" }], tool_choice: "none" });
+    expect(planWebSearch(config(providers.mistral), refused, false, providers.mistral, "m", undefined)).toBeUndefined();
   });
 });

@@ -27,6 +27,9 @@ import { runXaiWebSearch, type XaiSearchOptions } from "./xai-executor";
 import { runGeminiWebSearch } from "./gemini-executor";
 import { runExaWebSearch } from "./exa-executor";
 import { runKeyWebSearch } from "./key-search-executor";
+import { runOwnKeySearch } from "./own-key-search";
+import type { AgentRadarKeySearch } from "../lib/agentradar-native-search";
+import type { SidecarPlan } from "./index";
 import type { PlannedSearchBackend } from "./sidecar-providers";
 import { pacingHeaderDeadline } from "./header-deadline";
 import { redactSecretString } from "../lib/redact";
@@ -408,6 +411,9 @@ export interface WebSearchLoopDeps {
   geminiSidecar?: { providerName: string; provider: OcxProviderConfig };
   /** Required for the internal key backend: the step's own provider, searched with its own API key. */
   keySearchSidecar?: { providerName: string; provider: OcxProviderConfig };
+  /** Set with fallback when the search runs on the step's own API key (see SidecarPlan). */
+  ownKeyRow?: AgentRadarKeySearch;
+  fallback?: SidecarPlan;
   /** Required for the exa backend: the operator key, read from config at plan unpack (L9). */
   exaApiKey?: string;
   /** Opt-in x_search options for the xai backend. */
@@ -1198,35 +1204,40 @@ export async function runWithWebSearch(deps: WebSearchLoopDeps): Promise<Respons
         // signal.aborted both after the await and in the catch (a fulfilled {error} on an aborted
         // signal would otherwise look like an ordinary degradable failure).
         try {
-          if (backend === "anthropic" && anthropicSidecar) {
-            outcome = await runAnthropicWebSearch(query, anthropicSidecar.providerName, anthropicSidecar.provider, settings, signal, anthropicSidecar.config, deps.dispatchSidecarSend);
-          } else if (backend === "xai") {
-            // L7: stored Grok OAuth to the pinned api.x.ai Responses endpoint; same
-            // never-throws contract and no Codex/OpenAI pool outcome recording (F5 parity).
-            // A missing xaiSidecar is an invariant violation — fail CLOSED with an error
-            // outcome rather than falling through to the forward-header OpenAI executor
-            // (review High: that fallthrough would be credential-sensitive).
-            outcome = deps.xaiSidecar
-              ? await runXaiWebSearch(query, deps.xaiSidecar.providerName, deps.xaiSidecar.provider, settings, deps.xaiSearchOptions ?? {}, signal)
-              : { text: "", sources: [], error: "xai backend selected without a resolved Grok OAuth provider" };
-          } else if (backend === "gemini") {
-            // L8: Antigravity CCA grounding; same fail-closed invariant stance as xai.
-            outcome = deps.geminiSidecar
-              ? await runGeminiWebSearch(query, deps.geminiSidecar.providerName, deps.geminiSidecar.provider, settings, signal)
-              : { text: "", sources: [], error: "gemini backend selected without a resolved Antigravity provider" };
-          } else if (backend === "key") {
-            // AGE-8746: the step's own API key; fail closed without its provider.
-            outcome = deps.keySearchSidecar
-              ? await runKeyWebSearch(query, deps.keySearchSidecar.provider, settings, signal)
-              : { text: "", sources: [], error: "key backend selected without a resolved provider" };
-          } else if (backend === "exa") {
-            // L9: non-LLM lane; key comes from the loop deps, never the plan. Fail closed.
-            outcome = deps.exaApiKey
-              ? await runExaWebSearch(query, deps.exaApiKey, settings, signal)
-              : { text: "", sources: [], error: "exa backend selected without an exaApiKey" };
-          } else {
-            outcome = await runWebSearch(query, hostedTool, forwardProvider!, selectedForwardHeaders, settings, signal, recordSidecarOutcome, deps.beforeSidecarDispatch);
-          }
+          const search = async (): Promise<SidecarOutcome> => {
+            if (backend === "anthropic" && anthropicSidecar) {
+              return await runAnthropicWebSearch(query, anthropicSidecar.providerName, anthropicSidecar.provider, settings, signal, anthropicSidecar.config, deps.dispatchSidecarSend);
+            } else if (backend === "xai") {
+              // L7: stored Grok OAuth to the pinned api.x.ai Responses endpoint; same
+              // never-throws contract and no Codex/OpenAI pool outcome recording (F5 parity).
+              // A missing xaiSidecar is an invariant violation — fail CLOSED with an error
+              // outcome rather than falling through to the forward-header OpenAI executor
+              // (review High: that fallthrough would be credential-sensitive).
+              return deps.xaiSidecar
+                ? await runXaiWebSearch(query, deps.xaiSidecar.providerName, deps.xaiSidecar.provider, settings, deps.xaiSearchOptions ?? {}, signal)
+                : { text: "", sources: [], error: "xai backend selected without a resolved Grok OAuth provider" };
+            } else if (backend === "gemini") {
+              // L8: Antigravity CCA grounding; same fail-closed invariant stance as xai.
+              return deps.geminiSidecar
+                ? await runGeminiWebSearch(query, deps.geminiSidecar.providerName, deps.geminiSidecar.provider, settings, signal)
+                : { text: "", sources: [], error: "gemini backend selected without a resolved Antigravity provider" };
+            } else if (backend === "key") {
+              // AGE-8746: the step's own API key; fail closed without its provider.
+              return deps.keySearchSidecar
+                ? await runKeyWebSearch(query, deps.keySearchSidecar.provider, settings, signal)
+                : { text: "", sources: [], error: "key backend selected without a resolved provider" };
+            } else if (backend === "exa") {
+              // L9: non-LLM lane; key comes from the loop deps, never the plan. Fail closed.
+              return deps.exaApiKey
+                ? await runExaWebSearch(query, deps.exaApiKey, settings, signal)
+                : { text: "", sources: [], error: "exa backend selected without an exaApiKey" };
+            } else {
+              return await runWebSearch(query, hostedTool, forwardProvider!, selectedForwardHeaders, settings, signal, recordSidecarOutcome, deps.beforeSidecarDispatch);
+            }
+          };
+          outcome = deps.ownKeyRow
+            ? await runOwnKeySearch(query, search, { row: deps.ownKeyRow, fallback: deps.fallback, headers: selectedForwardHeaders, signal, dispatchSidecarSend: deps.dispatchSidecarSend })
+            : await search();
           if (signal.aborted) throw new LoopError(499, "client closed request during web-search");
         } catch (e) {
           if (e instanceof LoopError) throw e;

@@ -183,7 +183,7 @@ async function runWebSearchInHelperScope(
       }
       const t = await res.text().catch(() => "");
       detachBodyGuard();
-      console.warn(`[web-search] sidecar HTTP ${res.status} for query "${query.slice(0, 80)}" (${Date.now() - t0}ms)`);
+      console.warn(`[web-search] sidecar HTTP ${res.status} (${Date.now() - t0}ms)`);
       const maskOutboundValues = createOutboundCredentialMask(headers, { includeAllValues: true });
       return { text: "", sources: [], error: `sidecar HTTP ${res.status}: ${redactSecretString(maskOutboundValues(t).slice(0, 200))}` };
     }
@@ -207,7 +207,7 @@ async function runWebSearchInHelperScope(
       && linkedSignal.signal.reason === abortSignal.reason
       && e === linkedSignal.signal.reason;
     recordOutcome?.(callerAborted ? "connect_neutral" : kind);
-    console.warn(`[web-search] sidecar ${kind} for query "${query.slice(0, 80)}" (${Date.now() - t0}ms)`);
+    console.warn(`[web-search] sidecar ${kind} (${Date.now() - t0}ms)`);
     return { text: "", sources: [], error: e instanceof Error ? e.message : String(e) };
   } finally {
     sidecarExit();

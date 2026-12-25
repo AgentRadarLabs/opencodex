@@ -91,9 +91,13 @@ describe("planWebSearch on these keys", () => {
     }
   });
 
-  test("on: no planned search stays none; an operator's Exa key stays", () => {
+  test("on: without a ChatGPT sign-in the key searches alone, except an :online model; an operator's Exa key stays", () => {
     setEnv(allOn);
-    expect(planWebSearch(config(providers.deepseek), parsed(), false, providers.deepseek, "m", undefined, { providerName: "p" })).toBeUndefined();
+    for (const provider of Object.values(providers)) {
+      const plan = planWebSearch(config(provider), parsed(), false, provider, "step-model", undefined, { providerName: "p" });
+      expect([plan?.backend, plan?.keySearchSidecar?.provider, plan?.fallback, plan?.forwardSidecar]).toEqual(["key", provider, undefined, undefined]);
+    }
+    expect(planWebSearch(config(providers.openrouter), parsed(), false, providers.openrouter, "vendor/step-model:online", undefined)).toBeUndefined();
     const exa = { ...config(providers.deepseek), webSearchSidecar: { backend: "exa" as const, exaApiKey: "payload-sentinel" } };
     expect(planWebSearch(exa, parsed(), false, providers.deepseek, "m", undefined, { providerName: "p" })?.backend).toBe("exa");
   });

@@ -38,6 +38,7 @@ import { runXaiWebSearch } from "./xai-executor";
 import { runGeminiWebSearch } from "./gemini-executor";
 import { runExaWebSearch } from "./exa-executor";
 import { runKeyWebSearch } from "./key-search-executor";
+import { runOwnKeySearch } from "./own-key-search";
 import { formatWebSearchResults } from "./format-result";
 import { cloneProviderOpaqueToolCallMetadata } from "../responses/provider-opaque-metadata";
 import { redactSecretString } from "../lib/redact";
@@ -352,7 +353,11 @@ export async function* runTurnWebSearchLoop(
           yield { type: "web_search_call_end", id: call.id, queries: call.queries, status: "failed" };
           return;
         }
-        outcome = await executeQuery(query, abortSignal);
+        const search = () => executeQuery(query, abortSignal);
+        outcome = plan.ownKeyRow
+          ? await runOwnKeySearch(query, search, { row: plan.ownKeyRow, fallback: plan.fallback, headers: deps.forwardHeaders ?? new Headers(),
+            signal: abortSignal, dispatchSidecarSend: deps.dispatchSidecarSend })
+          : await search();
         if (abortSignal?.aborted) {
           // The client already saw this cell's begin — close it so the UI never
           // shows a "Searching the web" spinner that never resolves.

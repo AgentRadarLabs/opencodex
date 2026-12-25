@@ -1228,7 +1228,7 @@ async function handleClaudeMessagesWithBudget(
     && nativeMessagesDeclineReason(settledRoute, anthropicBody, config, nativeSelector) === "bridge-only-policy"
     && nativeMessagesDeclineReason(settledRoute, anthropicBody, config, { ...nativeSelector, webSearchBackendAvailable: false }) === undefined) {
     const { parseRequest } = await import("../responses/parser");
-    const { planWebSearch, shouldResolveOpenAiWebSearchSidecar } = await import("../web-search");
+    const { planWebSearch, searchesWithoutOwnKey, shouldResolveOpenAiWebSearchSidecar } = await import("../web-search");
     const replayConfig = buildClaudeReplayConfig(config);
     const parsed = parseRequest(internalBody);
     let openAiSidecar: import("../providers/openai-sidecar").ResolvedOpenAiForwardSidecar | undefined;
@@ -1296,9 +1296,9 @@ async function handleClaudeMessagesWithBudget(
       } finally { probeLease?.release(); }
     }
     try {
-      nativeSelector.webSearchBackendAvailable ??= !!planWebSearch(replayConfig, parsed, false, settledRoute.provider, settledRoute.modelId, openAiSidecar, {
+      nativeSelector.webSearchBackendAvailable ??= searchesWithoutOwnKey(planWebSearch(replayConfig, parsed, false, settledRoute.provider, settledRoute.modelId, openAiSidecar, {
         admission: logIds?.admission, codexAuthPolicy: config, providerName: settledRoute.providerName,
-      });
+      }));
     } finally {
       openAiSidecar?.releaseProbeLease?.();
     }

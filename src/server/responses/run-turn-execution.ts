@@ -56,6 +56,7 @@ import { awaitThoughtSignatureDurability } from "../../responses/thought-signatu
 import { undeclaredToolCallMessage } from "../responses-undeclared-tool-guard";
 import { currentTurnToolBridgeMaps, emptyToolCatalogRefusal, guardEmptyToolCatalogEvents, guardEmptyToolCatalogStream } from "../../lib/empty-tool-catalog";
 // LOCAL PATCH (runturn-websearch)
+import { captureExplicitOpenAiCallerAuth } from "../../providers/openai-sidecar";
 import { planWebSearch } from "../../web-search";
 import { runTurnWebSearchInitialParsed, runTurnWebSearchIterationLimit, runTurnWebSearchLoop } from "../../web-search/run-turn-loop";
 import { stripReplayedSearchPairs } from "../../web-search/sidecar-search-replay";
@@ -245,6 +246,7 @@ export async function executeResponsesRunTurn(
       ? planWebSearch(config, parsed, false, route.provider, route.modelId, sidecarState.openAiSidecar, {
         admission: options.admission, codexAuthPolicy: options.codexAuthPolicy, providerName: route.providerName,
         routedTransport: "runTurn",
+        callerSignedIn: !!options.openAiSidecarAuth || !!captureExplicitOpenAiCallerAuth(req.headers, config),
       })
       : undefined;
   } catch (error) {
