@@ -2633,7 +2633,7 @@ dependencies = [
 
 [[package]]
 name = "opencodex-desktop"
-version = "2.100.30-vadymhimself.13"
+version = "2.100.30-vadymhimself.14"
 dependencies = [
  "base64 0.22.1",
  "dbus",
