@@ -190,7 +190,7 @@ const envelopeWriterRows = [
   ["src/protocols/encoders/messages.ts", 4, "original verdict construction and fixed local collection failures"],
   ["src/server/messages-native.ts", 5, "local/evidence legacy formatters, original combo and fold envelopes, owned workflow refusal projection"],
   ["src/server/claude-messages.ts", 33, "mapped local ingress/bypass constructors (incl. the AgentRadar pin on messages and count_tokens, and native-tool exact-replay refusals), original combo and defensive JSON presentation envelopes"],
-  ["src/server/agentradar-count-tokens.ts", 9, "AgentRadar exact count_tokens local refusals (image policy, replay, overflow, cancel/timeout/transport) before or around its one count send"],
+  ["src/server/agentradar-count-tokens.ts", 10, "AgentRadar exact count_tokens local refusals (held model, image policy, replay, overflow, cancel/timeout/transport) before or around its one count send"],
   ["src/server/index/serve-options.ts", 4, "fixed endpoint auth/origin bypasses"],
   ["src/server/messages-native-tool-guard.ts", 1, "deferred local guard terminal"],
   ["src/server/responses/core-combo-native.ts", 1, "AgentRadar hosted exact-replay refusal before any combo send"],
