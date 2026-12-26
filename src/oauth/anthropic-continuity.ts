@@ -81,6 +81,8 @@ export async function newerClaudeCredentialForInstance(
     ...stored, ...disk, accountId: newIdentity.accountUuid, anthropicIdentity: newIdentity,
     anthropicOrganizationScope: undefined, plan: newProof?.plan ?? null,
     organizationName: newProof?.organizationName ?? null,
+    // Another sign-in of the same person: the stored end date belongs to the old one.
+    loginEndsAt: undefined,
   } };
 }
 

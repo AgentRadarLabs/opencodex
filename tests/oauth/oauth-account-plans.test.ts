@@ -113,14 +113,17 @@ test("matching local import preserves previous plan when profile is unavailable"
 });
 test("profile-proven local rotation updates the plan", async () => {
   const stored = credential({ source: "local-cli", access: "synthetic-old", refresh: "synthetic-old-refresh",
-    expires: 1, plan: "max_20x", anthropicIdentity: bindAnthropicIdentity("synthetic-old", "synthetic-account") });
+    expires: 1, plan: "max_20x", loginEndsAt: Date.now() + 1_000, anthropicIdentity: bindAnthropicIdentity("synthetic-old", "synthetic-account") });
   writeFileSync(join(process.env.CLAUDE_CONFIG_DIR!, ".credentials.json"), JSON.stringify({ claudeAiOauth: {
     accessToken: "synthetic-access", refreshToken: "synthetic-refresh", expiresAt: Date.now() + 3_600_000,
   } }));
   anthropicFetch({ rate_limit_tier: "default_claude_max_5x" });
   const observation = await newerClaudeCredential(stored, Date.now());
   expect(observation.kind).toBe("adopt");
-  if (observation.kind === "adopt") expect(observation.credential.plan).toBe("max_5x");
+  if (observation.kind === "adopt") {
+    expect(observation.credential.plan).toBe("max_5x");
+    expect(observation.credential.loginEndsAt).toBeUndefined();
+  }
 });
 test("refresh updates observed tier and clears an observed unknown", async () => {
   await saveCredential("anthropic", credential({ expires: 1, plan: "max_20x" }));
@@ -252,6 +255,9 @@ test("a Claude sign-in keeps its end date through refreshes; a new sign-in repla
   answer({ access_token: "synthetic-access-2", refresh_token: "synthetic-refresh-2" });
   await refreshAnthropicAccountWithLock("anthropic", row.id, OAUTH_PROVIDERS.anthropic!, row.credential, { now: () => row.credential.expires });
   expect(getAccountCredential("anthropic", row.id)).toMatchObject({ access: "synthetic-access-2", loginEndsAt: endsAt });
+
+  loginSeconds = 2_592_000;
+  expect((await signIn()).credential.loginEndsAt).toBeGreaterThan(endsAt);
 
   for (const missing of [undefined, null, "2419200", 0, -5, Number.MAX_VALUE]) {
     loginSeconds = missing;
