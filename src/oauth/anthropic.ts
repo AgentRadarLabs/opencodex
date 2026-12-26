@@ -48,6 +48,7 @@ interface AnthropicTokenResponse {
   access_token: string;
   refresh_token: string;
   expires_in: number;
+  refresh_token_expires_in?: unknown;
   account?: { uuid?: string; email_address?: string };
   organization?: { uuid?: string };
 }
@@ -160,7 +161,14 @@ function credsFrom(data: AnthropicTokenResponse, refreshFallback?: string): OAut
     anthropicIdentity: bindAnthropicIdentity(data.access_token, accountUuid, data.organization?.uuid),
     accountId: typeof accountUuid === "string" && accountUuid.length > 0 ? accountUuid : undefined,
     email: typeof email === "string" && email.length > 0 ? email : undefined,
+    ...loginEnd(data.refresh_token_expires_in),
   };
+}
+
+/** The end of the sign-in when upstream names one; a missing or malformed value stays unread. */
+function loginEnd(seconds: unknown): { loginEndsAt?: number } {
+  const loginEndsAt = typeof seconds === "number" && seconds > 0 ? Date.now() + seconds * 1000 : NaN;
+  return Number.isSafeInteger(Math.floor(loginEndsAt)) ? { loginEndsAt: Math.floor(loginEndsAt) } : {};
 }
 
 async function withAccountProfile(data: AnthropicTokenResponse, signal?: AbortSignal, refreshToken?: string): Promise<OAuthCredentials> {

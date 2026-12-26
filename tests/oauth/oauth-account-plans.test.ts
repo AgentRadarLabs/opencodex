@@ -113,14 +113,17 @@ test("matching local import preserves previous plan when profile is unavailable"
 });
 test("profile-proven local rotation updates the plan", async () => {
   const stored = credential({ source: "local-cli", access: "synthetic-old", refresh: "synthetic-old-refresh",
-    expires: 1, plan: "max_20x", anthropicIdentity: bindAnthropicIdentity("synthetic-old", "synthetic-account") });
+    expires: 1, plan: "max_20x", loginEndsAt: Date.now() + 1_000, anthropicIdentity: bindAnthropicIdentity("synthetic-old", "synthetic-account") });
   writeFileSync(join(process.env.CLAUDE_CONFIG_DIR!, ".credentials.json"), JSON.stringify({ claudeAiOauth: {
     accessToken: "synthetic-access", refreshToken: "synthetic-refresh", expiresAt: Date.now() + 3_600_000,
   } }));
   anthropicFetch({ rate_limit_tier: "default_claude_max_5x" });
   const observation = await newerClaudeCredential(stored, Date.now());
   expect(observation.kind).toBe("adopt");
-  if (observation.kind === "adopt") expect(observation.credential.plan).toBe("max_5x");
+  if (observation.kind === "adopt") {
+    expect(observation.credential.plan).toBe("max_5x");
+    expect(observation.credential.loginEndsAt).toBeUndefined();
+  }
 });
 test("refresh updates observed tier and clears an observed unknown", async () => {
   await saveCredential("anthropic", credential({ expires: 1, plan: "max_20x" }));
@@ -226,3 +229,39 @@ for (const [tier, plan, label] of [["claude_max_20x", "max_20x", "Ultra"], ["ult
     expect(account).not.toHaveProperty("organization");
   });
 }
+
+test("a Claude sign-in keeps its end date through refreshes; a new sign-in replaces it", async () => {
+  // Shape measured in anthropics/claude-code#108586: the token answer names the end of the sign-in.
+  let loginSeconds: unknown = 2_419_200;
+  const answer = (extra: Record<string, unknown>) => {
+    globalThis.fetch = (async (url) => String(url).endsWith("/v1/oauth/token")
+      ? Response.json({ access_token: "synthetic-access", refresh_token: "synthetic-refresh", expires_in: 3600,
+        account: { uuid: "synthetic-account" }, ...extra })
+      : new Response(null, { status: 503 })) as typeof fetch;
+  };
+  const signIn = async () => {
+    answer({ refresh_token_expires_in: loginSeconds });
+    const flow = new AnthropicOAuthFlow({}, { codeMode: true });
+    await saveCredential("anthropic", await flow.exchangeToken("code", "state", "http://127.0.0.1/callback"));
+    return getAccountSet("anthropic")!.accounts[0]!;
+  };
+  const before = Date.now();
+  const row = await signIn();
+  const endsAt = row.credential.loginEndsAt!;
+  expect(endsAt).toBeGreaterThanOrEqual(before + 2_419_200_000);
+  expect(endsAt).toBeLessThanOrEqual(Date.now() + 2_419_200_000);
+  expect(getLoginStatus("anthropic").accounts?.[0]).toMatchObject({ loginEndsAt: endsAt, addedAt: row.addedAt });
+
+  answer({ access_token: "synthetic-access-2", refresh_token: "synthetic-refresh-2" });
+  await refreshAnthropicAccountWithLock("anthropic", row.id, OAUTH_PROVIDERS.anthropic!, row.credential, { now: () => row.credential.expires });
+  expect(getAccountCredential("anthropic", row.id)).toMatchObject({ access: "synthetic-access-2", loginEndsAt: endsAt });
+
+  loginSeconds = 2_592_000;
+  expect((await signIn()).credential.loginEndsAt).toBeGreaterThan(endsAt);
+
+  for (const missing of [undefined, null, "2419200", 0, -5, Number.MAX_VALUE]) {
+    loginSeconds = missing;
+    expect((await signIn()).credential.loginEndsAt).toBeUndefined();
+  }
+  expect(getLoginStatus("anthropic").accounts?.[0]).not.toHaveProperty("loginEndsAt");
+});
