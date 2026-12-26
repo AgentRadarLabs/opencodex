@@ -600,6 +600,7 @@ function normalizeCredential(cred: unknown): OAuthCredentials | null {
   if (candidate.organizationName !== undefined) {
     normalized.organizationName = normalizeOAuthOrganizationName(candidate.organizationName) ?? null;
   }
+  if (Number.isSafeInteger(candidate.loginEndsAt) && candidate.loginEndsAt! > 0) normalized.loginEndsAt = candidate.loginEndsAt;
   if (isCredentialSource(candidate.source)) normalized.source = candidate.source;
   if (typeof candidate.projectId === "string" && candidate.projectId.length > 0) normalized.projectId = candidate.projectId;
   if (typeof candidate.apiBaseUrl === "string" && candidate.apiBaseUrl.length > 0) {
