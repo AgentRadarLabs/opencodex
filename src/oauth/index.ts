@@ -830,7 +830,6 @@ function merged(fresh: OAuthCredentials, previous: OAuthCredentials): OAuthCrede
     ...(fresh.email === undefined && previous.email ? { email: previous.email } : {}),
     ...(fresh.accountId === undefined && previous.accountId ? { accountId: previous.accountId } : {}),
     ...(fresh.kiro === undefined && previous.kiro ? { kiro: previous.kiro } : {}),
-    // Same sign-in: a refresh answer without an end date keeps the one read at login.
     ...(fresh.loginEndsAt === undefined && previous.loginEndsAt ? { loginEndsAt: previous.loginEndsAt } : {}),
     ...(fresh.m365 === undefined && previous.m365 && fresh.accountId?.toLowerCase() === previous.accountId?.toLowerCase() ? { m365: previous.m365 } : {}),
   };
@@ -1828,10 +1827,8 @@ export interface OAuthAccountSummary {
   planLabel?: string;
   /** Anthropic display-only organization name of the grant; absent when none was observed. */
   organizationName?: string;
-  /** Epoch ms the account was first added; a later sign-in to the same account keeps it. */
-  addedAt?: number;
-  /** Epoch ms the sign-in itself ends; absent when upstream named no end. */
-  loginEndsAt?: number;
+  /** Epoch ms: when the account was first added, and when its sign-in ends if upstream named that. */
+  addedAt?: number; loginEndsAt?: number;
 }
 
 /**
@@ -1862,8 +1859,7 @@ export function getLoginStatus(provider: string, maskEmails = true, flowId?: str
     ...((provider === "anthropic" || provider === "anthropic2") && anthropicSubscriptionLabel(a.credential.plan)
       ? { planLabel: anthropicSubscriptionLabel(a.credential.plan) } : {}),
     ...((provider === "anthropic" || provider === "anthropic2") ? oauthOrganizationNameSummary(a.credential) : {}),
-    ...(a.addedAt ? { addedAt: a.addedAt } : {}),
-    ...(a.credential.loginEndsAt ? { loginEndsAt: a.credential.loginEndsAt } : {}),
+    ...(a.addedAt ? { addedAt: a.addedAt } : {}), ...(a.credential.loginEndsAt ? { loginEndsAt: a.credential.loginEndsAt } : {}),
   }));
 
   // Expired access tokens can still count as logged in with a usable refresh token.

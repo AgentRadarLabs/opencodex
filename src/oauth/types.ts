@@ -90,7 +90,7 @@ export type OAuthCredentials = {
   organizationName?: string | null;
   /**
    * AgentRadar: epoch ms at which the sign-in itself ends (Anthropic `refresh_token_expires_in`).
-   * Refreshing never moves it later. Display only: no request or refresh decision reads it.
+   * Refreshing never moves it later, and a refresh answer without it keeps the one read at login. Display only: no request or refresh decision reads it.
    */
   loginEndsAt?: number;
   /**
