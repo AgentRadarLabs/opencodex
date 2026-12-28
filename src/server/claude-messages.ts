@@ -1890,7 +1890,9 @@ function thinkingProjectionForPreview(config: OcxConfig, modelId: string): Claud
 }
 
 export async function handleClaudeCountTokens(...args: Parameters<typeof handleClaudeCountTokensInner>): Promise<Response> {
-  return normalizeMessagesProxyRefusal(args[0], await handleClaudeCountTokensInner(...args));
+  const response = await normalizeMessagesProxyRefusal(args[0], await handleClaudeCountTokensInner(...args));
+  if (process.env.OPENCODEX_AGENTRADAR === "1") console.warn(`[count-tokens] answer status=${response.status}`); // AGE-7846: no [request] line here
+  return response;
 }
 async function handleClaudeCountTokensInner(
   req: Request,
@@ -1954,14 +1956,22 @@ async function handleClaudeCountTokensInner(
     const resolvedModel = resolveInboundModel(model, cc);
     captureClaudeInbound("count_tokens", raw, resolvedModel, req.headers.get("anthropic-beta") ?? undefined);
     // As generation: a pinned count never takes the caller-credential passthrough.
+    let passthroughRefused = false;
     if (!agentRadarAccountPin(req.headers) && wantsNativePassthrough(req, config, requestPolicy, model, cc)) {
-      // AGE-2440 (fork): the same ocxr1 thinking drop as the caller's native Messages send, so the count matches the turn it measures.
-      return await anthropicNativePassthrough(req, config, { model, provider: "anthropic-native", surface: "claude" }, undefined,
+      // AGE-2440 (fork): ocxr1 thinking dropped as on the native send. AGE-7846: a refused own-credential count (401/403/404) keeps the estimate below, no pool count.
+      const passed = await anthropicNativePassthrough(req, config, { model, provider: "anthropic-native", surface: "claude" }, undefined,
         dropForeignAnthropicThinking(raw, undefined).body as Rec, "/v1/messages/count_tokens");
+      if (process.env.OPENCODEX_AGENTRADAR !== "1") return passed;
+      const counts = await import("./agentradar-count-tokens");
+      const fellBack = counts.countFallbackStatus(passed.status, false);
+      counts.logCountTokensUpstream(passed.status, false, fellBack, "passthrough");
+      if (!fellBack) return passed;
+      await passed.body?.cancel().catch(() => {});
+      passthroughRefused = true;
     }
     // A thread delta would undercount; refuse it exactly as the translated Messages path does.
     if (carriesMessageThread(raw)) return messageThreadUnsupportedResponse();
-    if (process.env.OPENCODEX_AGENTRADAR === "1") {
+    if (process.env.OPENCODEX_AGENTRADAR === "1" && !passthroughRefused) {
       const exact = await (await import("./agentradar-count-tokens")).agentRadarExactCountTokens(
         req, config, cc, raw, countFastRow !== null, ingress.admission);
       if (exact) return exact;
