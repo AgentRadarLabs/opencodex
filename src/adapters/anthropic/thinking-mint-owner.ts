@@ -1,4 +1,5 @@
 import { anthropicOpaqueFingerprint } from "../anthropic-rejection-memo";
+import { OCX_REASONING_PREFIX } from "../../responses/reasoning-envelope";
 
 /**
  * Which Anthropic account minted a signed `thinking` block (or a `redacted_thinking` blob).
@@ -7,6 +8,9 @@ import { anthropicOpaqueFingerprint } from "../anthropic-rejection-memo";
  * assistant turn, so after an account change the old account's blocks come back on every later
  * turn, mixed with the new account's own. Only blocks known to be minted by a different account
  * are dropped; a block of unknown origin (another process, a restart, evicted) is always kept.
+ * AGE-2440 (12-20): a thinking block whose signature is the proxy's own `ocxr1:` envelope was made
+ * for a turn another AI served (the Claude-facing form of its reasoning) and was never signed by
+ * Anthropic, so it is dropped for every Anthropic account, in this process or after a restart.
  * Process-local and bounded.
  */
 type Rec = Record<string, unknown>;
@@ -31,6 +35,8 @@ export function rememberAnthropicThinkingMint(block: unknown, owner: string, now
 
 function foreign(block: unknown, owner: string, now: number): boolean {
   if (!isRec(block) || (block.type !== "thinking" && block.type !== "redacted_thinking")) return false;
+  if (block.type === "thinking" && typeof block.signature === "string" && block.signature.startsWith(OCX_REASONING_PREFIX)) return true;
+  if (!owner) return false;
   const fingerprint = anthropicOpaqueFingerprint(block);
   const mint = fingerprint ? mints.get(fingerprint) : undefined;
   if (!mint) return false;
@@ -42,19 +48,20 @@ function foreign(block: unknown, owner: string, now: number): boolean {
 }
 
 /**
- * The body to send on `owner`: assistant blocks minted by another account removed, an assistant
- * turn left empty removed. Returns `body` itself when nothing is dropped, so a conversation that
- * never changed account sends the same bytes.
+ * The body to send on `owner`: assistant blocks minted by another account, and thinking blocks
+ * carrying the proxy's `ocxr1:` envelope, removed; an assistant turn left empty removed. With no
+ * owner (no account binding) only the `ocxr1:` blocks go. Returns `body` itself when nothing is
+ * dropped, so a conversation that stayed on Claude sends the same bytes.
  */
-export function dropForeignAnthropicThinking(body: Readonly<Rec>, owner: string, now = Date.now()): { body: Readonly<Rec>; dropped: number } {
+export function dropForeignAnthropicThinking(body: Readonly<Rec>, owner: string | undefined, now = Date.now()): { body: Readonly<Rec>; dropped: number } {
   const source = body.messages;
-  if (!owner || !Array.isArray(source)) return { body, dropped: 0 };
+  if (!Array.isArray(source)) return { body, dropped: 0 };
   let dropped = 0;
   let messages: unknown[] | undefined;
   source.forEach((message, index) => {
     let next: unknown = message;
     if (isRec(message) && message.role === "assistant" && Array.isArray(message.content)) {
-      const kept = message.content.filter(block => !foreign(block, owner, now));
+      const kept = message.content.filter(block => !foreign(block, owner ?? "", now));
       if (kept.length !== message.content.length) {
         dropped += message.content.length - kept.length;
         next = kept.length > 0 ? { ...message, content: kept } : undefined;

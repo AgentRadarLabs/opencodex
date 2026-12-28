@@ -4,10 +4,13 @@ import { requiresVisionPreprocessing } from "../vision";
 import type { SidecarSettings } from "./executor";
 import type { CodexAuthPolicyConfig } from "../codex/auth-context";
 import { isCodexReserveRequestEligible } from "../codex/loopback-target";
+import { hasChatGptSignIn } from "../codex/chatgpt-sign-in";
 import type { DataPlaneAdmission } from "../server/auth-cors";
 import type { ResolvedOpenAiForwardSidecar } from "../providers/openai-sidecar";
 import { resolveSidecarAuth, resolveAnthropicHelperInstance, withAnthropicHelperRefusal } from "../sidecar/auth";
 import { validateXaiSearchOptions, type XaiSearchOptions } from "./xai-executor";
+import { agentRadarKeySearch, type AgentRadarKeySearch } from "../lib/agentradar-native-search";
+import { agentRadarPin } from "../lib/agentradar-account-pin";
 import type { OcxWebSearchSidecarConfig } from "../types";
 import { DEFAULT_STALL_TIMEOUT_SEC, providerConnectTimeoutMs, providerStallTimeoutSec } from "../stall-timeout";
 import { buildWebSearchTool, extractHostedWebSearch, WEB_SEARCH_TOOL_NAME } from "./synthetic-tool";
@@ -18,6 +21,7 @@ import {
   resolveSidecarBackend,
   xaiSearchOptionsFromConfig,
   type AnthropicSidecarProvider,
+  type PlannedSearchBackend,
   type WebSearchBackendId,
 } from "./sidecar-providers";
 
@@ -27,6 +31,7 @@ export { runAnthropicWebSearch, parseAnthropicSidecarSSE } from "./anthropic-exe
 export { runXaiWebSearch, parseXaiResponsesSSE, validateXaiSearchOptions, type XaiSearchOptions } from "./xai-executor";
 export { runGeminiWebSearch, mapCcaGroundedResponse } from "./gemini-executor";
 export { runExaWebSearch, mapExaSearchResponse } from "./exa-executor";
+export { runKeyWebSearch } from "./key-search-executor";
 export {
   findAnthropicSidecarProvider,
   findGeminiSidecarProvider,
@@ -104,7 +109,7 @@ export function webSearchStallTimeoutSec(
 
 export interface SidecarPlan {
   /** Which executor runs the search. Anthropic does not require a forward provider. */
-  backend: WebSearchBackendId;
+  backend: PlannedSearchBackend;
   /** Present for the openai backend (ChatGPT forward path); undefined for anthropic. */
   forwardSidecar?: ResolvedOpenAiForwardSidecar;
   /** Present for the anthropic backend (stored-OAuth /v1/messages path); undefined for openai. */
@@ -113,6 +118,12 @@ export interface SidecarPlan {
   xaiSidecar?: { providerName: string; provider: OcxProviderConfig };
   /** Present for the gemini backend (Antigravity CCA grounding path). */
   geminiSidecar?: { providerName: string; provider: OcxProviderConfig };
+  /** Present for the internal key backend: the step's own provider, whose row picks the request (src/web-search/key-search-executor.ts). */
+  keySearchSidecar?: { providerName: string; provider: OcxProviderConfig };
+  /** Set when the search runs on the step's own API key: the row that was switched on. */
+  ownKeyRow?: AgentRadarKeySearch;
+  /** The plan the own-key search replaced; it runs once when that search gives nothing. Absent without a ChatGPT sign-in and on a pinned step. */
+  fallback?: SidecarPlan;
   /** Opt-in x_search options for the xai backend (validated at the management layer and again in the executor). */
   xaiSearchOptions?: XaiSearchOptions;
   /** Presence marker for the exa backend — the API key itself never rides the plan. */
@@ -145,7 +156,54 @@ export function shouldResolveOpenAiWebSearchSidecar(
  * (native gpt already searches server-side), a forward provider exists, the sidecar isn't disabled,
  * and the caller forwarded ChatGPT auth. Returns undefined otherwise (request takes the normal path).
  */
-export function planWebSearch(
+export function planWebSearch(...args: Parameters<typeof planSidecarWebSearch>): SidecarPlan | undefined {
+  return onTheStepsOwnKey(planSidecarWebSearch(...args), args[3], args[0], args[4], args[6]?.providerName, args[1], args[6]?.callerSignedIn);
+}
+
+/** False for no plan and for a search that exists only because of the step's own key (no sign-in could run it). */
+export function searchesWithoutOwnKey(plan: SidecarPlan | undefined): boolean {
+  return !!plan && (!plan.ownKeyRow || !!plan.fallback);
+}
+
+/**
+ * AGE-8746: on AgentRadar a search that would run on another account (a ChatGPT login, a stored Claude, Grok or Gemini sign-in) runs instead on the
+ * company's own Anthropic or Gemini key that served the step, when that key's row is switched on (src/lib/agentradar-native-search.ts).
+ * The replaced plan stays as the fallback. With no ChatGPT sign-in at all the own key is the only way to search, so there it adds one.
+ */
+function onTheStepsOwnKey(plan: SidecarPlan | undefined, provider: OcxProviderConfig, config: OcxConfig, modelId: string,
+  providerName: string | undefined, parsed: OcxParsedRequest, callerSignedIn?: boolean): SidecarPlan | undefined {
+  // No usable ChatGPT helper: the openai plan has nothing to run on.
+  const noHelper = plan?.backend === "openai" && !plan.forwardSidecar;
+  const unchanged = noHelper ? undefined : plan;
+  // Only a search on a signed-in account is replaced; an operator's own Exa key is not another account's.
+  const row = plan && plan.backend !== "exa" ? agentRadarKeySearch(provider) : undefined;
+  if (!plan || !row) return unchanged;
+  // OpenRouter adds its own web plugin to an ":online" model: a second search on the key, so that plan stays as it was.
+  if (row === "openrouter" && modelId.endsWith(":online")) return unchanged;
+  // A sign-in that cannot be used right now keeps today's request: a synthetic tool that comes and goes would change the cached prefix.
+  if (noHelper && (callerSignedIn || hasChatGptSignIn(config))) return undefined;
+  // A typed server search already rides the step's own request to Anthropic; a synthetic tool would replace it and change the request.
+  if (noHelper && row === "anthropic" && parsed._anthropicServerTools?.some(tool => String(tool.type).startsWith("web_search_"))) return undefined;
+  const { forwardSidecar: _forward, anthropicSidecar: _anthropic, xaiSidecar: _xai, geminiSidecar: _gemini, keySearchSidecar: _key, xaiSearchOptions: _x,
+    exaConfigured: _exa, settings, ...rest } = plan;
+  const keyed = { providerName: providerName ?? row, provider };
+  // A pinned step never searches on another account.
+  const fallback = noHelper || agentRadarPin(config) ? undefined : plan;
+  const own = { ...rest, ownKeyRow: row, ...(fallback ? { fallback,
+    // Both searches run with nothing sent to the client, so the stall deadline covers the two.
+    stallTimeoutSec: Math.max(rest.stallTimeoutSec, Math.ceil(finiteCeil(settings.timeoutMs, 0) * 2 / 1000) + STALL_MARGIN_SEC) } : {}) };
+  // Anthropic: the model the Claude helper search already uses; Gemini: the step's own model, one the key already serves.
+  const ownSettings = { model: row === "anthropic" ? DEFAULT_ANTHROPIC_SIDECAR_MODEL : modelId, reasoning: settings.reasoning, timeoutMs: settings.timeoutMs,
+    describeImages: settings.describeImages };
+  // The raw-search rows and OpenRouter run through one internal backend that dispatches by the provider's row; OpenRouter's
+  // helper chat call runs on the step's own model like Gemini's.
+  if (row === "anthropic") return { ...own, backend: "anthropic", anthropicSidecar: { ...keyed, config }, settings: ownSettings };
+  return row === "gemini"
+    ? { ...own, backend: "gemini", geminiSidecar: keyed, settings: ownSettings }
+    : { ...own, backend: "key", keySearchSidecar: keyed, settings: ownSettings };
+}
+
+function planSidecarWebSearch(
   config: OcxConfig,
   parsed: OcxParsedRequest,
   isPassthrough: boolean,
@@ -157,6 +215,8 @@ export function planWebSearch(
     codexAuthPolicy?: CodexAuthPolicyConfig;
     providerName?: string;
     routedTransport?: "http" | "runTurn";
+    /** The caller brought its own ChatGPT sign-in with the request. */
+    callerSignedIn?: boolean;
   } = {},
 ): SidecarPlan | undefined {
   if (!parsed._webSearch || isPassthrough) return undefined;
@@ -266,7 +326,7 @@ export function planWebSearch(
   }
 
   // OpenAI backend: needs a ChatGPT login (main) and a forward provider to reach server-side web_search.
-  if (!openAiSidecar) return undefined;
+  // Without one the plan carries no forwardSidecar, and onTheStepsOwnKey drops it unless the step's own key can search.
   return {
     backend: "openai",
     forwardSidecar: openAiSidecar,

@@ -10,7 +10,9 @@ import type { ResponsesEffects } from "./response-effects";
 import type { ResponsesSendBudget } from "./request-send-budget";
 import { formatErrorResponse } from "../../bridge";
 import { agentRadarHelperRefusal } from "./request-sidecar-auth";
-import { planWebSearch, buildWebSearchTool, runWithWebSearch } from "../../web-search";
+import { agentRadarPinSearchesOnItself } from "../../lib/agentradar-account-pin";
+import { planWebSearch, buildWebSearchTool, runWithWebSearch, searchesWithoutOwnKey } from "../../web-search";
+import { captureExplicitOpenAiCallerAuth } from "../../providers/openai-sidecar";
 import { createRegisteredAdvisorPlan } from "./advisor-plan-slot";
 import { ADVISOR_TOOL_NAME, advisorToolAllowed, createAdvisorSidecarStep, withoutAdvisorChoice } from "./advisor-slot";
 import { advisorServerToolDestination, hasAdvisorServerTools, withholdAdvisorServerTools } from "../../adapters/anthropic/advisor-tool";
@@ -315,11 +317,16 @@ export async function executeResponsesSidecars(
   // LOCAL PATCH (runturn-websearch): runTurn adapters run their own web-search
   // loop inside executeResponsesRunTurn (src/web-search/run-turn-loop.ts); the
   // fetch-path loop below stays non-runTurn-only.
+  const callerSignedIn = !!options.openAiSidecarAuth || !!captureExplicitOpenAiCallerAuth(requestContext.req.headers, config);
+  // A search only the step's own key can run does not displace a media bridge the request would get without it.
+  const unlessMediaBridge = async (plan: ReturnType<typeof planWebSearch>) => plan && !searchesWithoutOwnKey(plan)
+    && (await planImageBridge(config, parsed, route.provider) || (parsed.stream && await planVideoBridge(config, parsed, route.provider)))
+    ? undefined : plan;
   const wsPlan = !routedCompaction
-    ? planWebSearch(config, parsed, false, route.provider, route.modelId, openAiSidecar, {
+    ? await unlessMediaBridge(planWebSearch(config, parsed, false, route.provider, route.modelId, openAiSidecar, {
       admission: options.admission, codexAuthPolicy: options.codexAuthPolicy, providerName: route.providerName,
-      routedTransport: transportState.adapter.runTurn ? "runTurn" : "http",
-    })
+      routedTransport: transportState.adapter.runTurn ? "runTurn" : "http", callerSignedIn,
+    }))
     : undefined;
   const canRunWebSearch = !!wsPlan && !transportState.adapter.runTurn;
   // A required synthetic call still needs one paired result when no other permitted tool
@@ -340,9 +347,9 @@ export async function executeResponsesSidecars(
   // same synthetic tool and keeps the same replayed searches, so Anthropic reads the ordinary
   // request's cached prefix instead of rewriting it (#7307).
   const summaryWsPlan = routedCompaction && parsed._summaryWebSearch
-    ? planWebSearch(config, { ...parsed, _webSearch: parsed._summaryWebSearch }, false, route.provider, route.modelId,
+    ? await unlessMediaBridge(planWebSearch(config, { ...parsed, _webSearch: parsed._summaryWebSearch }, false, route.provider, route.modelId,
       openAiSidecar, { admission: options.admission, codexAuthPolicy: options.codexAuthPolicy,
-        providerName: route.providerName, routedTransport: "http" })
+        providerName: route.providerName, routedTransport: "http", callerSignedIn }))
     : undefined;
   delete parsed._summaryWebSearch;
   if (summaryWsPlan) {
@@ -354,7 +361,7 @@ export async function executeResponsesSidecars(
   // Replayed search pairs call the synthetic web_search tool only the sidecar declares (#7269).
   if (!wsPlan && !summaryWsPlan) stripReplayedSearchPairs(parsed);
   const vidPlan = !routedCompaction ? await planVideoBridge(config, parsed, route.provider) : undefined;
-  if (options.agentRadarAccount && ((wsPlan && !(options.agentRadarAccount.provider === "claude" && wsPlan.backend === "anthropic")) || imgPlan || vidPlan)) {
+  if (options.agentRadarAccount && ((wsPlan && !agentRadarPinSearchesOnItself(options.agentRadarAccount, wsPlan.backend)) || imgPlan || vidPlan)) {
     return formatErrorResponse(400, "invalid_request_error", agentRadarHelperRefusal(options.agentRadarAccount));
   }
   // Hosted loops rebuild per iteration from spread copies; they share one per-message effort turn (#6895).
@@ -934,6 +941,9 @@ export async function executeResponsesSidecars(
       anthropicSidecar: wsPlan.anthropicSidecar,
       xaiSidecar: wsPlan.xaiSidecar,
       geminiSidecar: wsPlan.geminiSidecar,
+      keySearchSidecar: wsPlan.keySearchSidecar,
+      ownKeyRow: wsPlan.ownKeyRow,
+      fallback: wsPlan.fallback,
       xaiSearchOptions: wsPlan.xaiSearchOptions,
       // The exa key never rides the plan: read it from config at unpack time (L9).
       ...(wsPlan.exaConfigured ? { exaApiKey: config.webSearchSidecar?.exaApiKey } : {}),

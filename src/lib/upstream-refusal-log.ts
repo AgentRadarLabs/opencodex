@@ -8,8 +8,10 @@ import { sanitizeLogMetadataString } from "./redact";
  *
  * The line carries only the HTTP status, the provider and model ids, the `type` / `code` / `param`
  * of the provider's JSON error envelope, a fixed error `class`, the recognized `anthropic-beta` flag
- * names and the outgoing body size. It never carries the envelope's `message`, a request or response
- * body, a header value, a credential or an account id: `message` is free text that providers echo
+ * names, the retry count the request told the provider (`x-stainless-retry-count`, digits only: 1 or more
+ * proves a client resend; 0 proves nothing, as lanes that do not forward the client's headers send the
+ * gateway's own default 0) and the outgoing body size. It never carries the envelope's `message`, a
+ * request or response body, any other header value, a credential or an account id: `message` is free text that providers echo
  * client content into. It is read only to be matched against {@link REFUSAL_CLASS_TABLE}, and the
  * line carries the matching row's fixed word (or `other`), never a matched substring. `type`, `code`
  * and `param` are provider strings too, so each is logged verbatim only when it is a short
@@ -139,6 +141,15 @@ export interface UpstreamRefusal extends RefusalEnvelopeFields {
   betas?: string[];
   /** `anthropic-beta` values that are not on the allow-list: counted, never printed. */
   betasOther?: number;
+  /** The request's `x-stainless-retry-count` as sent upstream: up to 6 digits, `?` for any other value; absent when not sent.
+   * 1 or more is a client resend; 0 can also be the gateway's own default (client-fingerprint), so it does not prove a first send. */
+  sentRetry?: string;
+}
+
+/** The retry count the request carried, as a log-safe token: digits only, else `?`. */
+export function sentRetryField(value: string | null | undefined): string | undefined {
+  if (value === null || value === undefined) return undefined;
+  return /^\d{1,6}$/.test(value) ? value : "?";
 }
 
 /** A caller header longer than this is not parsed and counts as one unnamed value. */
@@ -178,6 +189,7 @@ export function logUpstreamRefusal(refusal: UpstreamRefusal): void {
     + envelopeField("class", refusal.class)
     + (refusal.betas && refusal.betas.length > 0 ? ` betas=${JSON.stringify(refusal.betas.join(","))}` : "")
     + (refusal.betasOther ? ` betasOther=${refusal.betasOther}` : "")
+    + (refusal.sentRetry !== undefined ? ` sentRetry=${refusal.sentRetry}` : "")
     + ` bytes=${refusal.bytes ?? "-"}`,
   );
 }
@@ -218,9 +230,12 @@ export function observeUpstreamRefusal(
   const bytes = outgoingBodyBytes(context.body);
   if (bytes !== undefined) base.bytes = bytes;
   try {
-    const beta = summarizeBetaHeader(context.headers === undefined ? null : new Headers(context.headers).get("anthropic-beta"));
+    const headers = context.headers === undefined ? undefined : new Headers(context.headers);
+    const beta = summarizeBetaHeader(headers?.get("anthropic-beta"));
     if (beta.names.length > 0) base.betas = beta.names;
     if (beta.other > 0) base.betasOther = beta.other;
+    const sentRetry = sentRetryField(headers?.get("x-stainless-retry-count"));
+    if (sentRetry !== undefined) base.sentRetry = sentRetry;
   } catch { /* an unreadable header set adds nothing to the line */ }
   let copy: Response;
   try {

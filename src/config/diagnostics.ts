@@ -333,8 +333,8 @@ function anthropicRequestCompressionError(value: unknown): string | null {
   const raw = rawConfigRecord(value);
   if (!raw || !Object.hasOwn(raw, "anthropicRequestCompression")) return null;
   const mode = raw.anthropicRequestCompression;
-  if (mode === undefined || mode === "off" || mode === "gzip") return null;
-  return "schema_invalid: anthropicRequestCompression: must be \"off\" or \"gzip\"";
+  if (mode === undefined || mode === "off" || mode === "gzip" || mode === "zstd") return null;
+  return "schema_invalid: anthropicRequestCompression: must be \"off\", \"gzip\" or \"zstd\"";
 }
 
 function upstreamHistorySlimConfigError(value: unknown): string | null {

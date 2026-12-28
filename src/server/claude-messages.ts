@@ -41,6 +41,7 @@ import {
   type MessagesDirectPlan,
 } from "./messages-antigravity-direct";
 import { AnthropicRequestError, applyClassifierEffortOverride, callerCacheRetention, DesktopModelMappingUnavailableError, extractOcxEffortDirective, extractOcxRouteDirective, nativeAnthropicProjection, resolveClaudeClassifierRoute, resolveInboundModel, type ClaudeCacheKeySource } from "../claude/inbound";
+import { dropForeignAnthropicThinking } from "../adapters/anthropic/thinking-mint-owner";
 import { nativeReasoningTag, type NativeReasoningOwner } from "../responses/reasoning-replay-cache";
 import { isKnownDesktop3pModelId, resolveDesktop3pAlias } from "../claude/desktop-3p";
 import { recoverDesktop3pAliasIfNeeded } from "../claude/desktop-3p-startup";
@@ -945,6 +946,8 @@ async function handleClaudeMessagesWithBudget(
       let projectedBody: Rec;
       try {
         projectedBody = nativeAnthropicProjection(anthropicBody, translatorBudget);
+        // AGE-2440 (fork): thinking blocks still carrying an ocxr1 envelope were never signed by Anthropic; it refuses them with a 400.
+        projectedBody = dropForeignAnthropicThinking(projectedBody, undefined).body as Rec;
       } catch (err) {
         if (!isTranslatorBudgetExceededError(err)) throw err;
         if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 413, { closeReason: "non_stream" });
@@ -1225,7 +1228,7 @@ async function handleClaudeMessagesWithBudget(
     && nativeMessagesDeclineReason(settledRoute, anthropicBody, config, nativeSelector) === "bridge-only-policy"
     && nativeMessagesDeclineReason(settledRoute, anthropicBody, config, { ...nativeSelector, webSearchBackendAvailable: false }) === undefined) {
     const { parseRequest } = await import("../responses/parser");
-    const { planWebSearch, shouldResolveOpenAiWebSearchSidecar } = await import("../web-search");
+    const { planWebSearch, searchesWithoutOwnKey, shouldResolveOpenAiWebSearchSidecar } = await import("../web-search");
     const replayConfig = buildClaudeReplayConfig(config);
     const parsed = parseRequest(internalBody);
     let openAiSidecar: import("../providers/openai-sidecar").ResolvedOpenAiForwardSidecar | undefined;
@@ -1293,9 +1296,9 @@ async function handleClaudeMessagesWithBudget(
       } finally { probeLease?.release(); }
     }
     try {
-      nativeSelector.webSearchBackendAvailable ??= !!planWebSearch(replayConfig, parsed, false, settledRoute.provider, settledRoute.modelId, openAiSidecar, {
+      nativeSelector.webSearchBackendAvailable ??= searchesWithoutOwnKey(planWebSearch(replayConfig, parsed, false, settledRoute.provider, settledRoute.modelId, openAiSidecar, {
         admission: logIds?.admission, codexAuthPolicy: config, providerName: settledRoute.providerName,
-      });
+      }));
     } finally {
       openAiSidecar?.releaseProbeLease?.();
     }
@@ -1956,7 +1959,9 @@ async function handleClaudeCountTokensInner(
     // As generation: a pinned count never takes the caller-credential passthrough.
     let passthroughRefused = false;
     if (!agentRadarAccountPin(req.headers) && wantsNativePassthrough(req, config, requestPolicy, model, cc)) {
-      const passed = await anthropicNativePassthrough(req, config, { model, provider: "anthropic-native", surface: "claude" }, undefined, raw, "/v1/messages/count_tokens");
+      // AGE-2440 (fork): the same ocxr1 thinking drop as the caller's native Messages send, so the count matches the turn it measures.
+      const passed = await anthropicNativePassthrough(req, config, { model, provider: "anthropic-native", surface: "claude" }, undefined,
+        dropForeignAnthropicThinking(raw, undefined).body as Rec, "/v1/messages/count_tokens");
       // AGE-7846: as the exact count, a refused count (401/403/404) on the caller's own credential keeps the local estimate
       // below; the pool's exact count is skipped, so no other account is tried.
       if (process.env.OPENCODEX_AGENTRADAR !== "1") return passed;

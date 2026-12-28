@@ -1182,7 +1182,7 @@ export interface OcxConfig extends OcxLinkHomeConfig, CodexAccountLoginConfig {
   /** Prefer other identities, reserving the current native sign-in as pool fallback. */
   codexPreserveSignedInAccount?: boolean;
   /** New-session account rotation strategy for the Codex pool. Default quota (today's behaviour). */
-  accountPoolStrategy?: OcxAccountPoolRotationStrategy | "reset-first";
+  accountPoolStrategy?: OcxAccountPoolRotationStrategy | "reset-first" | "preserve-long-quota";
   /** Successful new-session binds retained on one round-robin selection. Default 1; range 1..100. */
   accountPoolStickyLimit?: number;
   /** Consecutive non-2xx upstream responses before switching future new threads. Default 3. 0 = disabled. */
@@ -1225,11 +1225,11 @@ export interface OcxConfig extends OcxLinkHomeConfig, CodexAccountLoginConfig {
    */
   upstreamRequestCompression?: "off" | "gzip" | "zstd";
   /**
-   * AgentRadar fork: opt-in gzip of Anthropic Messages HTTP request bodies (`https://api.anthropic.com/v1/messages`).
+   * AgentRadar fork: opt-in gzip or zstd of Anthropic Messages HTTP request bodies (`https://api.anthropic.com/v1/messages`).
    * Omitted, "off", or any other value = identity, the default. Same size window and final-send rule as
-   * `upstreamRequestCompression`; Anthropic accepts only gzip, so there is no zstd option.
+   * `upstreamRequestCompression`. "zstd" is an opt-in probe (AGE-8743): Anthropic may refuse it with a 415.
    */
-  anthropicRequestCompression?: "off" | "gzip";
+  anthropicRequestCompression?: "off" | "gzip" | "zstd";
   /**
    * Answer an ambiguous reset this proxy refuses to replay with a retryable 502 instead of 429.
    * Codex retries 5xx but never 429; enabling this accepts a possible duplicate inference.
