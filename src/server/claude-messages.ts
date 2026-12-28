@@ -1891,8 +1891,7 @@ function thinkingProjectionForPreview(config: OcxConfig, modelId: string): Claud
 
 export async function handleClaudeCountTokens(...args: Parameters<typeof handleClaudeCountTokensInner>): Promise<Response> {
   const response = await normalizeMessagesProxyRefusal(args[0], await handleClaudeCountTokensInner(...args));
-  // AGE-7846: count_tokens writes no [request] line, so an AgentRadar gateway logs the status it answers (no text).
-  if (process.env.OPENCODEX_AGENTRADAR === "1") console.warn(`[count-tokens] answer status=${response.status}`);
+  if (process.env.OPENCODEX_AGENTRADAR === "1") console.warn(`[count-tokens] answer status=${response.status}`); // AGE-7846: no [request] line here
   return response;
 }
 async function handleClaudeCountTokensInner(
@@ -1959,11 +1958,9 @@ async function handleClaudeCountTokensInner(
     // As generation: a pinned count never takes the caller-credential passthrough.
     let passthroughRefused = false;
     if (!agentRadarAccountPin(req.headers) && wantsNativePassthrough(req, config, requestPolicy, model, cc)) {
-      // AGE-2440 (fork): the same ocxr1 thinking drop as the caller's native Messages send, so the count matches the turn it measures.
+      // AGE-2440 (fork): ocxr1 thinking dropped as on the native send. AGE-7846: a refused own-credential count (401/403/404) keeps the estimate below, no pool count.
       const passed = await anthropicNativePassthrough(req, config, { model, provider: "anthropic-native", surface: "claude" }, undefined,
         dropForeignAnthropicThinking(raw, undefined).body as Rec, "/v1/messages/count_tokens");
-      // AGE-7846: as the exact count, a refused count (401/403/404) on the caller's own credential keeps the local estimate
-      // below; the pool's exact count is skipped, so no other account is tried.
       if (process.env.OPENCODEX_AGENTRADAR !== "1") return passed;
       const counts = await import("./agentradar-count-tokens");
       const fellBack = counts.countFallbackStatus(passed.status, false);
