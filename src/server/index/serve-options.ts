@@ -954,7 +954,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         // The Integrations page reports whether a Cursor client has reached this proxy; the
         // recorder keeps only a bounded User-Agent value and a timestamp, in memory.
         recordCursorSeen(req.headers);
-        const providerContentRevisions = new Map<string, string>();
+        const providerContentRevisions = new Map<string, string>(), unaskedProviders = new Set<string>();
         // Entitlement resolution and imports can outlive the gather that chose these rows.
         const canInstallAliases = () => config === ctx.config
           && [...providerContentRevisions].every(([provider, revision]) => observeModelCacheRevision(provider) === revision);
@@ -962,7 +962,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         let modelEntitlements;
         try {
           [goModels, modelEntitlements] = await Promise.all([
-            fetchAllModels(config, { providerContentRevisions, allowSuperseded: true, publishProjection: projection => { config = projection; } }),
+            fetchAllModels(config, { providerContentRevisions, unaskedProviders, allowSuperseded: true, publishProjection: projection => { config = projection; } }),
             // Codex sends its own client_version on this request, and upstream filters the
             // entitlement roster by it. Passing it through is what stops an entitled account
             // being told it cannot use models a newer client can (#2886).
@@ -1258,7 +1258,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
             .flatMap(({ id, metadataId }) => expandedNativeModelRow(id, metadataId)),
           ...routedRows.flat(),
         ];
-        return jsonResponse({ object: "list", data }, 200, req, policy);
+        return jsonResponse({ object: "list", data, ...(!listScope && unaskedProviders.size > 0 ? { unasked: [...unaskedProviders].sort() } : {}) }, 200, req, policy);
       }
 
       // Remote compaction v1 (codex-rs with Feature::RemoteCompactionV2 off — the default).
