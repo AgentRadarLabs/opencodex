@@ -16,6 +16,11 @@ export interface OcxWebSearchSidecarConfig {
    * Anthropic API — see resolveSidecarBackend).
    */
   backend?: "openai" | "anthropic" | "xai" | "gemini" | "exa";
+  /**
+   * The one stored Grok account the "xai" backend may search on (AgentRadar: the account a Grok pin names). Unset: the active
+   * Grok account, as before. Set: that account only, and no plan at all when it is missing, paused or needs a new sign-in.
+   */
+  xaiAccountId?: string;
   /** Sidecar model that runs the real server-side web_search (must be a native ChatGPT model). */
   model?: string;
   /**

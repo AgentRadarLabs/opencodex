@@ -111,6 +111,36 @@ test.each(CONSUME)("POST %s refuses admin-token and remembered-admin callers; a 
   expect(upstream).not.toHaveBeenCalled();
 });
 
+test.each(CONSUME.slice(0, 3))("POST %s on an AgentRadar gateway lets the admin token reach validation; remembered-admin stays refused", async (path, body, validation) => {
+  const before = process.env.OPENCODEX_AGENTRADAR;
+  process.env.OPENCODEX_AGENTRADAR = "1";
+  try {
+    const config = loadConfig();
+    const front = await dispatch(config, adminToken(config), "POST", path, body);
+    expect(front.status).toBe(400);
+    expect(await front.json()).toMatchObject(validation);
+    for (const caller of [await remembered(config, false), await remembered(config, true)]) {
+      expect((await dispatch(config, caller, "POST", path, body)).status).toBe(403);
+    }
+    expect(upstream).not.toHaveBeenCalled();
+  } finally {
+    if (before === undefined) delete process.env.OPENCODEX_AGENTRADAR;
+    else process.env.OPENCODEX_AGENTRADAR = before;
+  }
+});
+
+test("POST /api/grok/reset-coupons/consume keeps refusing the admin token on an AgentRadar gateway", async () => {
+  const before = process.env.OPENCODEX_AGENTRADAR;
+  process.env.OPENCODEX_AGENTRADAR = "1";
+  try {
+    const config = loadConfig();
+    expect((await dispatch(config, adminToken(config), "POST", "/api/grok/reset-coupons/consume", { operationId: "not-a-uuid" })).status).toBe(403);
+  } finally {
+    if (before === undefined) delete process.env.OPENCODEX_AGENTRADAR;
+    else process.env.OPENCODEX_AGENTRADAR = before;
+  }
+});
+
 test.each([
   ["/api/codex-auth/reset-credits", { error: "accountId required" }],
   ["/api/grok/reset-coupons", { error: { code: "no_account" } }],

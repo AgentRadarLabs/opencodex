@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { handleClaudeMessages } from "../../src/server/claude-messages";
+import { handleClaudeCountTokens, handleClaudeMessages } from "../../src/server/claude-messages";
 import { nativeAnthropicProjection } from "../../src/claude/inbound";
 import { anthropicToResponsesTranslation } from "../../src/claude/inbound";
 import { responsesSseToAnthropicSse } from "../../src/claude/outbound";
@@ -350,10 +350,22 @@ describe("Claude native reasoning provenance", () => {
         expect(response.status).toBe(200);
         expect(seen).toHaveLength(1);
         const wire = seen[0]!;
+        // AGE-2440 (fork): every thinking block signed with the proxy's ocxr1 envelope is dropped before an Anthropic send
+        // (Anthropic never signed it and refuses it with a 400), so this all-ocxr1 assistant turn goes as a whole.
         const assistant = (wire.messages as Array<{ role: string; content: Array<{ signature?: string }> }>).find(message => message.role === "assistant");
-        expect(assistant?.content).toHaveLength(1);
-        expect(assistant?.content[0]?.signature).toBe(encodeReasoningEnvelope({ txt: "Visible plan." }));
+        expect(assistant).toBeUndefined();
         expect(JSON.stringify(wire)).not.toContain(blobOnly);
+        expect(JSON.stringify(wire)).not.toContain(OCX_REASONING_PREFIX);
+        if (branch === "caller") {
+          // AGE-2440 (fork): the caller's count_tokens passthrough measures the body the caller's Messages send carries, ocxr1 blocks dropped.
+          seen.length = 0;
+          const count = await handleClaudeCountTokens(new Request("http://localhost/v1/messages/count_tokens", {
+            method: "POST", headers: { "content-type": "application/json", "x-api-key": "sk-ant-fixture" }, body: JSON.stringify(raw),
+          }), cfg);
+          await count.text();
+          expect(seen).toHaveLength(1);
+          expect(JSON.stringify(seen[0])).not.toContain(OCX_REASONING_PREFIX);
+        }
       } finally { globalThis.fetch = previousFetch; }
     }
   });

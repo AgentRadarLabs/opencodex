@@ -17,7 +17,7 @@ import { formatClientRetryAfter } from "../lib/client-retry-after";
 import { agentRadarAccountPin, agentRadarPinnedConfig } from "../lib/agentradar-account-pin";
 import { createTranslatorBudget, isTranslatorBudgetExceededError } from "../lib/translator-budget";
 import { applyUpstreamRecoveryInit } from "../lib/upstream-retry";
-import { anthropicSessionKeyFromParts } from "../oauth/anthropic-routing";
+import { AnthropicModelCreditsError, anthropicSessionKeyFromParts } from "../oauth/anthropic-routing";
 import { publicOAuthAuthenticationErrorMessage } from "../oauth";
 import { createProtocolEnvelope } from "../protocols/envelope";
 import { featuresFromMessagesBody } from "../protocols/features";
@@ -59,6 +59,16 @@ export function agentRadarCanonicalCombo(config: OcxConfig, cc: OcxConfig["claud
 export function agentRadarComboSeed(config: OcxConfig, cc: OcxConfig["claudeCode"], body: Rec): string | undefined {
   if (!agentRadarCanonicalCombo(config, cc, body)) return undefined;
   return createHash("sha256").update(canonicalJson(Object.fromEntries(SEED_FIELDS.filter(key => Object.hasOwn(body, key)).map(key => [key, body[key]])))).digest("hex");
+}
+
+/** AGE-7846: one `[count-tokens]` line per upstream count answer (status, pin, fallback); never request or reply text. */
+export function logCountTokensUpstream(status: number, pinned: boolean, fellBack: boolean, lane: "exact" | "passthrough"): void {
+  console.warn(`[count-tokens] upstream status=${status} lane=${lane} pin=${pinned ? 1 : 0} fallback=${fellBack ? 1 : 0}`);
+}
+
+/** AGE-7846: an upstream count answer that falls back to the local estimate instead of reaching the caller. */
+export function countFallbackStatus(status: number, pinned: boolean): boolean {
+  return status === 403 || status === 404 || (status === 401 && !pinned);
 }
 
 export async function agentRadarExactCountTokens(
@@ -145,14 +155,20 @@ export async function agentRadarExactCountTokens(
         provider = { ...provider, apiKey: binding.snapshot.accessToken };
         providerAccountUuid = binding.providerAccountUuid;
       } catch (error) {
+        // AGE-4873: a held model is the provider's credits refusal, not a sign-in one.
+        if (error instanceof AnthropicModelCreditsError) {
+          const response = anthropicErrorResponse(429, error.message, "rate_limit_error");
+          response.headers.set("retry-after", String(error.retryAfterSeconds));
+          return response;
+        }
         // Fail closed for a pin: never estimate as if its own account had answered.
         if (pin) return anthropicErrorResponse(401, publicOAuthAuthenticationErrorMessage(error), "authentication_error");
         return undefined;
       }
     }
 
-    // Count what the Messages lane would send on this account: blocks another account minted left out.
-    const countSource = () => binding ? dropForeignAnthropicThinking(raw, binding.snapshot.accountId).body : raw;
+    // Count what the Messages lane would send on this account: blocks another account minted, and ocxr1 envelopes, left out.
+    const countSource = () => dropForeignAnthropicThinking(raw, binding?.snapshot.accountId).body;
     let built: ReturnType<typeof buildAnthropicMessagesPassthroughRequest>;
     try {
       translatorBudget.chargeRetained(Buffer.byteLength(JSON.stringify(raw)), { kind: "request_copies" });
@@ -198,6 +214,12 @@ export async function agentRadarExactCountTokens(
       );
       const read = await readBoundedResponseBytes(upstream, { signal, maxBytes: COUNT_MAX_BYTES });
       if (read.oversized) return anthropicErrorResponse(502, "Anthropic token count body exceeded safe limit", "api_error");
+      // AGE-7846 (12-20): the trial pool's subscription sign-in got 403 on count_tokens while /v1/messages served on the same
+      // account. A refused count (403/404, or 401 off a pin) keeps the caller's local estimate; no other account is tried.
+      // A pinned 401 is still relayed: the pin fails closed on its own credential.
+      const fellBack = countFallbackStatus(upstream.status, Boolean(pin));
+      logCountTokensUpstream(upstream.status, Boolean(pin), fellBack, "exact");
+      if (fellBack) return undefined;
       const retryAfter = formatClientRetryAfter(upstream.headers.get("retry-after"));
       return new Response(read.bytes.slice(), {
         status: upstream.status,

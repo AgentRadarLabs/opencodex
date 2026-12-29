@@ -1677,6 +1677,8 @@ export async function prepareResponsesTransport(
       if (err instanceof OAuthAccountPausedError) {
         return markProxyError(formatErrorResponse(403, "permission_error", publicOAuthAuthenticationErrorMessage(err)), publicOAuthErrorPresentation(err));
       }
+      // AGE-4873: a pinned call on a held model is a rate refusal, not a sign-in one.
+      if (err instanceof AnthropicAccountCooldownError) return anthropicPoolCooldownResponse(err, { comboAttempt: options.comboAttempt, logCtx });
       return markProxyError(formatErrorResponse(401, "authentication_error", publicOAuthAuthenticationErrorMessage(err)), publicOAuthErrorPresentation(err));
     }
   }

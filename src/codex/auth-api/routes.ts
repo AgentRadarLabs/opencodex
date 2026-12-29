@@ -1,4 +1,4 @@
-import { hasHumanDashboardSession } from "../../server/management/consent-session";
+import { hasHumanDashboardSession, isAgentRadarFrontSpend } from "../../server/management/consent-session";
 import type { ManagementContext } from "../../server/management/context";
 import { handleCodexAccountPreservation } from "./account-preservation";
 import { persistCodexAccountSelection } from "./account-selection";
@@ -396,7 +396,7 @@ export async function handleCodexAuthAPI(
     if (body.strategy !== undefined) {
       const parsed = parseCodexAccountPoolStrategy(body.strategy);
       if (parsed === null) {
-        return jsonResponse({ error: 'strategy must be one of: quota, round-robin, fill-first, reset-first, reset-near-weighted' }, 400);
+        return jsonResponse({ error: 'strategy must be one of: quota, round-robin, fill-first, reset-first, reset-near-weighted, preserve-long-quota' }, 400);
       }
       nextStrategy = parsed;
     }
@@ -523,7 +523,7 @@ async function consumeResetCreditRoute(
   req: Request, config: OcxConfig, mode: "generic" | "selected" | "confirmed",
   session: Pick<ManagementContext, "principal" | "guiSessionIssuance">,
 ): Promise<Response> {
-  if (!hasHumanDashboardSession(session)) {
+  if (!hasHumanDashboardSession(session) && !isAgentRadarFrontSpend(session)) {
     return jsonResponse({ error: { code: "session_required", message: "Spending a reset requires a dashboard session." } }, 403);
   }
   const body = (await req.json().catch(() => ({}))) as {

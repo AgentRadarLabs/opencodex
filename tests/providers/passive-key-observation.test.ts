@@ -556,6 +556,25 @@ test("AGE-6145: a gzip-compressed Anthropic send still gives the passive observa
   } finally { parser.mockRestore(); bindUpstreamRequestCompressionConfig(null); observations.clearPassiveKeyLimits(name); }
 });
 
+test("AGE-8743: a zstd-compressed Anthropic send still gives the passive observation its model", async () => {
+  const name = "anthropic-zstd";
+  const config: OcxConfig = { port: 0, defaultProvider: name, providers: { [name]: { adapter: "anthropic", authMode: "key",
+    baseUrl: "https://api.anthropic.com", apiKey: "synthetic-key", models: ["model"] } } };
+  let sent: RequestInit | undefined;
+  const send = passiveKeyPhysicalFetch(trusted(async (_input, request) => { sent = request; return response(); }), config, name, routedProviderConfig(name, config.providers[name]!));
+  const parser = spyOn(wireModel, "extractPassiveWireModel");
+  bindUpstreamRequestCompressionConfig({ anthropicRequestCompression: "zstd" });
+  try {
+    const body = JSON.stringify({ model: "model", messages: [{ role: "user", content: "x".repeat(4096) }] });
+    await sendWithConnectionPolicy(send, "https://api.anthropic.com/v1/messages", { method: "POST", headers: { "x-api-key": "synthetic-key" }, body });
+    expect(new Headers(sent?.headers).get("content-encoding")).toBe("zstd");
+    expect(typeof sent?.body).not.toBe("string");
+    expect(parser).toHaveBeenCalledTimes(1);
+    expect(parser.mock.calls[0]![0]).toBe(body);
+    expect(parser.mock.results[0]!.value).toBe("model");
+  } finally { parser.mockRestore(); bindUpstreamRequestCompressionConfig(null); observations.clearPassiveKeyLimits(name); }
+});
+
 test("a same-origin non-inference target cannot publish passive limits", async () => {
   const config = fixture("wrong-path");
   const send = passiveKeyPhysicalFetch(trusted(async () => response()), config, "wrong-path", routedProviderConfig("wrong-path", config.providers["wrong-path"]!));

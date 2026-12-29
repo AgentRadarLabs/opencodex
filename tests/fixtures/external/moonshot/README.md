@@ -1,0 +1,1 @@
+Source: https://platform.kimi.ai/docs/api/tools-search.md ("Response Example"), read 2026-12-23. search-response.json is that example, unchanged. Request shape (POST /v1/tools/search, Bearer key, text_query/limit/include_content/timeout_seconds) is on the same page; it lists api.moonshot.ai only, the api.moonshot.cn host is the same service at the vendor's China address.

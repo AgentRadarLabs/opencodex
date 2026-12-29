@@ -27,7 +27,8 @@ import {
   submitManualLoginCode,
   upsertOAuthProvider,
 } from "../../oauth";
-import { removeCredential } from "../../oauth/store";
+import { getAccountSet, removeCredential } from "../../oauth/store";
+import { isProviderApiKeyPaused } from "../../providers/api-key-pause-state";
 import { providerDestinationResolvedError } from "../../lib/destination-policy";
 import { enrichProviderFromCatalog, listKeyLoginProviders } from "../../oauth/key-providers";
 import { deriveProviderPresets } from "../../providers/derive";
@@ -59,7 +60,8 @@ import type { OcxClaudeCodeConfig, OcxClaudeDesktopProfile, OcxConfig, OcxCustom
 import type { DesktopProfileModel } from "../../claude/desktop-profile";
 import { drainAndShutdown } from "../lifecycle";
 import { filterRequestLogs, getRequestLogEntries, type RequestLogEntry } from "../request-log";
-import { creditChargeUnrepresentable, estimateAttemptCost, estimateComboCost, estimateRequestCost, serviceTierContext, normalizeCostTokens, tokensPerSecond, type MatchedPrice } from "../../usage/cost";
+import { creditChargeUnrepresentable, estimateAttemptCost, estimateComboCost, estimateRequestCost, isMeasuredStatus, serviceTierContext, normalizeCostTokens, tokensPerSecond, type MatchedPrice } from "../../usage/cost";
+import { isValidTotalOnlyTokens } from "../../usage/totals";
 import { costTokensWithinBound, isRepresentableCreditCount } from "../../usage/credit-billing";
 import type { PersistedUsageAttempt, PersistedUsageEntry } from "../../usage/log";
 import { usageModelPriceOptions } from "../../usage/model-identity";
@@ -85,7 +87,7 @@ export function parseDebugLogQuery(url: URL): { after: number; limit: number } {
 
 export type MetricUnavailableReason =
   | "usage_missing" | "usage_unsupported" | "output_missing" | "invalid_duration"
-  | "price_unmatched" | "invalid_cache_breakdown"
+  | "price_unmatched" | "pricing_inputs_missing" | "invalid_cache_breakdown"
   | "invalid_usage" | "combo_attempt_unavailable"
   | "ttft_missing" | "decode_window_missing" | "decode_window_too_short"
   // The row is credit-priced, but `providerCredits x creditPriceUsd` cannot be represented (an
@@ -119,7 +121,7 @@ export type CostResult =
   | { kind: "partial"; subtotalUsd: number; unpricedAttempts: number }
   | { kind: "unavailable"; reason: MetricUnavailableReason };
 
-export type MetricSource = Pick<RequestLogEntry, "provider" | "model" | "durationMs" | "firstOutputMs" | "genStartMs" | "lastOutputMs" | "protocolTrace" | "usageStatus" | "usage" | "requestedServiceTier" | "configuredServiceTier" | "responseServiceTier" | "tierOutcome" | "routeDecision" | "cacheProvenance"> & {
+export type MetricSource = Pick<RequestLogEntry, "provider" | "model" | "durationMs" | "firstOutputMs" | "genStartMs" | "lastOutputMs" | "protocolTrace" | "usageStatus" | "usage" | "totalTokens" | "requestedServiceTier" | "configuredServiceTier" | "responseServiceTier" | "tierOutcome" | "routeDecision" | "cacheProvenance"> & {
   /** Request time; selects dated tier prices such as the Ultrafast schedule. */
   timestamp?: number;
   attempts?: readonly PersistedUsageAttempt[];
@@ -225,7 +227,12 @@ export function unavailableCostReason(entry: MetricSource): MetricUnavailableRea
     if (entry.attempts.length === 0) return "usage_missing";
     return isCreditCostUnrepresentable(entry) ? "credit_cost_unrepresentable" : "combo_attempt_unavailable";
   }
-  if (!entry.usage || entry.usageStatus === "unreported") return "usage_missing";
+  if (!entry.usage || entry.usageStatus === "unreported") {
+    // Upstream 2.100.30: a measured row with a valid stored total but no usage breakdown is
+    // "pricing_inputs_missing", not "usage_missing". A Combo (attempts defined) returned above.
+    return !entry.usage && isMeasuredStatus(entry.usageStatus) && isValidTotalOnlyTokens(entry.totalTokens)
+      ? "pricing_inputs_missing" : "usage_missing";
+  }
   if (entry.usageStatus === "unsupported") return "usage_unsupported";
   if (isCreditCostUnrepresentable(entry)) return "credit_cost_unrepresentable";
   const tokens = normalizeCostTokens(entry.usage);
@@ -384,6 +391,13 @@ export function requestLogDto(
   };
 }
 
+/** A provider never signed in, without a key, or with every account or its key paused is not asked by choice, not by failure. */
+function hasDiscoveryCredential(name: string, provider: OcxProviderConfig | undefined): boolean {
+  if (provider?.authMode === "oauth") return getAccountSet(name)?.accounts.some(account => account.paused !== true) ?? false;
+  if (provider?.authMode === "key" && !provider.apiKey && !provider.apiKeyPool?.length) return false;
+  return !isProviderApiKeyPaused(provider);
+}
+
 /**
  * Live routed-provider models for the proxy's /api/* and /v1/models endpoints. Delegates to the
  * canonical, TTL-cached `gatherRoutedModels` (single source of truth) — so the GUI/codex endpoints
@@ -398,6 +412,8 @@ export async function fetchAllModels(
     /** The response renders visibility from this detached state. */
     publishProjection?: (projection: OcxConfig) => void;
     allowSuperseded?: boolean;
+    /** Filled with the providers that have a credential but could not be asked for their models (AGE-8509). */
+    unaskedProviders?: Set<string>;
   } = {},
 ): Promise<CatalogModel[]> {
   // A Remote Link read: no upstream, no initial selection, no write (#6959).
@@ -412,6 +428,9 @@ export async function fetchAllModels(
     providerContentRevisions: revisions,
   });
   const authoritative = new Set(outcomes.filter(outcome => outcome.state === "authoritative").map(outcome => outcome.provider));
+  for (const { provider, state } of outcomes) {
+    if (state === "degraded" && hasDiscoveryCredential(provider, config.providers[provider])) options.unaskedProviders?.add(provider);
+  }
   const superseded = [...revisions].filter(([provider, revision]) => observeModelCacheRevision(provider) !== revision);
   if (superseded.length > 0) {
     const { allowSuperseded, publishProjection } = options;
@@ -419,7 +438,9 @@ export async function fetchAllModels(
     for (const [provider, revision] of superseded) {
       const readable = readableSupersededModelDiscovery(provider, revision);
       if (readable === null) throw new CatalogGatherBusyError();
-      if (readable === "caller-local") authoritative.add(provider);
+      if (readable !== "caller-local") continue;
+      authoritative.add(provider);
+      options.unaskedProviders?.delete(provider);
     }
     const projection = projectSupersededModelDiscovery(config, discoveryBaseline, models,
       [...authoritative]);
