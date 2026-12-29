@@ -65,6 +65,9 @@ socket lifetime and retention limits;
 `src/server/responses/fetch-helpers.ts` keeps the explicit-proxy WS path and history slimming;
 `src/server/responses/codex-ws-send-accounting.ts` keeps observe-only combo bookings at the physical
 receipt. The selected WebSocket executor captures recovery admission for a proxy delta.
+Auto observes the model and tier on each accepted create, including continuations and recovery.
+On HTTP fallback the [sent model and tier](../providers/jev-decision.md#loaded-advisory-quota) stay bound
+through turn-state redemption and input slimming only when each replacement matches the outgoing body.
 
 `src/server/management/system-routes.ts` exposes content-free send/reference byte counters.
 They compare WS JSON frames with full JSON, not compressed HTTP or interface billing.
@@ -87,6 +90,12 @@ owns the initial send, it settles the delta's deferred report before reserving a
 permit and subtracts that early report from its ordinary send count. Observe-only Combo
 sends settle the initial booking through the physical receipt. The helper's live allowance
 includes deferred reports and credits only its own unsettled prepaid booking.
+
+Before requesting a recovery slot or physical permit, the exchange checks the original
+cache-miss frame and prelude for a no-retry header and checks the frame, including flat incomplete_details, with the same
+[bounded replay envelope walker](../data-planes/replay-refusals.md) as stream preflight. The
+exchange projects the fixed refusal and its client retry directive directly, retaining a recognized
+code even when it appeared in a nested cause or details entry.
 
 Recovery reserves a fresh seed for the selected pool and account when spend is enforced.
 The seed keeps its own estimate and stays independent of other pending reservations.

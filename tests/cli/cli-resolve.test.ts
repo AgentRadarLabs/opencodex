@@ -15,6 +15,7 @@ import {
 } from "../../src/server/proxy-liveness";
 import type { ConfigDiagnostics } from "../../src/config";
 import { repoPath } from "../helpers/repo-root";
+import { pinnedServiceHomeShellAssignments } from "../../src/service/definition";
 
 const OWNERSHIP_NONE = { kind: "none", revision: 0 } as const;
 const OWNERSHIP_OWNED = {
@@ -723,3 +724,130 @@ test("resolve human output names the supervisor and absence never probes it", as
     else expect(lines.join(" ")).not.toContain("supervisor:");
   }
 });
+
+test("a Desktop bundle's resolve names the command for a skewed runtime and nothing else does (#8938)", async () => {
+  const bundle = { ocx: "C:\\OpenCodex\\ocx.exe", desktop: "C:\\OpenCodex\\opencodex-desktop.exe", platform: "win32" as const };
+  const npmState = {
+    kind: "state", revision: 2, needsRepair: false,
+    state: { version: 2, codexHome: "C:\\c", opencodexHome: "C:\\o", backend: "scheduler", bunPath: "C:\\npm\\bun.exe", cliPath: "C:\\npm\\src\\cli\\index.ts" },
+  } as const;
+  async function skewWith(io: Parameters<typeof runResolve>[1]) {
+    const lines: string[] = [];
+    const code = await runResolve({ json: true }, {
+      ...ioOwnership(), configDir: () => "/h", cliVersion: () => "2.100.5",
+      readDiagnostics: () => ({ config: {}, source: "default", error: null } as ConfigDiagnostics),
+      findLive: async () => fakeLive({ version: "2.100.3" }), stdout: { log: value => lines.push(value) },
+      resolveState: () => npmState,
+      ...io,
+    });
+    expect(code).toBe(0);
+    return JSON.parse(lines[0]!).versionSkew as { relation: string; warning: string; remedy?: string };
+  }
+  const desktop = await skewWith({ desktopBundle: () => bundle });
+  expect(desktop.relation).toBe("cli-newer");
+  // A Windows scheduler service on the npm runtime moves onto the bundled runtime.
+  expect(desktop.remedy).toBe('& "C:\\OpenCodex\\ocx.exe" service install');
+  expect(desktop.warning).toContain(desktop.remedy!);
+  const terminal = await skewWith({ desktopBundle: () => null });
+  expect(terminal.relation).toBe("cli-newer");
+  expect(terminal.remedy).toBeUndefined();
+  // An unreadable install state is unknown: today's warning, no remedy, so the shell still attaches.
+  const unreadable = await skewWith({ desktopBundle: () => bundle, resolveState: () => { throw new Error("EACCES"); } });
+  expect(unreadable.remedy).toBeUndefined();
+  expect(unreadable.warning).toContain("does not match the running proxy");
+});
+
+
+test("resolve projects the registered service and whether it runs this CLI's executable (#8938)", async () => {
+  const exe = "C:\\OpenCodex\\ocx.exe";
+  async function serviceWith(resolveState: () => unknown, live = true) {
+    const lines: string[] = [];
+    await runResolve({ json: true }, {
+      ...ioOwnership(), configDir: () => "/h", cliVersion: () => "2.100.5",
+      readDiagnostics: () => ({ config: {}, source: "default", error: null } as ConfigDiagnostics),
+      findLive: async () => (live ? fakeLive({ version: "2.100.5" }) : null), stdout: { log: value => lines.push(value) },
+      resolveState: resolveState as never, execPath: () => exe,
+    });
+    return JSON.parse(lines[0]!).service;
+  }
+  const record = (bunPath: string, cliPath: string | null, backend?: string) => ({
+    kind: "state", revision: 1, needsRepair: false,
+    state: { version: 2, codexHome: "C:\\c", opencodexHome: "C:\\o", bunPath, cliPath, ...(backend ? { backend } : {}) },
+  });
+  const win = process.platform === "win32";
+  expect(await serviceWith(() => record("c:\\opencodex\\OCX.EXE", null))).toEqual(
+    win ? { state: "registered", backend: "scheduler", runtime: "this-cli" } : { state: "registered", runtime: "other" });
+  expect(await serviceWith(() => record("C:\\npm\\bun.exe", "C:\\npm\\src\\cli\\index.ts", "native"))).toMatchObject({ state: "registered", runtime: "other" });
+  expect(await serviceWith(() => ({ kind: "none", revision: 0, needsRepair: false }))).toEqual({ state: "none" });
+  expect(await serviceWith(() => { throw new Error("EACCES"); })).toEqual({ state: "unknown" });
+});
+
+
+const RESTART_BUNDLE = {
+  ocx: "/Applications/OpenCodex.app/Contents/MacOS/ocx",
+  desktop: "/Applications/OpenCodex.app/Contents/MacOS/opencodex-desktop",
+  platform: "darwin" as const,
+};
+const RESTART_STATE = {
+  version: 2, codexHome: "/c", opencodexHome: "/h", bunPath: RESTART_BUNDLE.ocx, cliPath: null,
+} as const;
+const RESTART_REGISTERED = { kind: "state", revision: 2, needsRepair: false, state: RESTART_STATE } as const;
+type ResolveTestIo = NonNullable<Parameters<typeof runResolve>[1]>;
+
+/** Run resolve against this bundle's registered LaunchAgent; report the flag, probe count and expected job command. */
+async function resolveBundledRestart(overrides: ResolveTestIo) {
+  const lines: string[] = [];
+  const commands: string[] = [];
+  const inspectManager: NonNullable<ResolveTestIo["inspectManager"]> = (pid, port, deps) => {
+    expect([pid, port, deps?.platform]).toEqual([4242, 10110, "darwin"]);
+    commands.push(deps!.expectedCommand!(port));
+    return overrides.inspectManager?.(pid, port, deps)
+      ?? { kind: "bound", backend: "launchd", managerPid: 4242, pid: 4242, childNeedsSeparateStop: false };
+  };
+  expect(await runResolve({ json: true }, {
+    ...ioOwnership(), configDir: () => "/h", cliVersion: () => "2.100.21",
+    readDiagnostics: () => ({ config: {}, source: "default", error: null } as ConfigDiagnostics),
+    findLive: async () => fakeLive({ version: "2.100.17" }),
+    inspectSupervision: () => ({ kind: "none" }),
+    resolveOwnership: () => OWNERSHIP_NONE,
+    resolveState: () => RESTART_REGISTERED,
+    desktopBundle: () => RESTART_BUNDLE,
+    execPath: () => RESTART_BUNDLE.ocx,
+    ...overrides,
+    inspectManager,
+    stdout: { log: line => lines.push(line) },
+  })).toBe(0);
+  return { flag: JSON.parse(lines[0]!).restartBundledService as true | undefined, commands };
+}
+
+/** The job must run this bundle's executable on the live port with the registration's homes. */
+function expectBundledJobCommand(command: string | undefined): void {
+  expect(command?.startsWith(pinnedServiceHomeShellAssignments("/c", "/h"))).toBe(true);
+  expect(command).toContain(RESTART_BUNDLE.ocx);
+  expect(command).toContain("--port 10110");
+}
+
+test("resolve authorizes automatic restart only for an older proxy bound to this macOS bundle's service", async () => {
+  const authorized = await resolveBundledRestart({});
+  expect(authorized.flag).toBe(true);
+  expect(authorized.commands).toHaveLength(1);
+  expectBundledJobCommand(authorized.commands[0]);
+
+  const unbound = await resolveBundledRestart({ inspectManager: () => ({ kind: "unknown", reason: "job does not own proxy PID" }) });
+  expect([unbound.flag, unbound.commands.length]).toEqual([undefined, 1]);
+
+  for (const overrides of [
+    { findLive: async () => fakeLive({ version: "2.100.22" }) },
+    { findLive: async () => fakeLive({ version: "2.100.21" }) },
+    { findLive: async () => fakeLive({ version: "2.100.17", source: "config" }) },
+    { findLive: async () => fakeLive({ version: "2.100.17", role: "client" }) },
+    { resolveOwnership: () => OWNERSHIP_OWNED },
+    { resolveState: () => ({ ...RESTART_REGISTERED, state: { ...RESTART_STATE, opencodexHome: "/other" } }) },
+    { resolveState: () => ({ ...RESTART_REGISTERED, state: { ...RESTART_STATE, bunPath: "/usr/local/bin/ocx" } }) },
+    { resolveState: () => ({ ...RESTART_REGISTERED, state: { ...RESTART_STATE, launcherPath: "/opt/opencodex/bin/ocx-launcher" } }) },
+    { desktopBundle: () => ({ ...RESTART_BUNDLE, platform: "linux" as const }) },
+  ] satisfies ResolveTestIo[]) {
+    expect(await resolveBundledRestart(overrides)).toEqual({ flag: undefined, commands: [] });
+  }
+});
+

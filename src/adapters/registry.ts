@@ -11,6 +11,8 @@ import { createCodeBuddyAdapter } from "./codebuddy/adapter";
 import { createQoderAdapter } from "./qoder/adapter";
 import { createStepCliAdapter } from "./step-cli/adapter";
 import { createCommandCodeAdapter } from "./command-code";
+import { createCursorAcpAdapter } from "./cursor-acp/adapter";
+import { createVibeAcpAdapter } from "./vibe-acp/adapter";
 import { createDevinAdapter } from "./devin";
 import { createGoogleAdapter } from "./google";
 import { createKiroAdapter } from "./kiro";
@@ -24,6 +26,7 @@ import type { OcxProviderConfig } from "../types";
 import { createAdapterTierMetadata } from "../providers/fastwire";
 import { withInputMediaGuard } from "./input-media-guard";
 import { withCommandCodeDecisionModelGuard } from "./command-code-decision-guard";
+import { withEmbeddingModelGuard } from "./embedding-model-guard";
 
 export type AdapterCacheRetention = "none" | "short" | "long";
 
@@ -52,9 +55,11 @@ export type AdapterWire =
   | "google"
   | "kiro"
   | "cursor"
+  | "cursor-acp"
   | "devin"
   | "zed"
-  | "agy-acp";
+  | "agy-acp"
+  | "vibe-acp";
 
 export type AdapterMutationContract =
   | "codex-owned"
@@ -146,6 +151,13 @@ export const ADAPTER_REGISTRY = {
     create: (provider: OcxProviderConfig, _context: AdapterFactoryContext) =>
       (require("./cursor") as typeof import("./cursor")).createCursorAdapter(provider),
   },
+  "cursor-acp": {
+    // The official Cursor CLI over the Agent Client Protocol (`cursor-agent --disable-auto-update acp`),
+    // keeping the existing Connect/protobuf `cursor` adapter intact.
+    wire: "cursor-acp",
+    mutation: "codex-owned",
+    create: (provider: OcxProviderConfig, _context: AdapterFactoryContext) => createCursorAcpAdapter(provider),
+  },
   devin: {
     wire: "devin",
     mutation: "codex-owned",
@@ -170,6 +182,13 @@ export const ADAPTER_REGISTRY = {
     wire: "agy-acp",
     mutation: "codex-owned",
     create: (provider: OcxProviderConfig, _context: AdapterFactoryContext) => createAgyAcpAdapter(provider),
+  },
+  "vibe-acp": {
+    // Mistral Vibe over the Agent Client Protocol (`vibe-acp`): one local child per turn, Vibe owns
+    // its sign-in, the child never receives a Mistral API key, and the adapter is runTurn-only (#9569).
+    wire: "vibe-acp",
+    mutation: "codex-owned",
+    create: (provider: OcxProviderConfig, _context: AdapterFactoryContext) => createVibeAcpAdapter(provider),
   },
   "claude-cli": {
     // Claude Code speaks the same stream-json contract this repo already parses for CodeBuddy and
@@ -239,6 +258,7 @@ export function createRegisteredAdapter(
     withInputMediaGuard(adapter, wire, provider);
   }
   withCommandCodeDecisionModelGuard(adapter, provider);
+  withEmbeddingModelGuard(adapter, provider);
   const buildRequest = adapter.buildRequest.bind(adapter);
   adapter.buildRequest = (parsed, incoming) => {
     const attachTierMetadata = (request: Awaited<ReturnType<ProviderAdapter["buildRequest"]>>) => {

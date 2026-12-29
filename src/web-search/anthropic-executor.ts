@@ -1,4 +1,7 @@
+import { runOutsideTurnReplay } from "../lib/turn-replay-gate";
 import { resolveAnthropicHelperSnapshot, fetchAnthropicHelper, anthropicHelperMessagesUrl } from "../sidecar/anthropic-binding";
+import { agentRadarKeySearch } from "../lib/agentradar-native-search";
+import { resolveProviderApiKey } from "../providers/api-key-resolve";
 import { isAnthropicInstanceId } from "../providers/anthropic-instance-id";
 import type { OAuthAccessSnapshot } from "../oauth";
 import type { OcxConfig, OcxProviderConfig } from "../types";
@@ -6,6 +9,7 @@ import { publicOAuthAuthenticationErrorMessage } from "../oauth";
 import { getAnthropicSidecarAccessToken } from "../oauth/anthropic-routing";
 import { ANTHROPIC_OAUTH_BETA, CLAUDE_CODE_SYSTEM_INSTRUCTION } from "../oauth/anthropic";
 import { CLAUDE_CLI_USER_AGENT } from "../providers/claude-cli-identity";
+import { resolveProviderHeaders } from "../providers/provider-header-resolve";
 import { sidecarThinkingOff } from "../adapters/anthropic-model-contract";
 import { CLAUDE_CODE_HEADERS, claudeCodeSessionId } from "../adapters/client-fingerprint";
 import { signalWithTimeout, cancelBodyOnAbort } from "../lib/abort";
@@ -250,7 +254,7 @@ export async function parseAnthropicSidecarSSE(res: Response): Promise<SidecarOu
  * headers, stable session id) so the request is first-party-shaped. Never throws — returns `{error}`
  * so the caller injects a graceful tool result.
  */
-export async function runAnthropicWebSearch(
+async function runAnthropicWebSearchInHelperScope(
   query: string,
   providerName: string,
   provider: OcxProviderConfig,
@@ -263,8 +267,14 @@ export async function runAnthropicWebSearch(
   let token: string;
   let snapshot: OAuthAccessSnapshot | undefined;
   const capturedTarget = provider.baseUrl;
+  // AGE-8746: a step served by a company's own Anthropic key searches with that key at Anthropic's own address (its row on).
+  const ownKey = agentRadarKeySearch(provider) === "anthropic";
   try {
-    if (config && isAnthropicInstanceId(providerName)) {
+    if (ownKey) {
+      const key = resolveProviderApiKey(provider.apiKey);
+      if (!key) return { text: "", sources: [], error: "anthropic sidecar key search is unavailable" };
+      token = key;
+    } else if (config && isAnthropicInstanceId(providerName)) {
       snapshot = await resolveAnthropicHelperSnapshot(config, providerName, settings.model);
       token = snapshot.accessToken;
     } else {
@@ -273,7 +283,12 @@ export async function runAnthropicWebSearch(
   } catch (e) {
     return { text: "", sources: [], error: `anthropic sidecar auth failed: ${publicOAuthAuthenticationErrorMessage(e)}` };
   }
-  const headers: Record<string, string> = {
+  const headers: Record<string, string> = ownKey ? {
+    "Content-Type": "application/json",
+    "anthropic-version": "2023-06-01",
+    "Accept": "text/event-stream",
+    "x-api-key": token,
+  } : {
     "Content-Type": "application/json",
     "anthropic-version": "2023-06-01",
     "Accept": "text/event-stream",
@@ -284,7 +299,13 @@ export async function runAnthropicWebSearch(
     "X-Claude-Code-Session-Id": claudeCodeSessionId(token),
     "x-client-request-id": crypto.randomUUID(),
   };
-  if (provider.headers) Object.assign(headers, provider.headers);
+  const providerHeaders = resolveProviderHeaders(provider.headers);
+  for (const name of Object.keys(providerHeaders)) {
+    for (const existing of Object.keys(headers)) {
+      if (existing.toLowerCase() === name.toLowerCase() && existing !== name) delete headers[existing];
+    }
+  }
+  Object.assign(headers, providerHeaders);
 
   const instruction = settings.describeImages ? BASE_INSTRUCTION + IMAGE_INSTRUCTION : BASE_INSTRUCTION;
   const body = {
@@ -293,8 +314,8 @@ export async function runAnthropicWebSearch(
     // Sonnet 5 defaults to adaptive thinking when omitted; keep the sidecar fast/cheap (audit F2).
     // The per-family off switch (disabled, between_tools or a low effort) lives in the model contract.
     ...sidecarThinkingOff(settings.model),
-    // OAuth fingerprint requires the Claude Code identity as the FIRST system block (audit F6/anthropic.ts).
-    system: [
+    // OAuth fingerprint requires the Claude Code identity as the FIRST system block (audit F6/anthropic.ts); an API key needs none.
+    system: ownKey ? [{ type: "text", text: instruction }] : [
       { type: "text", text: CLAUDE_CODE_SYSTEM_INSTRUCTION },
       { type: "text", text: instruction },
     ],
@@ -343,7 +364,7 @@ export async function runAnthropicWebSearch(
       // bounded prefix instead of buffering an arbitrarily large response.
       const t = await readBoundedText(res);
       detachBodyGuard();
-      console.warn(`[web-search] anthropic sidecar HTTP ${res.status} for query "${query.slice(0, 80)}" (${Date.now() - t0}ms)`);
+      console.warn(`[web-search] anthropic sidecar HTTP ${res.status} (${Date.now() - t0}ms)`);
       if (res.status === 401) {
         return { text: "", sources: [], error: `anthropic sidecar auth failed: ${publicOAuthAuthenticationErrorMessage(new Error(t))}` };
       }
@@ -358,10 +379,15 @@ export async function runAnthropicWebSearch(
   } catch (e) {
     const kind = e instanceof SendBudgetExhaustedError ? "send_budget_exhausted"
       : e instanceof Error && e.name === "TimeoutError" ? "timeout" : "connect_error";
-    console.warn(`[web-search] anthropic sidecar ${kind} for query "${query.slice(0, 80)}" (${Date.now() - t0}ms)`);
+    console.warn(`[web-search] anthropic sidecar ${kind} (${Date.now() - t0}ms)`);
     return { text: "", sources: [], error: `anthropic sidecar ${kind}` };
   } finally {
     sidecarExit();
     linkedSignal.cleanup();
   }
+}
+
+/** A search sidecar is a separate request: its refusals never seal the caller's turn (src/lib/turn-replay-gate.ts). */
+export function runAnthropicWebSearch(...args: Parameters<typeof runAnthropicWebSearchInHelperScope>): ReturnType<typeof runAnthropicWebSearchInHelperScope> {
+  return runOutsideTurnReplay(() => runAnthropicWebSearchInHelperScope(...args));
 }

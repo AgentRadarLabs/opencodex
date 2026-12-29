@@ -62,7 +62,12 @@ export interface WorkBuddyOAuthMetadata {
 }
 
 /** Private web-session authority for the account-specific M365 chat model picker. */
-export interface M365CopilotWebSession { cookie: string; accountId: string }
+export interface M365CopilotWebSession {
+  cookie: string;
+  accountId: string;
+  /** Roster captured live in the sign-in browser, used when the chat HTML no longer embeds it. */
+  roster?: Array<Record<string, unknown> & { id: string }>;
+}
 
 export type OAuthCredentials = {
   /** Kept only in the protected credential store and private catalog auth captures. */
@@ -83,6 +88,11 @@ export type OAuthCredentials = {
    * the same bearer's profile; null is an observed unknown, absent is not read. Never identity.
    */
   organizationName?: string | null;
+  /**
+   * AgentRadar: epoch ms at which the sign-in itself ends (Anthropic `refresh_token_expires_in`).
+   * Refreshing never moves it later, and a refresh answer without it keeps the one read at login. Display only: no request or refresh decision reads it.
+   */
+  loginEndsAt?: number;
   /**
    * Private authenticated account proof; never projected into account summaries. The optional
    * organization is the grant's scope, observed from the same bearer; it never proves identity.
@@ -129,6 +139,11 @@ export interface ProviderAccount {
   /** Anthropic-only usage-switch override; absent inherits its pool default, zero disables it. */
   autoSwitchThresholdOverride?: number;
   /**
+   * Anthropic-only selection order: higher is used earlier. Absent is the default tier, so a
+   * pool that was never ordered stores nothing and routes exactly as before.
+   */
+  priority?: number;
+  /**
    * Why the account needs reauthentication. `verify_account` means the grant is
    * alive but the provider blocks the account until the human verifies it
    * (Antigravity 403 PERMISSION_DENIED) — a plain re-login without that
@@ -149,6 +164,10 @@ export interface ProviderAccountSet {
   activeAccountId: string;
   /** Opaque selection generation; absent in legacy stores, independent of token refresh. */
   selectionRevision?: string;
+  /** The current revision was created by an account priority policy write. */
+  priorityRevision?: string;
+  /** The current revision carries an operator's manual account choice not yet consumed. */
+  manualSelectionRevision?: string;
   accounts: ProviderAccount[];
 }
 

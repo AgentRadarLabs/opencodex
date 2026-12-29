@@ -3,7 +3,8 @@ import { anthropicModelFamily, anthropicModelQuotaFor } from "./anthropic-model-
 /** Narrow pre-output account recovery, fenced to the bearer that physically sent the turn. */
 import { readBoundedResponseBody } from "../lib/bounded-body";
 import { anthropicClaimedFamily, classifyAnthropic429, anthropicRetryAfterMs, anthropicRatePolicyFor, ANTHROPIC_SHORT_RETRY_MS, ANTHROPIC_MAX_INLINE_THROTTLE_MS } from "./anthropic-rate-limit-policy";
-import { isNonReplayableResponse, sleepWithAbort } from "../lib/upstream-retry";
+import { isAutomaticReplayBlocked, isNonReplayableResponse, sleepWithAbort } from "../lib/upstream-retry";
+import { logAnthropic429Kind } from "../lib/upstream-refusal-log";
 import { credentialGeneration, getAccountCredentialWithStatus, markAccountNeedsReauthIfGeneration } from "./store";
 import type { OAuthAccessSnapshot } from "./index";
 import type { OcxConfig } from "../types";
@@ -102,6 +103,19 @@ async function isAccountRefusal(response: Response, signal?: AbortSignal): Promi
   }
 }
 
+/** Anthropic refusing one model for want of usage credits. The same code carries other sentences. */
+async function isModelCreditsRefusal(response: Response, signal?: AbortSignal): Promise<boolean> {
+  try {
+    const body = await readBoundedResponseBody(response.clone(), { signal });
+    if (!body.displaySafe || body.truncated) return false;
+    const { error } = JSON.parse(body.text);
+    return error.details.error_code === "credits_required"
+      && /^Usage credits are required for this model[.!]?$/i.test(error.message.trim());
+  } catch {
+    return false;
+  }
+}
+
 export async function rotateAnthropicAccountOnResponseForInstance(
   instance: AnthropicInstanceId,
   response: Response,
@@ -125,15 +139,17 @@ export async function rotateAnthropicAccountOnResponseForInstance(
     currentDecision?: () => AnthropicRouteDecision | null;
   },
 ): Promise<string | null> {
-  if (options.signal?.aborted || isNonReplayableResponse(response)
+  if (options.signal?.aborted
     || configuredAnthropicInstance(options.config, instance) !== instance) return null;
+  const replayBlocked = isAutomaticReplayBlocked(response);
+  if (replayBlocked && response.status !== 401 && (response.status !== 429 || isNonReplayableResponse(response))) return null;
   const sent = responseCredentials.get(response);
   if (!sent || sent.provider !== instance || sent.accountId !== options.accountId) return null;
   const routing = anthropicRoutingFor(instance);
   const { pauseAnthropicRateAdmission, anthropicRatePauseUntil } = anthropicRatePolicyFor(instance);
   const { recordAnthropicAccountRefusal, rotateAnthropicAccountOnRefusal,
     hasAnthropicFailoverQuorum, isAnthropicAccountPoolEnabled, pickAlternateAnthropicAccount } = routing;
-  if (wasAccountAutoPaused(response)) {
+  if (!replayBlocked && wasAccountAutoPaused(response)) {
     routing.clearAnthropicSessionAffinityForAccount(sent.accountId);
     if (!options.canRetry || options.signal?.aborted) return null;
     return pickAlternateAnthropicAccount(options.config, sent.accountId, Date.now(),
@@ -148,6 +164,7 @@ export async function rotateAnthropicAccountOnResponseForInstance(
       && (!sent.checkProviderUuid || row.credential.accountId === sent.providerAccountUuid) ? row : undefined;
   };
   let orgDisabled = false;
+  let onlyModel: string | undefined;
   if (response.status === 401) {
     if (options.allowAccountRefusal === false || options.orgDisabledRefusalOnly) return null;
     let verdict = verdicts.get(response);
@@ -166,7 +183,7 @@ export async function rotateAnthropicAccountOnResponseForInstance(
     if (!marked || configuredAnthropicInstance(options.config, instance) !== instance
       || !anthropicPhysicalSendOwnershipIsCurrent(sent)) return null;
     routing.clearAnthropicSessionAffinityForAccount(sent.accountId);
-    if (!options.canRetry || options.signal?.aborted) return null;
+    if (replayBlocked || !options.canRetry || options.signal?.aborted) return null;
     const once = process.env.OPENCODEX_AGENTRADAR === "1";
     if (once && (!options.requestKey || revokedTokenMoves.has(options.requestKey))) return null;
     const decision = options.currentDecision ? options.currentDecision() : options.decision ?? null;
@@ -175,10 +192,25 @@ export async function rotateAnthropicAccountOnResponseForInstance(
     return next;
   }
   if (response.status === 429) {
-    const current = ownedCurrent();
+    let current = ownedCurrent();
     if (!current) return null;
+    if (options.model && classifyAnthropic429(response.headers, Date.now(), options.model) === "shared-quota"
+      && await isModelCreditsRefusal(response, options.signal)) {
+      // A credential replaced while the body was read gets no hold.
+      current = ownedCurrent();
+      if (options.signal?.aborted || !current) return null;
+      onlyModel = options.model;
+    }
+    if (replayBlocked) {
+      logAnthropic429Kind(classifyAnthropic429(response.headers, Date.now(), options.model), response.headers, { model: options.model, replayBlocked: true });
+      // A genuine 429 can update its sending account without consulting recovery routing.
+      recordAnthropicAccountRefusal(options.config, sent.accountId, 429,
+        response.headers.get("retry-after"), Date.now(), response.headers, onlyModel);
+      return null;
+    }
     options.currentDecision?.();
     const kind = classifyAnthropic429(response.headers, Date.now(), options.model);
+    logAnthropic429Kind(kind, response.headers, { model: options.model });
     if (kind === "family-quota") {
       // A claimed family has no 7d_oi header for the response recorder: record its exclusion here.
       const claimed = anthropicClaimedFamily(response.headers, options.model);
@@ -225,7 +257,7 @@ export async function rotateAnthropicAccountOnResponseForInstance(
     }
     if (options.allow429Recovery === false) {
       options.currentDecision?.();
-      recordAnthropicAccountRefusal(options.config, options.accountId, 429, response.headers.get("retry-after"), Date.now(), response.headers);
+      recordAnthropicAccountRefusal(options.config, options.accountId, 429, response.headers.get("retry-after"), Date.now(), response.headers, onlyModel);
       return null;
     }
   } else {
@@ -268,9 +300,9 @@ export async function rotateAnthropicAccountOnResponseForInstance(
   const status = response.status === 429 ? 429 : response.status === 400 ? 400 : 403;
   const next = options.canRetry
     ? rotateAnthropicAccountOnRefusal(options.config, options.accountId, status,
-      response.headers.get("retry-after"), options.sessionKey, Date.now(), response.headers, decision, options.model, options.excludedAccountIds)
+      response.headers.get("retry-after"), options.sessionKey, Date.now(), response.headers, decision, options.model, options.excludedAccountIds, onlyModel)
     : (recordAnthropicAccountRefusal(options.config, options.accountId, status,
-      response.headers.get("retry-after"), Date.now(), response.headers), null);
+      response.headers.get("retry-after"), Date.now(), response.headers, onlyModel), null);
   // AgentRadar gateways keep the hosted contract: an organization that turned subscription access off
   // will not come back by waiting, so after rotating the account needs a new login, not a retry per cooldown.
   if (orgDisabled) {

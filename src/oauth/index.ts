@@ -55,7 +55,7 @@ import { loginCommandCode, refreshCommandCodeToken } from "./command-code";
 import { loginMetaMuse, refreshMetaMuseToken } from "./meta-muse";
 import { loginWorkBuddy, refreshWorkBuddyToken } from "./workbuddy";
 import { WORKBUDDY_CONFIG_URL, workBuddyHeaders } from "../providers/workbuddy";
-import { DSH_ACCOUNT_AUTH } from "./dsh";
+import { DSH_ACCOUNT_AUTH, DshProfileUnavailableError, publicDshLoginErrorMessage } from "./dsh";
 import { loginOrcaRouter, orcaRouterInferenceBaseUrl, refreshOrcaRouterKey } from "./orcarouter";
 import { ANTIGRAVITY_DISCOVERY_UA } from "../adapters/google-antigravity-wire";
 import { deriveOAuthDefaultModel, deriveOAuthProviderConfig } from "../providers/derive";
@@ -64,9 +64,10 @@ import { observeOAuthRefresh } from "./refresh-outcomes";
 import { apiKeyPoolEntryId, sanitizeApiKeyValue } from "../providers/api-keys";
 import { preservableApiKeyPool } from "./api-key-pool-preserve";
 import { effectiveGoogleMode, getProviderRegistryEntry, mergeRegistryStaticHeaders, providerMatchesRegistryTransport, withoutRegistryStaticHeaderCopies } from "../providers/registry";
+import { resolveProviderHeaders } from "../providers/provider-header-resolve";
 import { providerModelsUrl, resolveProviderModelDiscoveryUrl } from "../providers/model-discovery";
 import { resolveProviderTransport } from "../providers/xai-transport";
-import { detectGrokCliToken, hasComparableGrokIdentity, isSameGrokIdentity, shouldAdoptGrokGeneration } from "./local-token-detect";
+import { detectGrokCliToken, mayAdoptGrokDiskCredential, shouldAdoptGrokGeneration } from "./local-token-detect";
 import { logOAuthEvent } from "./log";
 import { MAX_OAUTH_TOKEN_REFRESH_WAITERS, retireSettledOAuthRefreshFlight, tokenRefreshWaiters, type OAuthRefreshFlightEvidence } from "./refresh-flight-retirement";
 export { MAX_OAUTH_TOKEN_REFRESH_WAITERS };
@@ -472,10 +473,11 @@ export function getOAuthCredentialApiBaseUrl(provider: string): string | undefin
 export function listOAuthProviders(): string[] {
   return Object.keys(OAUTH_PROVIDERS).filter(isPublicOAuthProvider);
 }
-import { OAuthAccountUnusableError, OAuthLoginSupersededError, OAuthAccountPausedError, OAuthLoginRequiredError, OAuthProviderNamespaceCollisionError, OAuthProviderPublicationError, OAuthReauthIdentityMismatchError, OAuthReauthIdentityUnverifiedError, UnsupportedOAuthProviderError } from "./oauth-errors";
-export { OAuthAccountPausedError, OAuthLoginRequiredError, OAuthProviderNamespaceCollisionError, OAuthProviderPublicationError, OAuthReauthIdentityMismatchError, OAuthReauthIdentityUnverifiedError, UnsupportedOAuthProviderError } from "./oauth-errors";
+import { AgentRadarPinnedWeeklySpentError, OAuthAccountUnusableError, OAuthLoginSupersededError, OAuthAccountPausedError, OAuthLoginRequiredError, OAuthProviderNamespaceCollisionError, OAuthProviderPublicationError, OAuthReauthIdentityMismatchError, OAuthReauthIdentityUnverifiedError, UnsupportedOAuthProviderError } from "./oauth-errors";
+export { AgentRadarPinnedWeeklySpentError, OAuthAccountPausedError, OAuthLoginRequiredError, OAuthProviderNamespaceCollisionError, OAuthProviderPublicationError, OAuthReauthIdentityMismatchError, OAuthReauthIdentityUnverifiedError, UnsupportedOAuthProviderError } from "./oauth-errors";
 /** Project arbitrary OAuth failures onto the small, stable public error vocabulary. */
 export function publicOAuthErrorPresentation(error: unknown): import("../lib/client-error-body").ProxyErrorPresentation | undefined {
+  if (error instanceof AgentRadarPinnedWeeklySpentError) return "pinned_limit";
   if (error instanceof OAuthLoginRequiredError) return "oauth_login";
   if (error instanceof AntigravityProjectDiscoveryError) return "discovery";
   if (error instanceof MuseLoginError && error.kind === "validation-http" && error.status !== undefined) return "muse_http";
@@ -486,6 +488,7 @@ export function publicOAuthAuthenticationErrorMessage(error: unknown): string {
   if (error instanceof AntigravityProjectDiscoveryError) return error.publicMessage;
   if (error instanceof M365BrowserUnavailableError) return error.message;
   if (error instanceof MuseLoginError) return museLoginErrorMessage(error.kind, error.status);
+  if (error instanceof DshProfileUnavailableError) return publicDshLoginErrorMessage(error)!;
   if (error instanceof OAuthMutationBusyError) {
     return error.message === "OAuth mutation queue wait timed out"
       ? "OAuth mutation queue wait timed out"
@@ -809,7 +812,7 @@ function definitivelyAnswered(error: unknown): boolean {
   return false;
 }
 
-function authoritative(stored:OAuthCredentials,active:boolean,now:()=>number):OAuthCredentials{if(stored.source!=="local-cli")return stored;const disk=detectGrokCliToken();if(!disk)return stored;const allowed=isSameGrokIdentity(stored,disk)||(active&&!hasComparableGrokIdentity(stored,disk));return allowed&&shouldAdoptGrokGeneration(stored,disk,now(),REFRESH_SKEW_MS)?disk:stored;}
+function authoritative(stored:OAuthCredentials,active:boolean,now:()=>number):OAuthCredentials{if(stored.source!=="local-cli")return stored;const disk=detectGrokCliToken();if(!disk)return stored;const allowed=mayAdoptGrokDiskCredential(stored,disk,active);return allowed&&shouldAdoptGrokGeneration(stored,disk,now(),REFRESH_SKEW_MS)?disk:stored;}
 function merged(fresh: OAuthCredentials, previous: OAuthCredentials): OAuthCredentials {
   const identity = mergeAnthropicIdentity(fresh, previous, { sameGrant: true });
   return {
@@ -827,6 +830,7 @@ function merged(fresh: OAuthCredentials, previous: OAuthCredentials): OAuthCrede
     ...(fresh.email === undefined && previous.email ? { email: previous.email } : {}),
     ...(fresh.accountId === undefined && previous.accountId ? { accountId: previous.accountId } : {}),
     ...(fresh.kiro === undefined && previous.kiro ? { kiro: previous.kiro } : {}),
+    ...(fresh.loginEndsAt === undefined && previous.loginEndsAt ? { loginEndsAt: previous.loginEndsAt } : {}),
     ...(fresh.m365 === undefined && previous.m365 && fresh.accountId?.toLowerCase() === previous.accountId?.toLowerCase() ? { m365: previous.m365 } : {}),
   };
 }
@@ -1234,9 +1238,9 @@ export function buildModelsRequest(
   // retargeted to another host keeps its own headers, not the preset's ones.
   const registryEntry = getProviderRegistryEntry(providerName);
   const headers: Record<string, string> = {
-    ...((providerMatchesRegistryTransport(providerName, effectiveProvider)
+    ...(resolveProviderHeaders((providerMatchesRegistryTransport(providerName, effectiveProvider)
       ? mergeRegistryStaticHeaders(registryEntry?.staticHeaders, effectiveProvider.headers)
-      : withoutRegistryStaticHeaderCopies(registryEntry, effectiveProvider)) ?? {}),
+      : withoutRegistryStaticHeaderCopies(registryEntry, effectiveProvider)) ?? {})),
   };
   const discoveryUrl = (defaultUrl: string): string => resolveProviderModelDiscoveryUrl(
     providerName,
@@ -1823,6 +1827,8 @@ export interface OAuthAccountSummary {
   planLabel?: string;
   /** Anthropic display-only organization name of the grant; absent when none was observed. */
   organizationName?: string;
+  /** Epoch ms: when the account was first added, and when its sign-in ends if upstream named that. */
+  addedAt?: number; loginEndsAt?: number;
 }
 
 /**
@@ -1853,6 +1859,7 @@ export function getLoginStatus(provider: string, maskEmails = true, flowId?: str
     ...((provider === "anthropic" || provider === "anthropic2") && anthropicSubscriptionLabel(a.credential.plan)
       ? { planLabel: anthropicSubscriptionLabel(a.credential.plan) } : {}),
     ...((provider === "anthropic" || provider === "anthropic2") ? oauthOrganizationNameSummary(a.credential) : {}),
+    ...(a.addedAt ? { addedAt: a.addedAt } : {}), ...(a.credential.loginEndsAt ? { loginEndsAt: a.credential.loginEndsAt } : {}),
   }));
 
   // Expired access tokens can still count as logged in with a usable refresh token.

@@ -51,6 +51,8 @@ export interface ConsumedComboFailure {
   providerModerationRefusal?: boolean;
   /** Complete bounded-envelope provider-413 intake verdict captured before display truncation. */
   providerIntakeRefusal?: boolean;
+  /** Complete bounded-envelope OpenRouter request-budget verdict captured before display truncation. */
+  openRouterWeightExceedsBudget?: boolean;
   /** Structured upstream `error.code` when present in the failure body. */
   upstreamCode?: string;
   /**
@@ -63,6 +65,12 @@ export interface ConsumedComboFailure {
   upstreamRootCode?: string;
   /** Sanitized structured `error.message`; compared only against proxy-owned constants, never emitted. */
   upstreamMessage?: string;
+  /**
+   * Complete canonical message for budget classification. `null` means the body parsed as
+   * JSON and carried no recognized message, so unrelated serialized fields are not evidence.
+   * Absent means no authoritative reading was captured.
+   */
+  upstreamCompleteMessage?: string | null;
   /** Complete structured provider type, retained for conservative recovery classification. */
   upstreamType?: string;
   /** Valid numeric/date value used only for cooldown calculation. */
@@ -143,6 +151,8 @@ export interface HandleResponsesOptions {
   policyFallbackCandidate?: { provider: string; model: string };
   /** Internal routed-compaction recovery: one logical request, one emergency target. */
   compactionRecoveryAttempted?: boolean;
+  /** Provider admitted by the recovery parent for its single child. */
+  compactionRecoveryTargetProvider?: string;
   compactionRecoveryPermit?: SingleUseDispatchPermit;
   compactionRecoveryKind?: "compaction-v1" | "compaction-v2";
   onCompactionRecoveryRoute?: (route: RouteResult) => void;
@@ -179,6 +189,11 @@ export interface HandleResponsesOptions {
    * holder with no principal preserves keyless replay; never populate it from client data.
    */
   replayPrincipal?: Readonly<{ clientPrincipalId: string | undefined }>;
+  /** Internal namespace minted once for a local Responses socket with an explicit handshake thread. */
+  acpResumeConnection?: Readonly<{
+    id: string; thread: string; lifetime: AbortController;
+    owner: { principal: string; loopbackScope?: never } | { principal?: never; loopbackScope: ConnectionReplayScope };
+  }>;
   /** Local shadow history scope captured before WS or combo headers change. Grants no replay or data-plane authority. */
   shadowFollowLocalScope?: string;
   /**
@@ -223,6 +238,11 @@ export interface HandleResponsesOptions {
    * (system/tools hash), not a per-session id — do not use it for Anthropic pool affinity.
    */
   promptCacheKeyIsSharedCohort?: boolean;
+  /**
+   * Synthetic `session_id` promoted from a body `prompt_cache_key` by the outer Responses ingress
+   * (#9137), forwarded to combo children so they retain its non-conversation provenance.
+   */
+  promotedPromptCacheSessionId?: string;
   /**
    * Wire protocol the ORIGINAL client spoke. The Chat and Anthropic surfaces translate
    * their body into a Responses shape and replay through this function, so without an

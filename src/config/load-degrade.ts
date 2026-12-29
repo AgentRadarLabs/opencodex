@@ -9,10 +9,12 @@ import { desktopCompatibilityConfigError } from "./schema/desktop-compatibility"
 import { blockedModelRedirectsError } from "./schema/blocked-model-redirects";
 import { deniedModelsError } from "./schema/denied-models";
 import { mainAccountHardLockFallbackError } from "./schema/main-account-hard-lock-fallback";
+import { mainAccountHardLockConfigWarnings } from "./schema/main-account-hard-lock-config";
 import { fallbackPolicyError } from "./schema/fallback-policy";
 import { subscriptionReserveConfigError } from "./schema/subscription-reserve";
 import { anthropicSidecarConfigError } from "./schema/anthropic-account-pool";
 import { agyAcpProviderFieldIssues, agyAcpUnattendedTargetIssues } from "./schema/agy-acp-references";
+import { vibeAcpProviderFieldIssues, vibeAcpUnattendedTargetIssues } from "./schema/vibe-acp-references";
 import {
   modelPinnedEffortsConfigError,
   isCanonicalCodexLoginConfig,
@@ -81,12 +83,9 @@ export function hardenExistingSecret(path: string): void {
       // not establish a private DACL and can invalidate that observation before every load.
       hardenSecretPath(path, { required: false });
     } else {
-      try {
-        // A chmod to the mode the file already has still bumps its ctime and wakes every
-        // directory watcher, including the local-credential observer, whose reconcile then
-        // takes the publication fence and rewrites its metadata on every config read.
-        if ((statSync(path).mode & 0o777) !== 0o600) chmodSync(path, 0o600);
-      } catch { /* best-effort */ }
+      // Re-applying an unchanged mode still bumps ctime and emits a watch event, which made the
+      // local credential observer reconcile on every read (#9477). Repair only a drifted mode.
+      try { if ((statSync(path).mode & 0o7777) !== 0o600) chmodSync(path, 0o600); } catch { /* best-effort */ }
     }
   }
 }
@@ -180,6 +179,7 @@ export function warnDegradedTopLevelOptIns(rawParsed: unknown, validated: OcxCon
   if (desktopCompatibilityConfigError(rawParsed)) console.warn("Invalid desktopCompatibility startup preference ignored; no desktop compatibility service will start automatically.");
   if (blockedModelRedirectsError(rawParsed)) console.warn("⚠️  invalid blockedModelRedirects ignored; provider routing remains available");
   if (deniedModelsError(rawParsed)) console.warn("⚠️  invalid deniedModels ignored; routing is unrestricted by the denylist");
+  for (const warning of mainAccountHardLockConfigWarnings(rawParsed)) console.warn(`⚠️  config.json ${warning}`);
   if (mainAccountHardLockFallbackError(rawParsed)) console.warn("⚠️  invalid codexMainAccountHardLockFallback ignored; the main-account hard lock still refuses while blocked");
   if (fallbackPolicyError(rawParsed)) console.warn("⚠️  invalid fallback leaves ignored; those scopes keep today's fallback behavior");
   if (subscriptionReserveConfigError(rawParsed)) console.warn("⚠️  invalid subscriptionReserve disabled; Claude subscription routing remains available");
@@ -232,7 +232,7 @@ export function warnDegradedMemoryModels(rawParsed: unknown, validated: OcxConfi
   }
 }
 
-/** Repair ACP-specific provider fields and unattended selectors on disk reads. */
+/** Repair local ACP (Antigravity, Mistral Vibe) provider fields and unattended selectors on disk reads. */
 export function sanitizeAgyAcpForLoad(
   parsed: unknown,
   warn: (message: string) => void = message => console.warn(`⚠️  config.json ${message}`),
@@ -246,53 +246,59 @@ export function sanitizeAgyAcpForLoad(
       : segment).join(".");
     warn(path + ": " + issue.message + " " + repair);
   };
-  // Fallback issues are indexed into their original arrays. Remove later entries first.
-  for (const issue of agyAcpUnattendedTargetIssues(root).reverse()) {
-    const [section, field, index] = issue.path;
-    if (section === "memoryModels" && typeof field === "string") {
-      const memory = rawConfigRecord(root.memoryModels);
-      if (memory) delete memory[field];
-    } else if (section === "injectionModel") {
-      root.syncCodexSubagentDefaults = false;
-    } else if (section === "compactionRouting") {
-      const compaction = rawConfigRecord(root.compactionRouting);
-      if (compaction && Array.isArray(compaction.triggers)) {
-        const remaining = compaction.triggers.filter(trigger => trigger !== "auto");
-        if (remaining.length) compaction.triggers = remaining;
-        else delete root.compactionRouting;
+  // Each provider's issues are recomputed after the previous provider's repairs, so indices stay valid.
+  for (const [unattendedIssues, fieldIssues] of [
+    [agyAcpUnattendedTargetIssues, agyAcpProviderFieldIssues],
+    [vibeAcpUnattendedTargetIssues, vibeAcpProviderFieldIssues],
+  ] as const) {
+    // Fallback issues are indexed into their original arrays. Remove later entries first.
+    for (const issue of unattendedIssues(root).reverse()) {
+      const [section, field, index] = issue.path;
+      if (section === "memoryModels" && typeof field === "string") {
+        const memory = rawConfigRecord(root.memoryModels);
+        if (memory) delete memory[field];
+      } else if (section === "injectionModel") {
+        root.syncCodexSubagentDefaults = false;
+      } else if (section === "compactionRouting") {
+        const compaction = rawConfigRecord(root.compactionRouting);
+        if (compaction && Array.isArray(compaction.triggers)) {
+          const remaining = compaction.triggers.filter(trigger => trigger !== "auto");
+          if (remaining.length) compaction.triggers = remaining;
+          else delete root.compactionRouting;
+        }
+      } else if (section === "shadowCallIntercept") {
+        const shadow = rawConfigRecord(root.shadowCallIntercept);
+        if (shadow) shadow.enabled = false;
+      } else if (section === "subagentModelFallback" && Array.isArray(root.subagentModelFallback) && typeof field === "number") {
+        root.subagentModelFallback.splice(field, 1);
+      } else if (section === "subagentModelFallbackByModel" && typeof field === "string" && typeof index === "number") {
+        const byModel = rawConfigRecord(root.subagentModelFallbackByModel);
+        const fallback = byModel?.[field];
+        if (byModel && Array.isArray(fallback)) {
+          fallback.splice(index, 1);
+          if (fallback.length === 0) delete byModel[field];
+        }
       }
-    } else if (section === "shadowCallIntercept") {
-      const shadow = rawConfigRecord(root.shadowCallIntercept);
-      if (shadow) shadow.enabled = false;
-    } else if (section === "subagentModelFallback" && Array.isArray(root.subagentModelFallback) && typeof field === "number") {
-      root.subagentModelFallback.splice(field, 1);
-    } else if (section === "subagentModelFallbackByModel" && typeof field === "string" && typeof index === "number") {
-      const byModel = rawConfigRecord(root.subagentModelFallbackByModel);
-      const fallback = byModel?.[field];
-      if (byModel && Array.isArray(fallback)) {
-        fallback.splice(index, 1);
-        if (fallback.length === 0) delete byModel[field];
-      }
+      const repair = section === "injectionModel" ? "Disabling managed subagent default sync on load."
+        : section === "compactionRouting" ? "Ignoring the automatic compaction trigger on load."
+        : "Ignoring this target on load.";
+      report(issue, repair);
     }
-    const repair = section === "injectionModel" ? "Disabling managed subagent default sync on load."
-      : section === "compactionRouting" ? "Ignoring the automatic compaction trigger on load."
-      : "Ignoring this target on load.";
-    report(issue, repair);
-  }
-  const providers = rawConfigRecord(root.providers);
-  // Apply indexed removals from the end so earlier model entries retain their indices.
-  for (const issue of agyAcpProviderFieldIssues(root).reverse()) {
-    const [, name, field, entry] = issue.path;
-    if (typeof name !== "string" || typeof field !== "string") continue;
-    const provider = rawConfigRecord(providers?.[name]);
-    if (!provider) continue;
-    const value = provider[field];
-    if (field === "models" && Array.isArray(value) && typeof entry === "number") value.splice(entry, 1);
-    else if (field === "modelAliases" && typeof entry === "string") {
-      const aliases = rawConfigRecord(value);
-      if (aliases) delete aliases[entry];
-    } else delete provider[field];
-    report(issue, "Ignoring this provider setting on load.");
+    const providers = rawConfigRecord(root.providers);
+    // Apply indexed removals from the end so earlier model entries retain their indices.
+    for (const issue of fieldIssues(root).reverse()) {
+      const [, name, field, entry] = issue.path;
+      if (typeof name !== "string" || typeof field !== "string") continue;
+      const provider = rawConfigRecord(providers?.[name]);
+      if (!provider) continue;
+      const value = provider[field];
+      if (field === "models" && Array.isArray(value) && typeof entry === "number") value.splice(entry, 1);
+      else if (field === "modelAliases" && typeof entry === "string") {
+        const aliases = rawConfigRecord(value);
+        if (aliases) delete aliases[entry];
+      } else delete provider[field];
+      report(issue, "Ignoring this provider setting on load.");
+    }
   }
 }
 

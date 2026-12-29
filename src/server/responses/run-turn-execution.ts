@@ -26,7 +26,7 @@ import { providerFetch } from "./fetch-helpers";
 import { assignNativeLogConversationId, normalizeLogConversationId } from "../request-log-conversation";
 import { normalizeDeclaredToolName, type AdapterEvent, type OcxProviderContinuationState } from "../../types";
 import { SEND_BUDGET_EXHAUSTED_CODE, SPEND_LEDGER_STORAGE_UNAVAILABLE_CODE, type OcxErrorPayload } from "../../lib/errors";
-import { SendBudgetExhaustedError, markResponseNonReplayable } from "../../lib/upstream-retry";
+import { SendBudgetExhaustedError, markLocalRefusalNonReplayable, markResponseNonReplayable } from "../../lib/upstream-retry";
 import { markRewrittenUpstreamError } from "../../adapters/upstream-http-error";
 import { hasKeyPoolFailover, rotateProviderTransportOn401, rotateProviderTransportOn429 } from "../../providers/key-failover";
 import {
@@ -56,6 +56,7 @@ import { awaitThoughtSignatureDurability } from "../../responses/thought-signatu
 import { undeclaredToolCallMessage } from "../responses-undeclared-tool-guard";
 import { currentTurnToolBridgeMaps, emptyToolCatalogRefusal, guardEmptyToolCatalogEvents, guardEmptyToolCatalogStream } from "../../lib/empty-tool-catalog";
 // LOCAL PATCH (runturn-websearch)
+import { captureExplicitOpenAiCallerAuth } from "../../providers/openai-sidecar";
 import { planWebSearch } from "../../web-search";
 import { runTurnWebSearchInitialParsed, runTurnWebSearchIterationLimit, runTurnWebSearchLoop } from "../../web-search/run-turn-loop";
 import { stripReplayedSearchPairs } from "../../web-search/sidecar-search-replay";
@@ -64,6 +65,7 @@ import { orderDevinMessagesOutput } from "../../claude/devin-output-order";
 import { unboundPoolSpendRefusalMessage } from "../workflow-refusal";
 import { claudeUsagePreflight } from "../../adapters/claude-cli/usage-admission";
 import { responsesHasInstructionImage } from "../../adapters/claude-cli/instruction-images";
+import { recordSessionInspectorPayload } from "../../session-inspector/request-log-hook";
 
 // LOCAL PATCH (runturn-websearch): top-level fields route binding or the
 // adapter itself may write during a turn. Iteration-local `turnParsed` objects
@@ -161,6 +163,16 @@ export async function executeResponsesRunTurn(
     rememberKiroDeliveredFinalAnswer,
     responseStateOptions,
   } = requestState;
+  recordSessionInspectorPayload(logCtx, {
+    replayedResponseId: parsed._previousResponseInputExpanded ? parsed.previousResponseId : undefined,
+    body: parsed._rawBody,
+    headers: requestState.selectedForwardHeaders,
+    provider: route.providerName,
+    model: parsed.modelId,
+    // Bridges can already have converted Chat or Messages to Responses at this point.
+    wireFormatHint: inboundWire === "responses" ? "openai-responses" : undefined,
+    payloadSource: "inbound-fallback",
+  });
   const {
     adapterDispatchBudget,
     noteAdapterPhysicalSend,
@@ -197,7 +209,7 @@ export async function executeResponsesRunTurn(
         type: "invalid_request_error", code: "unsupported_input_modality", param: null,
         message: "Claude Code CLI does not support images in developer instructions.",
       } }), { status: 400, headers: { "Content-Type": "application/json" } });
-      markResponseNonReplayable(refusal);
+      markLocalRefusalNonReplayable(refusal);
       return refusal;
     }
     let usage: Awaited<ReturnType<typeof claudeUsagePreflight>>;
@@ -220,7 +232,7 @@ export async function executeResponsesRunTurn(
           ...(usage.resetAt ? { "Retry-After": formatClientRetryAfter(Math.max(1, Math.ceil((usage.resetAt - Date.now()) / 1000)))! } : {}),
         },
       });
-      markResponseNonReplayable(refusal);
+      markLocalRefusalNonReplayable(refusal);
       return refusal;
     }
   }
@@ -234,6 +246,7 @@ export async function executeResponsesRunTurn(
       ? planWebSearch(config, parsed, false, route.provider, route.modelId, sidecarState.openAiSidecar, {
         admission: options.admission, codexAuthPolicy: options.codexAuthPolicy, providerName: route.providerName,
         routedTransport: "runTurn",
+        callerSignedIn: !!options.openAiSidecarAuth || !!captureExplicitOpenAiCallerAuth(req.headers, config),
       })
       : undefined;
   } catch (error) {
@@ -603,6 +616,7 @@ export async function executeResponsesRunTurn(
         const rotated = rotate(config, route.providerName, failed, {
           attemptedKey: failed.apiKey, attemptedSelection: failed._apiKeyAttempt,
           promptCacheKey: parsed.options.promptCacheKey,
+          ...(error.status === 429 ? { errorBody: error.message } : {}),
         });
         if (!rotated || failedKeys.size >= keyAttemptLimit || failedKeys.has(rotated.apiKey ?? "") || runTurnAbort.signal.aborted) {
           hop.permit?.release();
@@ -975,6 +989,7 @@ export async function executeResponsesRunTurn(
           declaredToolNames,
           bareCustomToolNames,
           enforceDeclaredToolNames,
+          comboAttempt: options.comboAttempt,
           // Same wire split: only a Responses client (Codex) needs the refusal as a failure.
           terminalRefusalAsFailed: enforceDeclaredToolNames,
           escapeMemoryCitationTags: enforceDeclaredToolNames,
@@ -1149,6 +1164,7 @@ export async function executeResponsesRunTurn(
         toolNsMap,
         declaredToolNames,
         enforceDeclaredToolNames,
+        comboAttempt: options.comboAttempt,
         escapeMemoryCitationTags: enforceDeclaredToolNames,
         toolParameterSchemas,
         freeformToolNames,

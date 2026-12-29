@@ -8,8 +8,9 @@ import { sanitizeLogMetadataString } from "./redact";
  *
  * The line carries only the HTTP status, the provider and model ids, three token counts, an 8-hex
  * hash of the gateway API key's record id, the duration, the time to first token, an 8-hex keyed tag of
- * the serving account's label and three 0/1 flags (a 429 was seen, a retry happened, the request
- * moved to another account or combo target). It never carries message text, a request or response
+ * the serving account's label, three 0/1 flags (a 429 was seen, a retry happened, the request
+ * moved to another account or combo target) and the request log id the answer already carries
+ * (x-opencodex-request-id), so the process that relayed the answer can join the line to its call. It never carries message text, a request or response
  * body, a header, a secret key value, an account label in clear or an email: the input is the
  * fork's own final request record, and only the fields named below are read from it.
  *
@@ -42,6 +43,8 @@ export interface UsageLogInput {
   comboTargetAdvanced?: boolean;
   /** Upstream sends for the whole logical request; more than one means a retry. */
   spend?: { sends?: number };
+  /** The request log id the answer carries as x-opencodex-request-id (`ocx-` and 32 random hex); AgentRadar's pack joins the line to its call by it. */
+  requestId?: string;
   /** One row per physical attempt; only status, recovery counts and the account label are read. */
   attempts?: readonly {
     status?: number;
@@ -117,7 +120,8 @@ export function usageLogLine(input: UsageLogInput): string {
     + ` in=${count(usage?.inputTokens)} out=${count(usage?.outputTokens)}`
     + ` cached=${count(usage?.cacheReadInputTokens ?? usage?.cachedInputTokens)}`
     + ` key=${hashedKeyId(input.apiKeyId)} ms=${count(input.durationMs)}`
-    + ` ttft=${count(input.firstOutputMs)} acct=${hashedAccount(input)} r429=${r429} retry=${retry} fallover=${fallover}`;
+    + ` ttft=${count(input.firstOutputMs)} acct=${hashedAccount(input)} r429=${r429} retry=${retry} fallover=${fallover}`
+    + ` req=${idField(input.requestId)}`;
 }
 
 /** Write the one line, on an AgentRadar gateway only. Never throws: logging must not fail a request. */

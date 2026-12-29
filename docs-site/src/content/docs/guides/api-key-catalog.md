@@ -9,7 +9,7 @@ stay on that page.
 
 For subscription account rotation, see [`reset-near-weighted`](/reference/configuration/providers/#reset-near-weighted) for the Codex and Anthropic OAuth pools. API-key pools use their own [key selection settings](/reference/configuration/providers/).
 
-opencodex ships 116 built-in presets: 94 key-based, 18 OAuth, three local, and one default
+opencodex ships 122 built-in presets: 98 key-based, 18 OAuth, five local, and one default
 ChatGPT-forward preset. The dashboard's **Add provider** picker opens a key provider's dashboard,
 validates the key where the provider can check one, and stores it. Notable entries:
 
@@ -124,6 +124,8 @@ region-pinned EU routes, is at [opper.ai/models](https://opper.ai/models). Opper
 | AI/ML API | `https://api.aimlapi.com/v1` |
 | cheapaimodel | `https://api.cheapaimodel.ai/v1` |
 | AbliteratedLLM | `https://api.abliteratedllm.dev/v1` |
+| ModAPI | `https://modapi.ai/v1` |
+| Nodecode | `https://api.nodecode.ai/v1` |
 | OpenGateway | `https://apis.opengateway.ai/v1` |
 | GitLab Duo | `https://cloud.gitlab.com/ai/v1/proxy/openai/v1` |
 | Cloudflare AI Gateway | `https://gateway.ai.cloudflare.com/v1/{account-id}/{gateway}/anthropic` |
@@ -300,6 +302,34 @@ vision sidecar. `reasoning_effort` is sent as `low`, `medium` or `high`; higher 
 `high`. AbliteratedLLM's [terms](https://abliteratedllm.dev/terms) and
 [privacy policy](https://abliteratedllm.dev/privacy) apply to requests sent to this service.
 
+**ModAPI** is a pay-as-you-go API gateway with one key for OpenAI, Anthropic, Google, DeepSeek, GLM,
+Kimi, Grok and other chat models, billed at a discount on each model's official rate. Create an
+[API key](https://modapi.ai/keys), then select **ModAPI** in `ocx init` or the dashboard's **Add provider**
+picker, or run `ocx provider add modapi`, and give it the key directly or as the reference
+`${MODAPI_API_KEY}`. The preset sends every client through Chat Completions at `https://modapi.ai/v1`.
+Live discovery reads the key-gated `GET /v1/models`, which answers 401 without a valid key, so it also
+validates the key. Discovery keeps the rows whose `supported_endpoint_types` include `openai` and leaves
+out image, video, speech, embedding and rerank models. `claude-sonnet-5-5` is the default. The preset
+declares no context windows, input modalities or reasoning levels; set them in the provider editor
+if you need them. See the [ModAPI docs](https://modapi.ai/docs/) and [pricing](https://modapi.ai/pricing).
+
+**[Nodecode](https://nodecode.ai/abliterated)** is a pay-per-token API for Cyber v1
+(`nodecode-cyber-v1`), an abliterated open-weight coding and security model operated by Foresight
+Labs (based in the EU, Dutch KvK 97182214) with memory-only zero data retention. Create an
+[API key](https://nodecode.ai/account/keys) (`sk-nc-` prefix), then select **Nodecode** in
+`ocx init` or the dashboard's **Add provider** picker, or run `ocx provider add nodecode` and
+supply the key directly or as `${NODECODE_API_KEY}`. The preset sends every client through Chat
+Completions at `https://api.nodecode.ai/v1` (documented in the
+[Cyber v1 docs](https://nodecode.ai/docs/cyber) and [OpenAPI spec](https://nodecode.ai/openapi.json)),
+rather than the service's Responses or Anthropic Messages endpoints. `GET /v1/models` rejects an
+invalid Bearer key with `401`, so key validation works during login; live discovery is off
+(`liveModels: false`) because `/v1/models` also lists a classifier model (`nodecode-decide-v1`) and
+an image model (`nodecode-image-v1`). `nodecode-cyber-v1` is seeded with a 1,048,576-token context
+window, 131,072 max output tokens, text and image input, tool calling, and `reasoning_effort`
+across `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. Nodecode's
+[terms](https://nodecode.ai/terms) and [privacy policy](https://nodecode.ai/privacy) apply to
+requests sent to this service.
+
 The provider editor also accepts an optional `inputModalities` fallback: a nonempty array containing
 `text`, `image`, `audio`, or `video`. Exact per-model declarations take precedence. Invalid values
 are rejected on save; a malformed value in a hand-edited config loads as `["text"]` with a warning.
@@ -338,6 +368,12 @@ Codex model discovery on OpenCode Go reads the advertised input formats and
 token limits. A model such as `minimax-m4` that lists raster image inputs can be
 selected for native image input without a vision sidecar. A lower configured
 context limit still applies.
+Live discovery also exposes `opencode-go/deepseek-v4-pro` on the Chat Completions wire
+with its published 1,000,000-token context window, native text-only input (covered by
+the vision sidecar when enabled), `high`/`max` reasoning effort ladder (`low`, `medium`,
+and `xhigh` requests map to `high`), reasoning summaries, `reasoning_content` replay on
+tool-call continuations, and `json_schema` downgraded to `json_object`. Other unverified
+third-party gateway `deepseek-v4-pro` routes remain excluded from the routed catalog.
 
 Go selects protocols by exact model ID: GPT 6 Luna, GPT 5.6 Luna, Grok 4.6/4.7 and
 Muse Spark Contributor use Responses; Claude Haiku 5.5, MiniMax M2.7/M3 and
@@ -403,6 +439,27 @@ with no redirect, so switch a saved V2.5 default before then; opencodex does not
 
 **Reasoning capabilities.** Model metadata describes three independent capabilities: `supportsReasoning`, `supportsThinkingToggle`, and `supportsReasoningEffort`. An omitted value is unknown; `false` is an explicit declaration. `defaultThinkingEnabled` records the default switch state, while `reasoningEfforts` lists actual strength choices. Per-model declarations live in the provider's `modelCapabilities` map; reasoning axes merge over registry defaults using case-insensitive model IDs, with operator values taking precedence. `/v1/models` exposes the corresponding `supports_reasoning`, `supports_thinking_toggle`, `supports_reasoning_effort`, and `default_thinking_enabled` fields under `capabilities`, without inventing an effort list for fixed-strength models.
 
+**Bedrock Responses compatibility.** Some Responses endpoints reject `output.encrypted_content` in `include` or `search_content_types` in hosted web-search declarations. For a model that rejects either field, add its exact model entry to `modelCapabilities`:
+
+```json
+{
+  "modelCapabilities": {
+    "global.amazon.ergo-1.0": {
+      "responsesOutputEncryptedContent": false,
+      "responsesWebSearchContentTypes": false
+    }
+  }
+}
+```
+
+These two settings match the model ID with exact spelling and case. Use `PATCH /api/providers?name=<provider>` to change either boolean; set one to `null` to clear just that override. A false value removes only its corresponding field from the final Responses request. Other search options and encrypted reasoning items stay intact. The catalog declares hosted search as `text` for the restricted native Responses model, while sidecar routes keep `text_and_image`; `supports_search_tool` remains enabled for deferred tool discovery.
+For custom catalog rows, the exact model entry also sets the Codex `web_search_tool_type`, whether the row
+stands alone or replaces a discovered provider model.
+
+Trusted OpenAI API entries keep this restriction. A combo advertises text-only hosted search if any eligible member requires it.
+
+Before downgrading, back up your configuration. Older versions may discard `responsesOutputEncryptedContent` and `responsesWebSearchContentTypes` when they save it.
+
 Legacy configurations with an explicit empty effort list and no reasoning capability declarations retain `capabilities.supports_reasoning: false` in `/v1/models` discovery. An explicit `supportsReasoning: true` or `supportsThinkingToggle: true` still advertises thinking when the effort list is empty.
 
 Public MiMo V2.6 is one instance: its three models support reasoning and an on/off switch, but no adjustable intensity; thinking defaults to enabled. The wire adapter sends `thinking.type: enabled/disabled`. OCX's Responses ingress also accepts `reasoning.enabled` independently of `reasoning.effort`. For clients that only offer effort enums, Codex catalogs and OpenCode/Kilo exports represent this switch as `none/high`; those values are client compatibility aliases, not MiMo strength levels. Client-owned labels may still say “High.” Fixed reasoning models without a switch get no fabricated control. Xiaomi's [deep-thinking guide](https://mimo.mi.com/docs/en-US/quick-start/usage-guide/other/deep-thinking) describes the public MiMo switch; free, token-plan, third-party routes and older MiMo models keep their existing declarations.
@@ -443,6 +500,25 @@ longer list them. A saved model list keeps whatever it already holds.
 On the pay-as-you-go Ark route, Kimi K3.1 Pro (`kimi-k3-1-pro`, including dated versions)
 replays tool-only assistant turns with an empty string. Its endpoint rejects the legacy
 empty-text array with HTTP 400; other Ark models keep their existing continuation format.
+
+**Volcengine Ark plan quota probes (opt-in).** Custom Ark Coding Plan (`/api/coding*`) and Agent
+Plan (`/api/plan*`) provider URLs inherit their respective curated plan catalogs automatically.
+Quota probing for those plan routes queries Volcengine's OpenAPI control plane
+(`https://open.volcengineapi.com`, signed with Volcengine V4 HMAC-SHA256) and therefore requires a
+Volcengine IAM AccessKey/SecretKey pair in the proxy environment — your Ark inference API key is
+separate and is never sent to the control plane:
+
+- Primary credential pair: `VOLCENGINE_ACCESS_KEY_ID` and `VOLCENGINE_SECRET_ACCESS_KEY`
+- Fallback credential pair: `ARK_ACCESS_KEY_ID` and `ARK_SECRET_ACCESS_KEY`
+
+The primary pair is evaluated as a unit: if either `VOLCENGINE_*` variable is non-empty, opencodex
+uses that pair exclusively and will not mix it with `ARK_*` variables; only when both
+`VOLCENGINE_*` variables are unset or blank does it read the `ARK_*` pair. When no complete
+AccessKey/SecretKey pair is configured, quota reports unavailable rather than falling back to the
+inference key. Endpoint selection stays strictly scoped to the configured base URL (`/api/plan*`
+queries `GetAFPUsage`, `/api/coding*` queries `GetCodingPlanUsage`, with no cross-plan fallback).
+Reported usage is display-only at the Volcengine account scope and does not drive inference key
+selection.
 
 > **Volcengine Plan usage restriction:** Volcengine documents Coding Plan and Agent Plan quota as
 > valid only inside supported AI coding tools, and warns that using a plan key for general API
@@ -485,14 +561,14 @@ preset (`commandcode`) sends the active configured key: most model ids use Chat 
 Bearer header, while `claude-*` ids use Anthropic Messages with `x-api-key`, because Command Code
 serves them only on `/provider/v1/messages`. A provider that reuses the `commandcode` name for a
 different endpoint keeps its own wire. The OAuth preset (`command-code`) uses the stored account bearer for
-authenticated discovery and streams generation from `/alpha/generate` as NDJSON. MiMo tool-call
+authenticated discovery and streams generation from `/v1/generate` as NDJSON. MiMo tool-call
 markup echoed by the gateway as text is removed when it duplicates a real call. On MiMo models, a
 complete declared-tool call with no native counterpart is restored only after a clean finish;
 interrupted or filtered turns leave the markup as text. Create Provider-API keys at
 [Command Code Studio](https://commandcode.ai/studio/).
 
 For a provider using the native `command-code` adapter, `projectContext: "on"` opts into
-sending local project files in the `/alpha/generate` `memory`, `taste`, and `skills` fields.
+sending local project files in the `/v1/generate` `memory`, `taste`, and `skills` fields.
 With `projectContext` unset or `"off"`, no project files (`AGENTS.md`, taste, or skills)
 are read or sent; the existing `config` metadata payload is unchanged.
 The roots are resolved from the **opencodex proxy process working directory**, not from a
@@ -648,7 +724,7 @@ log history, so an older request that finishes later cannot hide a newer success
 For a supported setup, use `meta-model` above with your own key.
 
 **Command Code quota.** The dashboard and `ocx account refresh` probe Command Code's
-`/alpha/billing/credits` windows (5-hour and weekly) on the canonical
+`/v1/billing/credits` windows (5-hour and weekly) on the canonical
 `https://api.commandcode.ai` host. The OAuth preset (`command-code`) uses the stored
 account bearer; the Provider-API key preset (`commandcode`) uses the active configured
 key. A user-edited lookalike base URL is never probed. Remaining monthly, purchased, and
@@ -828,8 +904,10 @@ OpenCodex provides official adapter support for Qoder through the `qoder` (Globa
 ## Claude Code CLI (subscription)
 
 OpenCodex can spend a Claude subscription through Anthropic's own harness instead of replaying a
-Claude Code identity against the Messages API. The `claude-cli` preset runs the official Claude Code
-CLI headlessly (`claude -p`, `stream-json`) once per turn:
+Claude Code identity against the Messages API. The `claude-cli` preset drives the official Claude
+Code CLI headlessly over `stream-json` (stateless `claude -p --no-session-persistence` for turns
+without an active conversation owner, and persistent/resumable sessions with `--session-id` /
+`--resume` for verified owned conversations):
 
 ```json
 {
@@ -879,22 +957,36 @@ CLI headlessly (`claude -p`, `stream-json`) once per turn:
   sidecar is not needed. An untouched v2.94.0 text-only roster is migrated; edited lists and explicit
   per-model capability overrides remain authoritative. Live verification used Claude Code 2.1.312
   and Fable 5.1; other model/CLI combinations still depend on their upstream image support.
-- **Isolation:** every turn runs in a scoped child environment with no inherited `ANTHROPIC_*`
+- **Isolation & session persistence:** every turn runs in a scoped child environment with no inherited `ANTHROPIC_*`
   variable (a `claude` already pointed at this proxy therefore cannot loop back into it), telemetry,
   feedback and the auto-updater disabled, and `--tools ""`, `--strict-mcp-config` plus
   `--setting-sources ""`. The harness loads no CLAUDE.md, skill, hook, plugin or MCP server from the
-  machine and can neither read, write, exec nor browse. No session is persisted between turns. The
-  official CLI is found on `PATH`, or at the native install location (`~/.local/bin/claude`) when
-  a service starts OpenCodex with an older `PATH`.
+  machine and can neither read, write, exec nor browse. Turns without an active conversation resume
+  owner run statelessly (`--no-session-persistence`) so no session is persisted between turns.
+  Verified owned conversations — including authenticated or admitted keyless loopback WebSocket
+  threads carrying a `thread-id` — start without `--no-session-persistence` (`--session-id` /
+  `--resume`) so follow-up turns can reuse a live CLI child (up to 15 minutes idle, capped at 8 live
+  processes) or cold-resume by `session_id` (up to 30 minutes, capped at 64 entries). On those owned
+  turns, Claude Code persists session transcripts on the host under `<CLAUDE_CONFIG_DIR>/projects/`
+  (default `~/.claude/projects/`); operators can inspect or delete those transcripts there directly.
+  OpenCodex's pool retention, eviction, and proxy shutdown terminate retained CLI processes and
+  delete OpenCodex's temporary `0600` prompt/MCP staging directories, but do not delete Claude CLI's
+  own transcript files. The official CLI is found on `PATH`, or at the native install location
+  (`~/.local/bin/claude`) when a service starts OpenCodex with an older `PATH`.
 - **System prompt:** the caller's system and developer prompts replace the Claude Code preset
   (`--system-prompt-file`), so the turn answers the client's contract rather than the harness
   persona. The folded prompt is staged in a private per-turn file (mode `0600`) and passed by path,
   because process arguments are world-readable through process listing; a request that carries
   neither a system nor a developer prompt gets only the fixed conversation-replay instructions.
-- **Conversation caching:** each message is replayed as a separate stable text block, with the
-  current message formatted identically to its later history representation. Long history is cut
-  only at whole-message checkpoints. Tool catalogs serialize deterministically. Claude Code
-  controls cache breakpoints, so this makes prompt-cache reuse possible without guaranteeing it.
+- **Conversation caching:** on owned persistent sessions, follow-up turns validate the full canonical
+  history prefix (including tool-call order, IDs, arguments, and tool-result `isError`), model,
+  effort, thinking settings, system prompt, and canonical MCP tool catalog, then send only the new
+  delta turn over the live process or `--resume` so Anthropic's prompt-cache prefix stays intact;
+  any history edit, compaction, or configuration change retires the old session and starts fresh. On
+  stateless turns, each message is replayed as a separate stable text block, with the current
+  message formatted identically to its later history representation, long history cut only at
+  whole-message checkpoints, and deterministic tool catalog serialization. Claude Code controls
+  cache breakpoints, so stable replay makes prompt-cache reuse possible without guaranteeing it.
 - **Tool ownership:** when the request carries tools, an isolated capture-only MCP catalog exposes
   only the client's selected tools (the same bridge CodeBuddy uses). The CLI captures the call and
   the turn ends there; approval, sandboxing, execution and the returned result stay with Codex,
@@ -924,7 +1016,8 @@ CLI headlessly (`claude -p`, `stream-json`) once per turn:
 
 OpenCodex can use a Google Antigravity subscription through Google's own CLI instead of replaying an
 Antigravity credential. The `antigravity-acp` preset starts the official Antigravity CLI as `agy acp --sandbox`
-once per turn and talks to it over the Agent Client Protocol on stdin and stdout:
+for a new session and talks to it over the Agent Client Protocol on stdin and stdout. Eligible follow-up
+turns on the same live WebSocket can reuse the retained CLI process:
 
 ```json
 {
@@ -944,7 +1037,11 @@ The quota dashboard can show the selected Antigravity CLI account’s usage wind
 Each tool call accepts arguments up to 2 MiB of serialized UTF-8, 64 levels deep and 10,000 JSON values. A call that exceeds a limit ends the current turn with `agy_acp_protocol`.
 
 - **Prerequisites:** Antigravity CLI 1.5.3 or newer on `PATH` (or `OPENCODEX_AGY_BIN` set to its absolute path),
-  signed in once on the proxy host with `agy acp --login` or an interactive `agy` session. A sign-in failure returns
+  signed in once on the proxy host with `agy acp --login` or an interactive `agy` session. When `PATH` has no `agy`,
+  as with the Desktop app opened from the macOS Finder or Dock, OpenCodex on macOS and Linux also looks for an
+  executable `~/.local/bin/agy` (where the official installer puts it), `/usr/local/bin/agy` and `/opt/homebrew/bin/agy`.
+  Automatic lookup outside `PATH` requires the proxy user or root to own the executable, every directory and any symlink along the way. Directories and the executable must deny group and other writes. For a trusted shared install, set `OPENCODEX_AGY_BIN` explicitly.
+  A sign-in failure returns
   HTTP 401 with code `agy_login_required` before the response starts. If the response is already streaming,
   it carries `agy_login_required` in the event stream.
 - **No credential stored:** the CLI owns its Google sign-in. OpenCodex never reads, stores or forwards it, and the row
@@ -969,10 +1066,8 @@ Each tool call accepts arguments up to 2 MiB of serialized UTF-8, 64 levels deep
   Each named login has a private, separate agy settings and file-token directory under
   `~/.gemini/opencodex-acp-profiles/`. OpenCodex stores only the selected label in its own home.
   Switching is local and manual. Quota and request failures never change the selection.
-- **Interactive use only:** Google's staff answers on the developer forum permit a personal app to launch the official
-  `agy acp` binary for the user's own account when use is interactive and user-directed, not an unattended worker pool
-  or automated agent loop, and point programmatic workloads to a Gemini API key or Vertex AI ([forum answer](https://discuss.ai.google.dev/t/tos-clarification-is-t3-code-official-antigravity-acp-agent-permitted-under-the-antigravity-terms-of-service/192027/2),
-  [forum answer](https://discuss.ai.google.dev/t/policy-question-omp-hosting-unmodified-antigravity-acp-for-one-user/199753)). OpenCodex enforces what it can know for certain: it refuses a Codex subagent turn
+- **Google account use:** Google's terms permit running the unmodified Antigravity CLI through its supported interfaces, including wrapping it in an ACP client, calling it as a tool or subagent from another harness, and headless mode. They prohibit using Antigravity entitlements or credentials outside the official Antigravity runtime, modifying or bypassing that runtime, repurposing the harness as a raw model proxy for an external agent loop or inference backend, and sharing, pooling or reselling an individual entitlement across users. To connect a third-party coding agent directly to Gemini models outside Antigravity, Google's FAQ points to a Gemini API key from Google AI Studio or Gemini Enterprise Agent Platform. [Antigravity terms, section 6](https://antigravity.google/terms/) · [Google FAQ](https://antigravity.google/docs/faq/).
+- **OpenCodex preset:** OpenCodex limits this provider to interactive, user-directed turns. It refuses a Codex subagent turn
   (`x-codex-parent-thread-id`), a turn Codex labels as a spawned thread or as its memory pipeline, a combo member, a
   combo's internal decision call and a route chosen by subagent fallback with HTTP 403 `agy_acp_interactive_only`, and
   configuration refuses this provider as a combo target, a combo's `decisionModel`, a subagent fallback, a
@@ -986,6 +1081,26 @@ Each tool call accepts arguments up to 2 MiB of serialized UTF-8, 64 levels deep
   An undeclared loopback relay or SSH port forward can appear local when it passes no recognized forwarding headers.
   Declare the reverse proxy for the public listener or keep this port out of the relay. Keep the other local listeners
   out of relays, since the declared-proxy setting applies only to the public listener.
+- For the standalone executable, direct Bun runs and the npm or pnpm launcher, set the variable in the parent process environment before starting the proxy. A project `.env` file cannot enable delegation. Delegation stays off if the runtime cannot confirm the inherited value. Starting the proxy with `OCX_AGY_ACP_DELEGATION=1` lifts both request refusals above (`agy_acp_interactive_only`
+  and `agy_acp_local_only`), for a single user's own authorized clients. Every request that the proxy's
+  authentication and admission accept and whose route resolves to this provider then runs, including Codex subagent
+  and spawned-thread turns, memory and automatic compaction turns and requests from a hub link or another remote
+  connection. A direct or hub-linked Codex subagent that names this provider can therefore reach it. The opt-in adds
+  no selector or route of its own, but an unqualified model ID that routing already maps to this provider reaches it
+  too. Config validation still refuses this provider in each configuration role listed above, including a direct
+  combo target or `decisionModel`, and config loads still ignore those selectors. An existing redirect, such as an
+  alias or route that resolves to this provider, can still reach it. A hand-edited combo that targets this provider
+  or names it as `decisionModel` is dropped whole with a warning when the config loads, and a routing profile that
+  references that combo can be dropped with it. With the opt-in, every new and resumed session also disables the
+  built-in `agy` file, command and subagent tools, even when no client tools are staged. Authentication, admission
+  and quotas are unchanged. The proxy reads the variable once at startup, and any other value keeps the default
+  behavior.
+  **Warning:** with this set, every client the proxy admits, including hub links and holders of a proxy API key, can
+  use the quota on the selected Google account. The setting does not change Google's terms. Keep it to one person's
+  own clients, and do not use it to share or pool the account or to serve another agent loop or inference backend.
+  To opt back out, stop the proxy and start it again from an environment without the variable. `ocx restart` can
+  carry the earlier environment forward, so it is not enough on its own. The two refusals return, and saved
+  configuration needs no change.
 - **Outbound proxy and CA trust:** Offline `agy --version` probes run on the minimal scoped environment allowlist.
   Networked `agy acp --sandbox` subprocesses (inference turns and live model discovery) always inherit custom CA trust
   variables (`SSL_CERT_FILE`, `SSL_CERT_DIR`, `AGY_CA_CERT`, `NODE_EXTRA_CA_CERTS`) while excluding OpenCodex credentials and unrelated host
@@ -1006,26 +1121,66 @@ Each tool call accepts arguments up to 2 MiB of serialized UTF-8, 64 levels deep
   `gemini-pro-orchestrator-argon`, `claude-opus-5-5` and `claude-sonnet-5-5`. At each turn the model must also be a
   Gemini or Claude model the CLI offers, confirmed before the prompt is sent; other model families are refused. Codex reasoning effort selects the CLI's thinking level (`xhigh` selects Extra). OpenCodex masks
   recognized credentials in answer and reasoning text from the CLI.
-- **Workspace and permissions:** each turn runs in a new empty private directory outside the OpenCodex home. The CLI's
+- **Workspace and permissions:** a new session starts in an empty private directory outside the OpenCodex home.
+  A resumed session reuses its directory, including any tool catalog staged for an earlier turn. The CLI can remain active after `end_turn`. The CLI's
   permission engine asks before every command and before file access outside that directory, and OpenCodex refuses
   every such request. `--sandbox` asks the CLI to run its terminal commands in its OS sandbox; Google documents that it
   has no effect where that sandbox is unavailable (for example Windows 10 or some Linux containers), so it is extra
   hardening, not a guarantee. Allow rules you set in your own agy settings still apply without asking.
-  On Windows, OpenCodex requires a private directory ACL before launching the CLI. The version probe and each
-  turn use separate workspaces under the system temporary directory. After the CLI starts, OpenCodex waits
+  On Windows, OpenCodex requires a private directory ACL before launching the CLI. The version probe uses
+  its own workspace under the system temporary directory. When a session is retired, OpenCodex waits
   for its leader and process group on POSIX, or for tree termination and leader closure on Windows, before
-  removing the workspace. If cleanup cannot be confirmed, OpenCodex logs a warning, retains
-  the workspace and fails any affected turn. Retained workspaces can accumulate after repeated failures.
+  removing the workspace. If OpenCodex cannot confirm that the process has stopped, it logs a warning
+  and keeps the workspace. If a follow-up encounters that failure before choosing its workspace,
+  it tries a fresh session in a new workspace. Once a workspace has been chosen, cleanup failure
+  can end the turn. For example, if a change of CLI profile or proxy requires stopping the previous
+  process and that stop fails, the follow-up returns an error. Repeated failures can leave multiple workspaces.
 - **Quota errors and CLI conversation history:** When Antigravity CLI reports an upstream quota-exhausted error as a
   standalone `⚠` warning banner on `end_turn`, OpenCodex returns HTTP 429 `agy_acp_quota_exhausted` (`rate_limit_error`)
   with fixed text rather than streaming the warning as a normal assistant reply, and never switches accounts automatically.
-  Because each ACP turn opens a fresh CLI session, `agy` stores per-turn conversation databases under its own CLI data
+  A follow-up can reuse a CLI session while the same WebSocket connection and conversation remain active, or, over HTTP,
+  when the request carries the same current OpenCodex API key and nonblank `thread-id` header as the earlier turn.
+  Keyless HTTP requests, reconnects, and explicit branches start a fresh session with the history supplied in the request,
+  subject to the text limit. `agy` stores session databases under its own CLI data
   directory (`~/.gemini/antigravity-cli/conversations/` for the default login or
   `~/.gemini/opencodex-acp-profiles/<name>/antigravity-cli/conversations/` for a named profile). OpenCodex does not
-  automatically prune the CLI's per-turn conversation databases; preview candidates with
+  automatically prune the CLI's conversation databases; preview candidates with
   `agy conversations clean --older-than 7d --dry-run`, then review the list and rerun
   `agy conversations clean --older-than 7d` without `--dry-run` and confirm to delete them (prefix
   `GEMINI_HOME=~/.gemini/opencodex-acp-profiles/<name>` for a named account).
+- **Explicit task delegation:** To delegate whole local tasks from Codex to Antigravity in an authorized workspace (separate from `antigravity-acp` model routing), see [Antigravity Task Delegation](/guides/antigravity-task-delegation/).
+
+## Mistral Vibe (ACP, local)
+
+The `mistral-vibe-acp` preset runs your local Mistral Vibe agent (`vibe-acp`) for interactive turns. It is separate from
+the `mistral` API preset: Vibe owns its sign-in, and OpenCodex never gives the agent a Mistral API key.
+
+```json
+{
+  "providers": {
+    "mistral-vibe-acp": {
+      "adapter": "vibe-acp",
+      "baseUrl": "https://docs.mistral.ai/vibe/code/use-vibe-in-other-ides"
+    }
+  }
+}
+```
+
+- **Prerequisites:** install Mistral Vibe (`uv tool install mistral-vibe`) and sign in once by running `vibe` on the
+  proxy host. OpenCodex looks for `vibe-acp` on `PATH`, then on macOS and Linux in `~/.local/bin`, `/usr/local/bin` and
+  `/opt/homebrew/bin`. Set `OPENCODEX_VIBE_ACP_BIN` to an absolute path to use another location.
+- **No key:** the row refuses an API key, key pool or account setting. `ocx init` asks no key question, and
+  `ocx login mistral-vibe-acp` prints the sign-in instruction. `MISTRAL_API_KEY` in the proxy's environment is never
+  passed to the agent, so a Vibe turn cannot switch to API billing.
+- **Model:** the only model is `vibe`; each turn uses the model configured in Vibe itself.
+- **No fallback:** a missing `vibe-acp` (`vibe_acp_unavailable`), a signed-out Vibe (`vibe_acp_auth_required`) or an
+  exhausted allowance (`vibe_acp_allowance_exhausted`) ends the turn with that reason. It is never retried on the
+  Mistral API. To use API billing, select the `mistral` preset in a separate conversation.
+- **Interactive only:** subagent, memory, automatic compaction, combo, routing-profile and fallback requests are
+  refused with `vibe_acp_interactive_only`, and remote callers with `vibe_acp_local_only`.
+- **Tools:** each turn runs in an empty private workspace, and OpenCodex declines every permission request Vibe sends.
+  That is not a sandbox. Vibe runs as your user, so tools your Vibe approval policy runs without asking (file edits
+  by default, everything under auto-approve) and MCP servers configured in Vibe still act.
 
 ## A6API credit quota
 
@@ -1156,7 +1311,7 @@ visible even while live catalogs lag:
 
 | Codex route | Seeded model ids | Codex-visible context |
 | --- | --- | --- |
-| Codex login (Pool or Direct) | `gpt-5.6-*` | 922,000 |
+| Codex login (Pool or Direct) | `gpt-5.6-*` | 272,000 / 872,000 |
 | OpenAI (API key) | `openai-apikey/gpt-5.6-*` plus `*-pro` | 922,000 (922,000 max input) |
 | OpenRouter | `openrouter/openai/gpt-5.6-sol`, `openrouter/openai/gpt-5.6-terra`, `openrouter/openai/gpt-5.6-luna` | 922,000 |
 | Codex | `gpt-6.1-terra` | 500,000 / 872,000 |
@@ -1218,7 +1373,7 @@ For named selections, Copilot fronts a mixed-wire catalog: the following models 
 `gpt-5.4-mini`, `gpt-5.5`, `gpt-5.6-luna`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-astra`, `grok-4.5`, `grok-4.6`, `mai-code-1.1-flash`, `mai-code-1-flash-picker`) reject
 `/chat/completions` for agent traffic, so opencodex routes those models over the
 Responses API by built-in default while every other Copilot model stays on chat
-completions. `gpt-6-sol`, `gpt-6-luna`, `gpt-6.2-sol`, `gpt-6.2-astra` also default to Responses as a preemptive built-in default; no rejection was observed for them and the Copilot listing of the GPT-6.2 models is unverified. The precedence is: hard wire pin → your explicit
+completions. `gpt-6-sol`, `gpt-6-luna`, `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.3-astra` also default to Responses as a preemptive built-in default; no rejection was observed for them and the Copilot listing of the GPT-6.2/6.3 models is unverified. The precedence is: hard wire pin → your explicit
 [`modelAdapters`](/reference/configuration/providers/) entry → registry default →
 provider-wide adapter. To opt a model without a built-in default (for example
 `gpt-5.4-nano`) into Responses, set `"modelAdapters": { "gpt-5.4-nano": "openai-responses" }`.

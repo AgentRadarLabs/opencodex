@@ -78,6 +78,23 @@ Solo una finalización exitosa y no vacía recuerda el rechazo de esa conversaci
 
 En las solicitudes Responses de xAI, OpenCodex elimina de `include` la entrada no admitida `output.encrypted_content`, también en el [endpoint regional de EE. UU.](https://docs.x.ai/developers/advanced-api-usage/regions). Conserva las demás entradas; si no queda ninguna, omite el campo. Los demás proveedores no se ven afectados.
 
+Si xAI devuelve un error HTTP 400 porque no puede descifrar un razonamiento anterior y prohíbe
+el reintento, OpenCodex devuelve el error sin repetir la solicitud. Al recibir ese rechazo, registra
+la huella de todos los textos cifrados de razonamiento enviados en la solicitud rechazada. En una
+solicitud posterior del mismo hilo, destino, modelo y cuenta, omite los elementos coincidentes y
+sus identificadores mientras la memoria siga vigente. xAI no identifica qué texto cifrado falló,
+por lo que también puede omitirse un texto cifrado válido que acompañara al rechazado.
+Conserva hasta 256 huellas distintas durante cinco minutos desde que se registra el rechazo.
+Si el nuevo rechazo supera ese límite, mantiene la selección anterior y el error puede repetirse.
+Un rechazo posterior que quepa amplía el plazo compartido de cinco minutos para toda la selección.
+La misma memoria se aplica a `/v1/responses/compact`: una siguiente compactación independiente en
+el mismo hilo y ruta de servicio omite los textos cifrados coincidentes y sus ID antes de compactar. Si
+solo quedan razonamiento ilegible o un punto de control de compactación opaco que este destino no
+puede decodificar, el proxy devuelve `context_length_exceeded` y aconseja reanudar en el proveedor
+original o empezar desde un resumen legible.
+Este rechazo de descifrado de razonamiento también crea la misma memoria en `/v1/responses/compact`.
+Los errores al decodificar un elemento de compactación opaco no generan estas entradas.
+
 <a id="auth-modes"></a>
 
 ## Modos de autenticación
@@ -91,6 +108,10 @@ Las configuraciones de proveedor aceptan tres valores `authMode` (`key` es el va
 | `oauth` | Resuelve un token de acceso OAuth almacenado (actualizado automáticamente antes de la expiración) y lo usa como la clave portadora. | xAI, Anthropic, Kimi, Kiro, Google Antigravity, Cursor, Zed Hosted AI, Command Code, GitHub Copilot, Nous Portal. |
 
 La repetición de un error 429 con la misma clave mediante [`retryOn429`](/es/reference/configuration/) solo se aplica a proveedores con clave API (`authMode: "key"`). OAuth, el reenvío de credenciales y los preajustes locales quedan excluidos: sus credenciales no deben repetirse en el mismo token y los entornos locales no tienen una clave remota que conservar. La opción debe habilitarse expresamente, salvo los valores predeterminados documentados para destinos concretos. Mistral Chat oficial usa una política de espera con seis repeticiones e intervalo alternativo de diez segundos, dentro del límite de envíos de la solicitud. Las opciones explícitas de `retryOn429`, incluido `enabled: false`, tienen prioridad. El preajuste de Mistral también reenvía por defecto las claves de caché de instrucciones que recibe; `promptCacheKey: false` lo desactiva. La afinidad de caché mejora la posibilidad de reutilizarla, pero no garantiza un acierto ni elimina los límites de tokens por unidad de tiempo.
+
+Una instrucción de no reintentar o un código reconocido de rechazo detiene la recuperación automática. Los sidecars de búsqueda e imágenes también se detienen cuando la inspección acotada del cuerpo del error no puede descartar ese rechazo; por ello, un error ordinario grande o lento puede terminar el intento sin repetir con la misma clave ni cambiar de cuenta.
+
+En Chat Completions nativo y Messages nativo gestionado, si la inspección del cuerpo de una respuesta 429 del proveedor no es concluyente, se detienen tanto los reintentos con la misma clave como la rotación de credenciales. El proxy devuelve HTTP 429 con `x-should-retry: false` y omite `Retry-After`.
 
 Mistral usa un único proveedor con clave API para las claves de Studio y Vibe. La [documentación de claves API de Mistral](https://docs.mistral.ai/admin/identity-access/api-keys) describe los tipos de claves y límites de los planes; el proxy no deduce el nivel de suscripción de la clave. En `https://api.mistral.ai/v1`, el panel lee los presupuestos de API y Vibe desde `/v1/billing/budget` y el plan desde `/v1/billing/subscription`, usando la credencial y salida de inferencia. Las ventanas medidas muestran uso, total y nombre de plan reconocido. Los presupuestos solo se muestran: no ordenan claves, enrutan ni pausan tráfico, ni entran en el grupo de cuotas. Los presupuestos ausentes, malformados o no positivos, las monedas malformadas, los porcentajes fuera de rango y los nombres de plan desconocidos se consideran desconocidos o se omiten. Las últimas lecturas válidas aún recientes sobreviven a 402, 408, 429, 5xx y fallos de transporte, pero 401, 403 y otros rechazos de cliente no reintentables las suprimen.
 
@@ -127,11 +148,13 @@ Los esfuerzos Mistral aceptados se declaran por modelo en `modelReasoningEfforts
 
 | Modelo | Esfuerzos |
 |---|---|
-| `zai-glm-5-3`, `zai-glm-5-3-flash` | `low`, `high`, `max` |
+| `zai-glm-5-3`, `zai-glm-5-3-flash`, `zai-glm-5-4` | `low`, `high`, `max` |
 | `mistral-large-4`, `mistral-large-4-0` | `low`, `medium`, `high` |
 | `deepseek-v4-1-flash-1017` | `low`, `high`, `xhigh`, `max` |
 
 GLM y Large 4 siguen la [guía de razonamiento Mistral](https://docs.mistral.ai/capabilities/reasoning). La fila DeepSeek se midió con HTTP 200 en noviembre de 2026, pues Mistral no documenta esos valores; puede cambiar. Una fila propia reemplaza la del registro. En Chat nativo con razonamiento, `ultra` pasa a `max` o al máximo declarado inferior, `high` en Large 4, salvo que la escala admita ultra. `reasoningEffortMap` se aplica al valor final y `__omit__` omite el campo. Con pensamiento y esfuerzo independientes, el esfuerzo también selecciona el interruptor; las rutas antiguas conservan su discriminador. `noReasoningModels` elimina `reasoning_effort`. Otros valores se conservan salvo fijación o límite que los reescriba.
+
+En Mistral Chat oficial (`https://api.mistral.ai/v1`), algunos modelos listados por `/v1/models` (como `zai-glm-5-4`) pueden devolver HTTP `403` con el formato reconocido de rechazo de ámbito `APIKeyScope` de Mistral (`Model <id> is not available for API key with scope APIKeyScope.<scope>`, por ejemplo `APIKeyScope.vibe`). Como esa clave sigue funcionando para los modelos dentro de su ámbito, el proxy nunca la pausa automáticamente ni la enfría globalmente. Cuando `mistral` tiene varias claves en `apiKeyPool` (por ejemplo una clave Vibe y una clave API estándar de Mistral), el proxy prueba las claves habilitadas elegibles restantes (sujetas a los enfriamientos de clave y al límite de envíos de la solicitud) solo para esa solicitud y mantiene intacta la clave activa guardada; si ninguna clave elegible del grupo puede atender el modelo, el proxy devuelve HTTP `403` explicando que el ámbito de la clave no incluye ese modelo y que se requiere una clave API estándar de Mistral.
 
 <a id="providers-that-accept-both-a-login-and-a-key"></a>
 
@@ -457,6 +480,7 @@ incluidas las vacías, no cambian. Esta reparación no requiere detección de mo
 - **Tienda de credenciales DSH de solo lectura:** OpenCodeX trata a `~/.dsh/.credentials.yaml` como estrictamente de solo lectura. OpenCodeX nunca escribe, modifica, elimina o altera los permisos de los archivos pertenecientes a DeepSeek Harness.
 - **Copia de credenciales aislada & cierre de sesión:** Al importar, OpenCodeX valida el token contra el punto final de identidad autorizado de DeepSeek (`/auth-api/v0/users/current`) y guarda su propia copia en el almacén de autenticación de OpenCodeX. Cerrar la sesión o eliminar la cuenta en OpenCodeX solo elimina la copia local de OpenCodeX; nunca activa el cierre de sesión remota ascendente y no cerrará la sesión en DeepSeek Harness Desktop.
 - **Sin rotación de token de fondo y reimportación 401:** Las concesiones de sesión DSH no cuentan con un punto final de actualización de fondo automático. Si el flujo ascendente devuelve HTTP 401 (`ACCOUNT_TOKEN_INVALID`), OpenCodeX marca la cuenta `needsReauth` y detiene el enrutamiento. Para restaurar el acceso, el usuario debe volver a importar explícitamente a través de `ocx login dsh-account`.
+- **El punto final de identidad responde sin perfil:** si el punto final de identidad responde con un estado de éxito pero sin perfil (por ejemplo, un HTTP 202 vacío de la CDN de DeepSeek), la importación se detiene sin guardar nada e informa `HTTP <status>` con "The grant was not rejected; retry later." No es una concesión no válida, así que volver a iniciar sesión en DeepSeek Harness no ayuda; vuelva a intentar la importación más tarde.
 - **Descargo de responsabilidad de terceros:** OpenCodeX no hace ninguna reclamación de respaldo oficial o autorización por DeepSeek para clientes de terceros que reutilizan subvenciones de sesión.
 
 <a id="3-api-key-catalog"></a>
@@ -504,6 +528,8 @@ Apunte opencodex a un servidor local compatible con OpenAI, normalmente con una 
 | Ollama (local) | `http://localhost:11434/v1` |
 | vLLM | `http://localhost:8000/v1` |
 | LM Studio | `http://localhost:1234/v1` |
+| oMLX | `http://localhost:8000/v1` (API Responses, el preajuste activa la inferencia de fase de mensajes) |
+| Rapid-MLX | `http://localhost:8000/v1` |
 
 <a id="any-openai-compatible-endpoint"></a>
 
@@ -540,7 +566,7 @@ Un valor desnudo se resuelve contra las propias filas del proveedor primero y lu
 
 Los selectores se resuelven contra el catálogo final en la siguiente sincronización, cada uno por su cuenta, y cada uno falla cerrado por sí mismo: un `autoReviewModel` no resuelto imprime un diagnóstico y no estampa filas de todo el proveedor, una entrada `autoReviewModelOverrides` no resuelta imprime un diagnóstico y no estampa una anulación por modelo, dejando un objetivo válido de todo el proveedor como reserva. Lo que sea que resuelva se sigue aplicando. Las filas sin un sello de proveedor mantienen el selector raíz o el comportamiento ascendente cuando no se establece. La eliminación del selector raíz deja solos los sellos del proveedor y la eliminación de un selector de proveedor solo borra los sellos de ese proveedor.
 
-Los campos de proveedor están disponibles a través de la configuración, `PATCH /api/providers?name=<provider>`, y el editor de proveedor raw JSON del panel de control; los controles de formulario de proveedor dedicado no están presentes. La anulación global está disponible en la configuración del modelo. El proveedor canónico `openai` rechaza los campos de revisor del proveedor. Las reglas de campo por campo viven en el [referencia de configuración del proveedor](/es/reference/configuration/providers/#auto-review-approval-model-selection).
+Los campos de proveedor están disponibles a través de la configuración, `PATCH /api/providers?name=<provider>`, el editor de proveedor raw JSON del panel de control y el panel **Modelo de revisión automática** de la pestaña **Configuración** de cada proveedor. El panel define el revisor del proveedor y un revisor por modelo, y muestra el revisor efectivo de cada modelo junto con el ajuste que lo aporta: una anulación del modelo, el revisor del proveedor, la anulación global, el `config.toml` de Codex, el valor propio del catálogo o la selección nativa del revisor de Codex. Borrar el revisor del proveedor conserva las elecciones por modelo, y borrar un modelo conserva los demás. El panel lee `GET /api/auto-review-settings/effective`, que aplica la misma resolución que la sincronización del catálogo. La anulación global está disponible en la configuración del modelo. El proveedor canónico `openai` rechaza los campos de revisor del proveedor y no tiene panel. Las reglas de campo por campo viven en el [referencia de configuración del proveedor](/es/reference/configuration/providers/#auto-review-approval-model-selection).
 
 <a id="rate-limits-in-the-providers-overview"></a>
 
@@ -548,7 +574,7 @@ Los campos de proveedor están disponibles a través de la configuración, `PATC
 
 La sección **Límites de solicitudes** de la descripción general de proveedores muestra las barras de utilización en vivo actualizadas desde el punto final de uso/facturación de cada proveedor cuando existe uno. Las barras muestran la cantidad de una ventana (5 horas, semanal, mensual o específica del proveedor) que ya se consume.
 
-Proveedores con una consulta activa: OpenAI/Codex, Anthropic, xAI, Cursor, Kimi, Google Antigravity, OpenCode Go, OpenRouter, DeepSeek, ClinePass, Z.AI, MiniMax, Moonshot, Venice, Synthetic, DeepInfra, Neuralwatt, Command Code y proveedores personalizados basados en a6api o Abliteration.
+Proveedores con una consulta activa: OpenAI/Codex, Anthropic, xAI, Cursor, Kimi, Google Antigravity, OpenCode Go, OpenRouter, DeepSeek, ClinePass, Z.AI, MiniMax, Moonshot, Venice, Synthetic, DeepInfra, Neuralwatt, Command Code y proveedores personalizados basados en a6api, Abliteration o bf16.ai.
 
 **Saldos de Venice.** Cualquier alias de proveedor que utilice el endpoint canónico `https://api.venice.ai/api/v1` puede mostrar ventanas separadas de saldo DIEM y USD. La ventana DIEM también muestra el uso del periodo cuando está disponible. La sonda consulta primero `/billing/balance` y recurre a `/api_keys/rate_limits` si la facturación falla o no devuelve un saldo utilizable.
 
@@ -564,7 +590,9 @@ recibe la misma respuesta.
 
 **Créditos de Abliteration.** Un proveedor de cualquier nombre cuyo `baseUrl` sea `https://api.abliteration.ai` o `https://api.abliteration.ai/v1` consulta `GET https://api.abliteration.ai/v1/credits` con la clave activa como token bearer, sin seguir redirecciones. El saldo restante en USD es `total_credits` menos `total_usage`; la barra muestra el gasto consumido. Una cuenta sin créditos no muestra barra. Una clave rechazada elimina la fila; `503 credit_balance_unavailable`, 408 y 429 conservan la última lectura.
 
-**Cuota de OpenCode Go.** El preajuste canónico `opencode-go` lee `GET https://opencode.ai/zen/go/v1/usage` con la clave configurada como token de portador y no sigue redirecciones. Los valores `percent` móvil, semanal y mensual de la respuesta ya representan utilización consumida: el móvil se asigna a la barra de 5 horas, mientras que el semanal y el mensual conservan sus barras correspondientes. OpenCodex no reconstruye los límites de dólares de los registros de uso local, y a un proveedor que usa un `baseUrl` no canónico nunca se le envía la clave para esta sonda.
+**Saldo y concurrencia de bf16.ai.** Un proveedor de cualquier nombre cuyo `baseUrl` sea `https://api.bf16.ai` o `https://api.bf16.ai/v1` consulta `GET https://api.bf16.ai/v1/me` con la clave activa como token bearer, sin seguir redirecciones. `balance.available_usd` muestra el saldo disponible en USD y `concurrency.in_use` / `concurrency.limit` indica las solicitudes en curso y el límite, si están disponibles. Ambos valores son informativos. No cambian la selección del proveedor o de la clave ni los límites de concurrencia configurados. Los errores 4xx eliminan la fila, excepto 408 y 429. Estos dos errores, los errores 5xx y las respuestas sin un saldo válido conservan la última lectura.
+
+**Cuota de OpenCode Go.** El preajuste canónico `opencode-go` lee `GET https://opencode.ai/zen/go/v1/usage` con la clave configurada como token de portador y no sigue redirecciones. Los valores `percent` móvil, semanal y mensual de la respuesta ya representan utilización consumida: el móvil se asigna a la barra de 5 horas, mientras que el semanal y el mensual conservan sus barras correspondientes. OpenCodex no reconstruye los límites de dólares de los registros de uso local, y a un proveedor que usa un `baseUrl` no canónico nunca se le envía la clave para esta sonda. Los modelos de chat que Go publica sin asignación mensual siguen siendo elegibles una vez agotadas esas ventanas compartidas: `beam-contributor`, `iceman-contributor-free`, `muse-ember-1.1-free` y `subq-savant-1.4-free`. Un modelo de pago de Go sigue deteniéndose, y el mismo nombre de modelo en otro proveedor no hereda la exención.
 
 **Cuota del plan de codificación Z.AI GLM.** Los preajustes `zai`, `glm`, `glm-cn` y `zhipu-bigmodel-coding` leen `GET /api/monitor/usage/quota/limit` y no siguen redireccionamientos. La sonda corre contra la región que el proveedor señala en: `api.z.ai` (desnudo o `/api/coding/paas/v4`) o `open.bigmodel.cn` (desnudo, `/api/coding/paas/v4` o el punto final OpenAI Responses `/api/v1`).
 

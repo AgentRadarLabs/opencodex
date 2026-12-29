@@ -4,6 +4,7 @@ import { getAccountSet } from "../../oauth/store";
 import { anthropicRoutingFor } from "../../oauth/anthropic-routing";
 import { registerStateSweepAfterTick, STATE_SWEEP_INTERVAL_MS } from "../../lib/state-store-sweeper";
 import { fetchAnthropicAccountQuota } from "./anthropic-account-quota";
+import { getCurrentAccountQuotaEntry, hydrateAccountQuotaCache, normalizeAnthropicQuota } from "./account-cache";
 
 /**
  * Background recovery for Anthropic quota cooldowns.
@@ -20,11 +21,19 @@ import { fetchAnthropicAccountQuota } from "./anthropic-account-quota";
  * cooldown is claimable. The read goes through `fetchAnthropicAccountQuota`, so the claim,
  * generation fence and settlement are the same ones a dashboard read uses; the worker adds only
  * the trigger and its pacing.
+ *
+ * AgentRadar gateways (OPENCODEX_AGENTRADAR=1, AGE-8977): a cached seven-day reading at 100% is a
+ * hard hold there (`weeklySpentUntil`), and a pin refused on it sends nothing, so no answer ever
+ * refreshes it. After a weekly reset the human spent by hand, the hold outlived the reset. The same
+ * read is issued for such an account once every ANTHROPIC_WEEKLY_SPENT_RECHECK_MS.
  */
 
 /** First retry after a read that kept the cooldown. Doubles per retained read up to the cap. */
 export const ANTHROPIC_COOLDOWN_RECOVERY_PROBE_MIN_MS = STATE_SWEEP_INTERVAL_MS;
 export const ANTHROPIC_COOLDOWN_RECOVERY_PROBE_MAX_MS = 10 * 60_000;
+
+/** AgentRadar: a weekly-spent reading is read again this often while no call reaches its account. */
+export const ANTHROPIC_WEEKLY_SPENT_RECHECK_MS = 5 * 60_000;
 
 type RecoveryAttempt = { generation: number; nextAt: number; delayMs: number };
 type DueProbe = { instance: AnthropicInstanceId; accountId: string; key: string; generation: number };
@@ -32,6 +41,8 @@ type DueProbe = { instance: AnthropicInstanceId; accountId: string; key: string;
 /** Keyed per instance and account; bound to the cooldown generation the backoff was earned by. */
 const attempts = new Map<string, RecoveryAttempt>();
 let inFlight: Promise<void> | null = null;
+/** Our last weekly re-check per account: a read that returns early leaves the cache's probe time alone. */
+const weeklyTried = new Map<string, number>();
 
 function attemptKey(instance: AnthropicInstanceId, accountId: string): string {
   return `${instance}\0${accountId}`;
@@ -72,6 +83,34 @@ export function dueAnthropicCooldownRecoveryProbes(config: OcxConfig, now = Date
   return due;
 }
 
+/**
+ * AgentRadar: accounts whose cached seven-day reading is spent with its reset still ahead (the test
+ * `weeklySpentUntil` holds on) and whose last read is at least ANTHROPIC_WEEKLY_SPENT_RECHECK_MS old.
+ */
+export function dueWeeklySpentRechecks(config: OcxConfig, now = Date.now()): DueProbe[] {
+  if (process.env.OPENCODEX_AGENTRADAR !== "1") return [];
+  hydrateAccountQuotaCache();
+  const due: DueProbe[] = [];
+  const live = new Set<string>();
+  for (const instance of ANTHROPIC_INSTANCE_IDS) {
+    if (!anthropicInstanceProbesUsage(config, instance)) continue;
+    for (const row of getAccountSet(instance)?.accounts ?? []) {
+      if (row.paused === true || row.needsReauth === true) continue;
+      const entry = getCurrentAccountQuotaEntry(instance, row.id);
+      const quota = normalizeAnthropicQuota(entry?.quota, now);
+      const resetAt = quota?.weeklyResetAt;
+      if (typeof quota?.weeklyPercent !== "number" || quota.weeklyPercent < 100 || typeof resetAt !== "number" || resetAt <= now) continue;
+      const key = attemptKey(instance, row.id);
+      live.add(key);
+      if (now - Math.max(entry?.ts ?? 0, weeklyTried.get(key) ?? 0) < ANTHROPIC_WEEKLY_SPENT_RECHECK_MS) continue;
+      due.push({ instance, accountId: row.id, key, generation: 0 });
+    }
+  }
+  // A lifted or removed reading forgets its clock.
+  for (const key of weeklyTried.keys()) if (!live.has(key)) weeklyTried.delete(key);
+  return due;
+}
+
 function settleAttempt(probe: DueProbe, now: number): void {
   const claim = anthropicRoutingFor(probe.instance).captureAnthropicCooldownRecovery(probe.accountId, now);
   // Lifted, or replaced by a newer refusal that earns its own first read on the next sweep.
@@ -91,7 +130,8 @@ function settleAttempt(probe: DueProbe, now: number): void {
 export async function runAnthropicCooldownRecoveryProbes(config: OcxConfig, now = Date.now()): Promise<void> {
   if (inFlight) return inFlight;
   inFlight = (async () => {
-    for (const probe of dueAnthropicCooldownRecoveryProbes(config, now)) {
+    const dueNow = dueAnthropicCooldownRecoveryProbes(config, now);
+    for (const probe of dueNow) {
       try {
         // Force bypasses the TTL; fresh dispatch refuses to join an older flight whose evidence
         // predates the claim. Settlement happens inside the probe under the generation fence.
@@ -100,6 +140,17 @@ export async function runAnthropicCooldownRecoveryProbes(config: OcxConfig, now 
         // A stale or disowned probe settles nothing; the cooldown is kept and retried on backoff.
       }
       settleAttempt(probe, Date.now());
+    }
+    // An account the loop above just read is not read twice in one pass.
+    const read = new Set(dueNow.map(probe => probe.key));
+    for (const probe of dueWeeklySpentRechecks(config, now)) {
+      if (read.has(probe.key)) continue;
+      try {
+        await fetchAnthropicAccountQuota(probe.instance, probe.accountId, true, config, true);
+      } catch {
+        // The reading stays; it is read again after the interval.
+      }
+      weeklyTried.set(probe.key, Math.max(now, Date.now()));
     }
   })().catch(() => {
     // Background recovery is best-effort; routing keeps the cooldown on failure.
@@ -117,5 +168,6 @@ export function registerAnthropicCooldownRecoveryProbeWorker(config: OcxConfig):
 /** Test-only: drop the backoff table and the single-flight promise. */
 export function clearAnthropicCooldownRecoveryProbeStateForTests(): void {
   attempts.clear();
+  weeklyTried.clear();
   inFlight = null;
 }

@@ -9,6 +9,8 @@ import { persistAnthropicPoolPatch, writeAnthropicPoolSettings } from "./anthrop
 import { parseAnthropicModelRoutes, readAnthropicModelRoutes } from "../../oauth/anthropic-model-routes";
 import { effectiveAnthropicAccountThresholdForInstance } from "../../oauth/anthropic-account-threshold";
 import { handleAnthropicAccountThreshold } from "./anthropic-account-threshold";
+import { handleAnthropicAccountPriority } from "./anthropic-account-priority";
+import { normalizeAccountPriority } from "../../oauth/pool-kernel";
 import { randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { CatalogModel } from "../../codex/catalog";
@@ -101,6 +103,7 @@ import {
   removeExpiredApiKeyRotations,
   startApiKeyRotation,
 } from "./api-key-rotation";
+import { commitProviderPatch } from "./provider-patch-transaction";
 
 import { isPlainRecord, parseDebugLogQuery, tokPerSecondResult, unavailableCostReason, costResult, requestLogDto, stripRegistryOnlyStaticHeaders, fetchAllModels } from "./shared";
 import type { MetricUnavailableReason, TokPerSecondResult, CostEstimateReason, CostResult, MetricSource } from "./shared";
@@ -597,7 +600,8 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
               ...(full.pauseEvidence ? { pauseEvidence: full.pauseEvidence } : {}) } : {}) } : {}),
             ...(isAnthropicOAuthInstance(provider) && supportsPause ? { autoSwitchThresholdOverride: full?.autoSwitchThresholdOverride ?? null,
               effectiveAutoSwitchThreshold: effectiveAnthropicAccountThresholdForInstance(provider as AnthropicInstanceId, config, full),
-              autoSwitchThreshold: effectiveAnthropicAccountThresholdForInstance(provider as AnthropicInstanceId, config) } : {}),
+              autoSwitchThreshold: effectiveAnthropicAccountThresholdForInstance(provider as AnthropicInstanceId, config),
+              priority: normalizeAccountPriority(full?.priority) } : {}),
             ...(provider === "kiro" && full ? kiroAutoSelection(full) : {}) };
         }),
       };
@@ -711,6 +715,7 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
   }
 
   if (url.pathname === "/api/oauth/accounts/auto-switch" && req.method === "PUT") return handleAnthropicAccountThreshold(req, config);
+  if (url.pathname === "/api/oauth/accounts/priority" && req.method === "PUT") return handleAnthropicAccountPriority(req, config);
   if (url.pathname === "/api/oauth/accounts/pause" && req.method === "PUT") {
     const body = await readManagementJsonBodyOr(req, {});
     if (!isPlainRecord(body)) return jsonResponse({ error: "body must be an object" }, 400);
@@ -838,7 +843,7 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
         : parseAccountPoolStrategy(fields.strategy);
       if (parsed === null) {
         const extra = kind === "anthropic" ? "reset-near-weighted"
-          : kind === "codex" ? "reset-first, reset-near-weighted"
+          : kind === "codex" ? "reset-first, reset-near-weighted, preserve-long-quota"
           : provider === "kiro" ? "reset-first, least-loaded" : "reset-first";
         return jsonResponse({ error: `strategy must be one of: quota, round-robin, fill-first, ${extra}` }, 400);
       }
@@ -1473,11 +1478,20 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
     if (!body || Object.keys(body).length !== 1 || typeof body.id !== "string" || !body.id) {
       return jsonResponse({ error: "invalid body" }, 400, req, config);
     }
-    const result = startApiKeyRotation(config, body.id);
-    if ("error" in result) {
-      return jsonResponse({ error: result.error === "not-found" ? "key not found" : "rotation already pending" }, result.error === "not-found" ? 404 : 409, req, config);
+    const keyId = body.id;
+    let result: ReturnType<typeof startApiKeyRotation> | undefined;
+    try {
+      commitProviderPatch(config, () => {
+        result = startApiKeyRotation(config, keyId);
+      }, next => {
+        if (result && !("error" in result)) saveConfigPreservingClaudeCode(next);
+      });
+    } catch {
+      return jsonResponse({ error: "Could not save settings" }, 500, req, config);
     }
-    saveConfigPreservingClaudeCode(config);
+    if (!result || "error" in result) {
+      return jsonResponse({ error: result?.error === "not-found" ? "key not found" : "rotation already pending" }, result?.error === "not-found" ? 404 : 409, req, config);
+    }
     reconcileLiveStateStores();
     return jsonResponse(result, 201, req, config);
   }
@@ -1488,12 +1502,23 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
       || typeof body.rotationId !== "string" || !body.rotationId) {
       return jsonResponse({ error: "invalid body" }, 400, req, config);
     }
-    const result = commitApiKeyRotation(config, body.id, body.rotationId);
-    if ("error" in result) {
-      if (result.error === "expired") saveConfigPreservingClaudeCode(config);
-      return jsonResponse({ error: result.error === "not-found" ? "key rotation not found" : `rotation ${result.error}` }, result.error === "not-found" ? 404 : 409, req, config);
+    const keyId = body.id;
+    const rotationId = body.rotationId;
+    let result: ReturnType<typeof commitApiKeyRotation> | undefined;
+    try {
+      commitProviderPatch(config, () => {
+        result = commitApiKeyRotation(config, keyId, rotationId);
+      }, next => {
+        if (result && (!("error" in result) || result.error === "expired")) {
+          saveConfigPreservingClaudeCode(next);
+        }
+      });
+    } catch {
+      return jsonResponse({ error: "Could not save settings" }, 500, req, config);
     }
-    saveConfigPreservingClaudeCode(config);
+    if (!result || "error" in result) {
+      return jsonResponse({ error: result?.error === "not-found" ? "key rotation not found" : `rotation ${result?.error}` }, result?.error === "not-found" ? 404 : 409, req, config);
+    }
     reconcileLiveStateStores();
     return jsonResponse({ ok: true }, 200, req, config);
   }
@@ -1504,10 +1529,21 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
       || typeof body.rotationId !== "string" || !body.rotationId) {
       return jsonResponse({ error: "invalid body" }, 400, req, config);
     }
-    if (!abortApiKeyRotation(config, body.id, body.rotationId)) {
+    const keyId = body.id;
+    const rotationId = body.rotationId;
+    let aborted = false;
+    try {
+      commitProviderPatch(config, () => {
+        aborted = abortApiKeyRotation(config, keyId, rotationId);
+      }, next => {
+        if (aborted) saveConfigPreservingClaudeCode(next);
+      });
+    } catch {
+      return jsonResponse({ error: "Could not save settings" }, 500, req, config);
+    }
+    if (!aborted) {
       return jsonResponse({ error: "key rotation not found or mismatched" }, 409, req, config);
     }
-    saveConfigPreservingClaudeCode(config);
     reconcileLiveStateStores();
     return jsonResponse({ ok: true }, 200, req, config);
   }

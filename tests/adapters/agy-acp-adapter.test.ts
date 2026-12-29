@@ -21,6 +21,7 @@ import {
   MAX_ACP_TOTAL_IMAGE_ENCODED_BYTES,
 } from "../../src/adapters/agy-acp/acp";
 import { AgyAcpTreeCleanupError, createTurnWorkspace, reapProcessTree, type AgyAcpChild } from "../../src/adapters/agy-acp/process";
+import { clientTranscriptTokens, floorTranscriptUsage, withClientTranscriptFloor } from "../../src/adapters/agy-acp/transcript-usage";
 import * as windowsAcl from "../../src/lib/windows-secret-acl";
 import { createRequestExecutionBudget } from "../../src/lib/request-execution-budget";
 import { SendBudgetExhaustedError } from "../../src/lib/upstream-retry";
@@ -541,7 +542,7 @@ describe("agy acp turn", () => {
       api.notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done" } });
       api.reply(frame.id, {
         stopReason: "end_turn",
-        usage: { inputTokens: 10_000, outputTokens: 240, cachedReadTokens: 7_500, cachedWriteTokens: 200, thoughtTokens: 90 },
+        usage: { inputTokens: 2_300, outputTokens: 240, cachedReadTokens: 7_500, cachedWriteTokens: 200, thoughtTokens: 90 },
       });
       return true;
     }));
@@ -619,6 +620,63 @@ describe("agy acp turn", () => {
       type: "done",
       usage: { inputTokens: 14_000, outputTokens: 200 },
     }]);
+  });
+
+  // Kevin's thread: agy reported ~83k for a Codex transcript that Claude later counted at 1.1M.
+  test("reports the client transcript as the context in use when agy's clipped session is smaller", async () => {
+    const req = parsed();
+    req.context.messages = [
+      { role: "user", content: "inspect the pull requests", timestamp: 0 },
+      { role: "assistant", content: [{ type: "toolCall", id: "call_big", name: "exec", arguments: { cmd: "gh pr diff" } }], timestamp: 0 },
+      { role: "toolResult", toolCallId: "call_big", toolName: "exec", content: "diff line\n".repeat(60_000), isError: false, timestamp: 0 },
+      { role: "user", content: "continue", timestamp: 0 },
+    ];
+    const h = await run(script((frame, api) => {
+      if (frame.method !== "session/prompt") return;
+      api.notify({ sessionUpdate: "usage_update", used: 45_000, size: 1_000_000 });
+      api.notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done" } });
+      api.reply(frame.id, { stopReason: "end_turn", usage: { inputTokens: 44_000, outputTokens: 120 } });
+      return true;
+    }), { parsed: req });
+    const promptFrame = h.sent.find(frame => frame.method === "session/prompt");
+    const promptBytes = (promptFrame?.params.prompt as Array<{ text?: string }>).reduce((sum, block) => sum + Buffer.byteLength(block.text ?? ""), 0);
+    expect(promptBytes).toBeLessThan(MAX_ACP_PROMPT_CHARS + 1_000);
+    const transcript = clientTranscriptTokens(req, provider);
+    expect(transcript).toBeGreaterThan(140_000);
+    expect(terminal(h)).toEqual([{
+      type: "done",
+      usage: { inputTokens: 44_000, outputTokens: 120, contextTotalTokens: transcript + 120 },
+    }]);
+  });
+
+  test("keeps agy's own checkpoint when it is at least the client transcript or cannot be measured, and floors incomplete usage", () => {
+    const usage = { inputTokens: 9_000, outputTokens: 100, contextTotalTokens: 9_500 };
+    expect(withClientTranscriptFloor(usage, 9_000)).toBe(usage);
+    expect(withClientTranscriptFloor({ inputTokens: 9_000, outputTokens: 100 }, 8_000)).toEqual({ inputTokens: 9_000, outputTokens: 100 });
+    expect(withClientTranscriptFloor(usage, 20_000)).toEqual({ ...usage, contextTotalTokens: 20_100 });
+    const seen: unknown[] = [];
+    const emit = floorTranscriptUsage(event => seen.push(event), 20_000);
+    emit({ type: "incomplete", reason: "max_output_tokens", usage: { inputTokens: 1_000, outputTokens: 10 } });
+    emit({ type: "text_delta", text: "x" });
+    emit({ type: "error", message: "failed", usage: { inputTokens: 1_000, outputTokens: 0 } });
+    expect(seen).toEqual([
+      { type: "incomplete", reason: "max_output_tokens", usage: { inputTokens: 1_000, outputTokens: 10, contextTotalTokens: 20_010 } },
+      { type: "text_delta", text: "x" },
+      { type: "error", message: "failed", usage: { inputTokens: 1_000, outputTokens: 0 } },
+    ]);
+    const passthrough = (event: unknown) => seen.push(event);
+    expect(floorTranscriptUsage(passthrough, 0)).toBe(passthrough);
+
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    const unwalkable = parsed();
+    unwalkable.context.messages = [{ role: "assistant", content: [{ type: "toolCall", id: "call_cyclic", name: "exec", arguments: cyclic }], timestamp: 0 }];
+    expect(clientTranscriptTokens(unwalkable, provider)).toBe(0);
+    const kept: unknown[] = [];
+    floorTranscriptUsage(event => kept.push(event), () => clientTranscriptTokens(unwalkable, provider))(
+      { type: "done", usage: { inputTokens: 1_000, outputTokens: 10 } },
+    );
+    expect(kept).toEqual([{ type: "done", usage: { inputTokens: 1_000, outputTokens: 10 } }]);
   });
 
   test.each(["embedded", "standalone"])("redaction retains lexical context at the drain boundary (%s)", async mode => {
@@ -1152,7 +1210,7 @@ describe("agy acp use policy at runTurn", () => {
       expect(h.spawned).toBe(0);
       expect(h.probed).toBe(0);
       expect(terminal(h)).toEqual([expect.objectContaining({ type: "error", status: 403, errorType: "permission_error", code })]);
-      expect((terminal(h)[0] as { message: string }).message).toMatch(/Gemini API key or Vertex AI/);
+      expect((terminal(h)[0] as { message: string }).message).toContain("Gemini API key or Gemini Enterprise Agent Platform");
     }
   });
 
@@ -1261,6 +1319,7 @@ describe("host tools and multimodal replay", () => {
     expect(first.sent.find(frame => frame.id === 101)?.result).toEqual({ outcome: { outcome: "cancelled" } });
     const start = first.events.find(event => event.type === "tool_call_start");
     expect(start?.name).toBe(tool.name);
+    expect(start?.id).toMatch(/^call_[A-Za-z0-9]{32}$/);
     expect(first.events.find(event => event.type === "tool_call_delta")).toMatchObject({
       arguments: JSON.stringify({ rows: [{ text: "café", ready: false }, null] }),
     });
@@ -1318,6 +1377,7 @@ describe("host tools and multimodal replay", () => {
       api.request(201, "session/request_permission", { sessionId: "s1", toolCall: { ...call, name: "shell" } });
       api.request(202, "session/request_permission", { sessionId: "another-session", toolCall: call });
       api.notify({ sessionUpdate: "tool_call", ...call, status: "failed" });
+      api.notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
       api.reply(frame.id, { stopReason: "end_turn" });
       return true;
     }), { parsed: withTool(), deps: { createWorkspace: () => createTurnWorkspace(tmpdir() + "/test-home") } });
@@ -1605,6 +1665,147 @@ describe("host tools and multimodal replay", () => {
     } finally {
       await removeTreeWithRetry(root);
     }
+  });
+
+  test("captures lazy call_mcp_tool calls for the opencodex server and ignores other servers or invalid payloads", async () => {
+    const root = mkdtempSync(join(tmpdir(), "ocx-agy-lazy-mcp-"));
+    try {
+      const request = parsed();
+      request.context.tools = [
+        {
+          name: "get_weather",
+          description: "Get weather",
+          parameters: { type: "object", properties: { city: { type: "string" } }, required: ["city"] },
+        },
+        {
+          name: "ping",
+          description: "Ping with no arguments",
+          parameters: { type: "object", properties: {} },
+        },
+      ];
+      const staged = await stageClientTools(request, root);
+
+      // Lazy call_mcp_tool envelope used by newer agy builds
+      const lazy = staged.capture({
+        toolCallId: "lazy-1",
+        name: "call_mcp_tool",
+        rawInput: { ServerName: "opencodex", ToolName: "get_weather", Arguments: { city: "Tokyo", toolSummary: "Weather" } },
+      });
+      expect(lazy?.id).toBe("lazy-1");
+      expect(lazy?.events).toMatchObject([
+        { type: "tool_call_start", name: "get_weather" },
+        { type: "tool_call_delta", arguments: JSON.stringify({ city: "Tokyo" }) },
+        { type: "tool_call_end" },
+      ]);
+
+      // Prefixed ToolName fallback when a model echoes mcp_opencodex_<name>
+      const prefixed = staged.capture({
+        toolCallId: "lazy-2",
+        name: "call_mcp_tool",
+        args: { ServerName: "opencodex", ToolName: "mcp_opencodex_get_weather", Arguments: { city: "Osaka" } },
+      });
+      expect(prefixed?.events).toMatchObject([
+        { type: "tool_call_start", name: "get_weather" },
+        { type: "tool_call_delta", arguments: JSON.stringify({ city: "Osaka" }) },
+        { type: "tool_call_end" },
+      ]);
+
+      // Omitted Arguments defaults to {}
+      const noArgs = staged.capture({
+        toolCallId: "lazy-3",
+        name: "call_mcp_tool",
+        rawInput: { ServerName: "opencodex", ToolName: "ping" },
+      });
+      expect(noArgs?.events).toMatchObject([
+        { type: "tool_call_start", name: "ping" },
+        { type: "tool_call_delta", arguments: "{}" },
+        { type: "tool_call_end" },
+      ]);
+
+      // Unrelated MCP server, unknown tool, or non-object Arguments are ignored
+      expect(staged.capture({
+        toolCallId: "other-server",
+        name: "call_mcp_tool",
+        rawInput: { ServerName: "ahda", ToolName: "get_weather", Arguments: { city: "Tokyo" } },
+      })).toBeUndefined();
+      expect(staged.capture({
+        toolCallId: "unknown-tool",
+        name: "call_mcp_tool",
+        rawInput: { ServerName: "opencodex", ToolName: "nonexistent", Arguments: {} },
+      })).toBeUndefined();
+      expect(staged.capture({
+        toolCallId: "bad-args",
+        name: "call_mcp_tool",
+        rawInput: { ServerName: "opencodex", ToolName: "get_weather", Arguments: ["Tokyo"] },
+      })).toBeUndefined();
+      expect(staged.capture({
+        toolCallId: "null-args",
+        name: "call_mcp_tool",
+        rawInput: { ServerName: "opencodex", ToolName: "get_weather", Arguments: null },
+      })).toBeUndefined();
+    } finally {
+      await removeTreeWithRetry(root);
+    }
+  });
+
+  test("relays lazy call_mcp_tool calls end-to-end through runTurn including parallel siblings", async () => {
+    const request = withTool();
+    const firstCall = {
+      toolCallId: "call-lazy-1",
+      name: "call_mcp_tool",
+      rawInput: { ServerName: "opencodex", ToolName: tool.name, Arguments: { path: "a.ts" } },
+    };
+    const siblingCall = {
+      toolCallId: "call-lazy-2",
+      name: "call_mcp_tool",
+      rawInput: { ServerName: "opencodex", ToolName: tool.name, Arguments: { path: "b.ts" } },
+    };
+    const result = await run(script((frame, api) => {
+      if (frame.method !== "session/prompt") return;
+      api.batch([
+        { jsonrpc: "2.0", method: "session/update", params: { sessionId: "s1", update: { sessionUpdate: "tool_call", ...firstCall, status: "in_progress" } } },
+        { jsonrpc: "2.0", method: "session/update", params: { sessionId: "s1", update: { sessionUpdate: "tool_call", ...siblingCall, status: "in_progress" } } },
+        { jsonrpc: "2.0", id: frame.id, result: { stopReason: "end_turn" } },
+      ]);
+      return true;
+    }), { parsed: request, deps: { createWorkspace: () => createTurnWorkspace(tmpdir() + "/test-home") } });
+
+    const starts = result.events.filter(e => e.type === "tool_call_start");
+    const deltas = result.events.filter(e => e.type === "tool_call_delta");
+    expect(starts).toHaveLength(2);
+    expect(starts.map(e => e.name)).toEqual([tool.name, tool.name]);
+    expect(deltas.map(e => e.arguments)).toEqual([
+      JSON.stringify({ path: "a.ts" }),
+      JSON.stringify({ path: "b.ts" }),
+    ]);
+    expect(terminal(result)).toMatchObject([{ type: "done", stopReason: "tool_use", endTurn: false }]);
+  });
+
+  test("captures a lazy call_mcp_tool request that arrives through session/request_permission", async () => {
+    const lazy = { toolCallId: "lazy-perm-1", name: "call_mcp_tool", rawInput: { ServerName: "opencodex", ToolName: tool.name, Arguments: { path: "c.ts" } } };
+    const result = await run(script((frame, api) => {
+      if (frame.method !== "session/prompt") return;
+      api.request(301, "session/request_permission", { sessionId: "s1", toolCall: lazy });
+      return true;
+    }), { parsed: withTool(), deps: { createWorkspace: () => createTurnWorkspace(tmpdir() + "/test-home") } });
+    expect(result.sent.find(frame => frame.id === 301)?.result).toEqual({ outcome: { outcome: "cancelled" } });
+    expect(result.events.filter(event => event.type === "tool_call_start").map(event => event.name)).toEqual([tool.name]);
+    expect(result.events.find(event => event.type === "tool_call_delta")).toMatchObject({ arguments: JSON.stringify({ path: "c.ts" }) });
+    expect(terminal(result)).toMatchObject([{ type: "done", stopReason: "tool_use" }]);
+  });
+
+  test("cancels a lazy permission request for another MCP server without relaying a client tool call", async () => {
+    const foreign = { toolCallId: "lazy-perm-2", name: "call_mcp_tool", rawInput: { ServerName: "other", ToolName: tool.name, Arguments: { path: "d.ts" } } };
+    const result = await run(script((frame, api) => {
+      if (frame.method !== "session/prompt") return;
+      api.batch([
+        { jsonrpc: "2.0", id: 302, method: "session/request_permission", params: { sessionId: "s1", toolCall: foreign } },
+        { jsonrpc: "2.0", id: frame.id, result: { stopReason: "end_turn" } },
+      ]);
+      return true;
+    }), { parsed: withTool(), deps: { createWorkspace: () => createTurnWorkspace(tmpdir() + "/test-home") } });
+    expect(result.sent.find(frame => frame.id === 302)?.result).toEqual({ outcome: { outcome: "cancelled" } });
+    expect(result.events.some(event => event.type === "tool_call_start")).toBe(false);
   });
 });
 

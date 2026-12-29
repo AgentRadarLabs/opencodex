@@ -8,7 +8,7 @@ bounded product name (`clientName`) taken from the first header token; a token t
 redactor would mask, or one with a long mixed letters-and-digits run, is credential-shaped and is
 never kept as a name. HTTP request contexts in
 `src/server/index/` and the Responses WebSocket handshake carry that observational label through
-`src/server/request-log.ts` projection and `src/usage/log.ts` normalization. Older rows without
+`src/server/request-log.ts` projection and `src/usage/log-normalize.ts` normalization. Older rows without
 the field remain absent, while invalid present values become `unknown`. Combo child adoption
 cannot replace the inbound label. The label is caller-supplied evidence, not an authorization
 decision. Exact OpenViking `originator` values identify VLM, planner and VikingBot requests.
@@ -22,6 +22,23 @@ Hermes exports set `extra_headers.originator` to `hermes` in the managed provide
 The classifier also accepts the native versioned `HermesAgent/` user agent. The dashboard shows
 the bounded `hermes` value as **Hermes Agent** in Usage and Logs.
 
+T3 Code and GOAT launch Codex with `CODEX_INTERNAL_ORIGINATOR_OVERRIDE` set to `T3 Code`, because
+the Codex backend picks its model catalog by originator, so their requests carry originator
+`T3 Code` and a `T3 Code/<version>` user agent. Either one is `t3code`. Codex appends the
+`initialize` clientInfo name and version to its user agent, and a `t3code` request whose user agent
+ends in `(GOAT; <version>)` is `goat`. That refinement runs after the originator and user-agent
+conflict check, so a `T3 Code` originator paired with another client's user agent stays `unknown`.
+Plain `codex exec` sends originator `codex_exec` and a `codex_exec/<version>` user agent, which
+classify as `codex_cli`. A Remote Link Child forwards both headers to the Home unchanged
+(`src/client/link-relay.ts`, HTTP and WebSocket upgrade), so a relayed request is classified the
+same way unless the caller nominated those headers in `Connection`.
+
+The filter index stores the normalized client label, so a binary with a different roster indexes
+labels it does not know as `unknown`. Every roster change bumps
+`USAGE_FILTER_INDEX_SCHEMA_VERSION`, and because a version mismatch rebuilds the projection in either
+direction, a downgrade and a later upgrade each start from the ledger.
+`tests/usage/usage-filter-index.test.ts` pins the roster to the current version.
+
 `tests/usage/usage-client-attribution.test.ts` and
 `tests/usage/request-log-normalization.test.ts` cover those boundaries.
 
@@ -29,7 +46,9 @@ A completed JEV decision stays on the parent usage row when the post-decision co
 recheck refuses, is cancelled or throws. Responses, translated Chat and translated Messages each finalize that row through
 their HTTP request logger.
 
-Request-log rows and usage.jsonl rows carry `requestBody` (#3023): `wireBytes` as received, the `encoding` (`identity`, `zstd`, `gzip` or `deflate`) and `decodedBytes`. `readBoundedJsonRequestBody` in `src/server/request-decompress.ts` records them in `src/server/request-body-facts.ts` once a body was read and decoded in full, into a holder keyed by the Request; `src/server/admitted-http-turn.ts` binds the holder of the request it hands to the handler to that turn's log context, so every admitted JSON data route records it and a route that reads no JSON body records nothing. `src/usage/request-body.ts` validates the field on every write and read; a row without it, or with a malformed one, keeps every other field, and a reader that predates the field drops it because `src/usage/log.ts` rebuilds rows from known fields. `/api/logs` and `ocx logs --json` show it as part of the row. Coverage: `tests/usage/request-body-log.test.ts`.
+Request-log rows and usage.jsonl rows carry `requestBody` (#3023): `wireBytes` as received, the `encoding` (`identity`, `zstd`, `gzip` or `deflate`), `decodedBytes`, and `receiveMs`, the reader's read, decode and parse time (#9434). `readBoundedJsonRequestBody` in `src/server/request-decompress.ts` records them in `src/server/request-body-facts.ts` once a body was read and decoded in full, into a holder keyed by the Request; `src/server/admitted-http-turn.ts` binds the holder of the request it hands to the handler to that turn's log context, so every admitted JSON data route records it and a route that reads no JSON body records nothing. `src/usage/request-body.ts` validates the field on every write and read; a row without it, or with a malformed one, keeps every other field, and a reader that predates the field drops it because `src/usage/log.ts` rebuilds rows from known fields. `/api/logs` and `ocx logs --json` show it as part of the row. Coverage: `tests/usage/request-body-log.test.ts`.
+
+Request-log rows and usage.jsonl rows from the Claude Messages ingress carry `clientDelivery` (#9692): the client's `stream` field (`true`, `false`, `omitted` or `unknown`), the downstream `mode` (`sse`, collected `json`, or `buffered_sse` for a collected answer sent to an SSE client in one piece; absent when no response body was produced and on native Anthropic passthrough, managed native Messages and the direct Antigravity lane, which do not measure delivery) and, on SSE, `textDeltas` with request-relative `firstTextMs` and `lastTextMs`. `src/server/claude-messages.ts` records the preference once the body is read. The translated SSE branch counts through the `onTextDelta` hook of `responsesSseToAnthropicSse` (`src/claude/outbound.ts`), which runs where each visible text delta is enqueued; pings, thinking, tool input and control frames never count. The shared Responses core writes the final row when it sees the upstream terminal, which can precede the last enqueued text, so `deferFinalRequestLogUntilTranslated` (`src/server/client-delivery.ts`) holds that write until the translator's `onSettled` hook reports that it finished, failed or was cancelled, then performs the ordinary write (client-close classification and link-turn release unchanged); it never waits on the client reading, and an outer owner that already intercepts keeps ownership. `src/usage/client-delivery.ts` validates the field on every write and read, and offsets appear only with a positive SSE count. No content, header or credential is recorded. The Logs detail dialog shows it as Client delivery; enqueued is not received or rendered. Coverage: `tests/claude-integration/claude-client-delivery.test.ts`.
 
 Usage reports with an app label beyond the original roster keep the optional `apps` breakdown
 only for a reader that advertises support for each of those labels in the `ocx-apps` parameter
@@ -49,6 +68,15 @@ in unfiltered reports; unchanged attempt sets retain the recorded row status.
 `src/server/management/usage-aggregate-cache.ts` keys retained aggregates by both source
 dimensions, and `src/server/management/logs-usage-routes.ts` validates the complete query before
 special projections. The device inventory requires a dashboard session and refuses child scope.
+It lists exactly the configured keys the facets route can select, bounded like them, with
+`configured` telling the picker it may list them before counts and `linked` whether a Remote Link
+supplies the label. Link records only label keys, so a link whose key was removed adds nothing. A
+key without a link (a hub's direct clients) is labelled with its configured key name, and an
+ambiguous alias or an unnamed key stays unlabelled. The picker lists the configured keys as soon as the inventory arrives and fills in
+counts when the facets read completes, so a slow first index build or a failed count never hides
+a selectable key; two keys that share a label get the shortest distinguishing start of their ID.
+The picker names keyless traffic after the browser's machine only on a loopback origin or the
+desktop shell; a dashboard reached over the network shows it as "No key".
 `src/usage/filter-index.ts` selects candidates for those dimensions and for provider, model,
 API-key and window bounds; its client, surface and admission columns mirror `source-filter.ts`
 exactly, so the index can over-select but never reject a row the accumulator would keep. The
@@ -116,7 +144,11 @@ Growth is measured against the physical file size the snapshot recorded, not the
 boundary. A torn final row leaves the file larger than the boundary without being new content, so a
 snapshot taken with a torn suffix has a physical size above its cursor; a later same-size rewrite is
 therefore a rebuild rather than an append, while an unchanged torn suffix settles as "unchanged"
-without re-reading the ledger.
+without re-reading the ledger. The scanner reports which diagnostic counted the torn suffix
+(`tornSuffix`) and the projection records it, so the next append, which re-reads that suffix,
+replaces its count instead of adding to it: a line the writer finished later stops counting as
+invalid. A projection written before this was recorded rebuilds once on its next refresh when it
+holds any diagnostic, so an idle ledger does not keep a stale warning.
 
 Rows belong to a generation; a small registry lists every generation and meta names the one
 published. A rebuild stages a fresh generation under a writer lease and publishes it in one short
@@ -194,8 +226,16 @@ checks that the source picker exposes the same categories apart from its all-app
 The unconfigured-key filter compares configured-admission rows to a captured snapshot of all
 currently configured key IDs; it does not prove historical deletion or device identity. Its
 snapshot is included in filtered-cache identity. `src/usage/source-facets.ts` folds the bounded
-30-day app/device counts in one pass, retaining individual counters only for configured IDs;
-its legacy count is the unclassified subset of the Codex app option for the selected device.
+30-day app/device counts in one pass, retaining individual counters only for configured IDs.
+The pass reads `readUsageSourceGroups` from `src/usage/filter-index.ts`: row counts per
+client, surface, key and admission inside the window, folded in byte-offset slices with a yield
+and a generation check per slice, so a 2 GB ledger answers in seconds instead of a full scan.
+Those four columns are all `matchesUsageSource` reads, so a group counts exactly as its rows
+would. Before returning, the read validates the ledger against the snapshot as the candidate reader does
+(identity, revision and boundary digest), so a ledger replaced or rewritten during the slices
+retries against its new projection. A passive read, an unusable projection or more than
+65,536 groups keeps the streaming scan;
+`tests/usage/usage-filter-index.test.ts` checks both paths agree. The legacy count is the unclassified subset of the Codex app option for the selected device.
 Unselectable padded IDs remain in the configured membership set but are omitted from individual
 rows and counted separately, so they neither hide valid choices nor become unconfigured traffic.
 `src/server/management/usage-source-facets.ts` bounds concurrent scans. The session-only facets
@@ -266,3 +306,7 @@ Remote Link rows may carry an optional `link` object (transport, continuation, h
 Opted-in native Gemini delivery uses `src/server/gemini-native-log.ts` for client and admission attribution,
 status and latency. It does not inspect source payloads or report token usage; see
 [Native Gemini Inbound](data-planes/gemini-native.md).
+
+`src/server/management/logs-usage-routes.ts` also surfaces the opt-in Cursor client-tool metadata
+trace (`cursorClientToolTrace`) through `GET/PUT /api/debug`; see
+[Cursor Provider](providers/cursor.md#single-turn-client-tool-metadata-trace-8866).

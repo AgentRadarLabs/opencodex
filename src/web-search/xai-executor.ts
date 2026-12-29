@@ -1,3 +1,4 @@
+import { runOutsideTurnReplay } from "../lib/turn-replay-gate";
 /**
  * Execute ONE web search via a Grok sidecar through the STORED xai OAuth credential (#2188 L7).
  *
@@ -11,7 +12,7 @@
  * the caller injects a graceful tool result.
  */
 import type { OcxProviderConfig } from "../types";
-import { getValidAccessToken, publicOAuthAuthenticationErrorMessage } from "../oauth";
+import { getValidAccessSnapshotForAccount, getValidAccessToken, publicOAuthAuthenticationErrorMessage } from "../oauth";
 import { applyUpstreamRecoveryInit, fetchWithResetRetry } from "../lib/upstream-retry";
 import { cancelBodyOnAbort, signalWithTimeout } from "../lib/abort";
 import { readBoundedResponseBytes } from "../lib/bounded-body";
@@ -24,6 +25,8 @@ import { BASE_INSTRUCTION, IMAGE_INSTRUCTION, type SidecarOutcome, type SidecarS
 const XAI_RESPONSES_ORIGIN = "https://api.x.ai";
 
 export interface XaiSearchOptions {
+  /** AGE-8746: the one stored Grok account this search may spend (a Grok pin's); unset, the active account. */
+  accountId?: string;
   /** Opt-in: add the hosted x_search tool next to web_search. */
   xSearch?: boolean;
   allowedXHandles?: string[];
@@ -61,7 +64,7 @@ function isRec(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === "object" && !Array.isArray(v);
 }
 
-export async function runXaiWebSearch(
+async function runXaiWebSearchInHelperScope(
   query: string,
   providerName: string,
   provider: OcxProviderConfig,
@@ -73,7 +76,10 @@ export async function runXaiWebSearch(
   if (invalid) return { text: "", sources: [], error: `xai sidecar options invalid: ${invalid}` };
   let token: string;
   try {
-    token = await getValidAccessToken(providerName);
+    // A named account (a Grok pin's) is spent only while usable, as the pinned answer itself is: paused or needing a sign-in fails the search.
+    token = options.accountId
+      ? (await getValidAccessSnapshotForAccount(providerName, options.accountId, { requireUsableAccount: true })).accessToken
+      : await getValidAccessToken(providerName);
   } catch (e) {
     return { text: "", sources: [], error: `xai sidecar auth failed: ${publicOAuthAuthenticationErrorMessage(e)}` };
   }
@@ -226,4 +232,9 @@ export async function parseXaiResponsesSSE(response: Response): Promise<SidecarO
   const outcome: SidecarOutcome = { text: finalText, sources: [...sourceUrls.values()] };
   if (error && finalText.length === 0) outcome.error = error;
   return outcome;
+}
+
+/** A search sidecar is a separate request: its refusals never seal the caller's turn (src/lib/turn-replay-gate.ts). */
+export function runXaiWebSearch(...args: Parameters<typeof runXaiWebSearchInHelperScope>): ReturnType<typeof runXaiWebSearchInHelperScope> {
+  return runOutsideTurnReplay(() => runXaiWebSearchInHelperScope(...args));
 }

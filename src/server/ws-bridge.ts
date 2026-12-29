@@ -7,6 +7,7 @@ import {
 } from "../codex/forward-transport-headers";
 import { isUntypedBareUpstreamError } from "./bare-upstream-error";
 import type { NativeResponseControl } from "./responses/native-response-control";
+import { codexTurnStartsNewHistory } from "../adapters/anthropic/per-message-effort";
 import type { ConnectionReplayScope } from "../responses/state/connection-scope";
 import type { HandleResponsesOptions } from "./responses/core-options";
 import type { ServerWebSocket } from "bun";
@@ -25,6 +26,7 @@ import type { AudioSocketTarget } from "./audio-dictation";
 import type { CodexWebSocketActivity } from "../codex/websocket-activity";
 import { AGENT_ASSERTION_HEADER } from "../lib/authorization-scheme";
 import { isProxyError } from "../lib/client-error-body";
+import { isPlainObject } from "../lib/plain-data";
 import { responsesCompletionError } from "../lib/errors";
 import { WORKFLOW_LOCAL_REFUSAL_HEADER } from "../lib/workflow-budget";
 import { NativeContinuationRefusalError } from "./responses/native-continuation-refusal";
@@ -54,6 +56,7 @@ export interface WsData {
   admission?: DataPlaneAdmission;
   /** Local-only loopback replay identity; revalidated each turn without retaining its secret. */
   replayPrincipal?: HandleResponsesOptions["replayPrincipal"];
+  acpResumeConnection?: HandleResponsesOptions["acpResumeConnection"];
   /** Original loopback shadow scope, when the handshake had no named caller. */
   shadowFollowLocalScope?: string;
   /**
@@ -169,18 +172,89 @@ export function buildResponsesWsData(
   client?: UsageClient,
   replayPrincipal?: HandleResponsesOptions["replayPrincipal"],
   replayScope?: ConnectionReplayScope,
+  handshakePrincipal?: string,
 ): WsData {
+  const ownThread = headers.get("thread-id")?.trim();
+  const owner = handshakePrincipal ? { principal: handshakePrincipal }
+    : admission.kind === "loopback" && replayScope ? { loopbackScope: replayScope } : undefined;
   // Auth is handshake-time only on this path: the per-frame contexts have no
   // request headers left to re-resolve from, so the decision rides along here.
   return {
     headers,
     admission,
+    ...(ownThread && owner ? { acpResumeConnection: newAcpResumeConnection(ownThread, owner) } : {}),
     ...(replayPrincipal ? { replayPrincipal } : {}),
     ...(replayScope ? { replayScope } : {}),
     ...(client ? { client } : {}),
     ...(admissionLease ? { admissionLease } : {}),
     ...(sessionLaneId ? { sessionLaneId } : {}),
   };
+}
+
+function newAcpResumeConnection(thread: string, owner: NonNullable<WsData["acpResumeConnection"]>["owner"]) {
+  return { id: crypto.randomUUID(), thread, lifetime: new AbortController(), owner };
+}
+
+function turnMetadataRecord(value: unknown): Record<string, unknown> | undefined {
+  if (typeof value !== "string") return undefined;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return isPlainObject(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The handshake `thread-id` stays on every frame, so a frame's own thread comes from its
+ * metadata. A frame that names another thread, or forks away from this one, must not continue
+ * a session retained for the handshake thread. A frame whose own thread is the handshake thread
+ * stays, even when its metadata records the parent it was forked from.
+ */
+function frameLeavesAcpThread(frame: Record<string, unknown>, thread: string): boolean {
+  const metadata = isPlainObject(frame.client_metadata) ? frame.client_metadata : undefined;
+  if (!metadata) return false;
+  const sources = [metadata, turnMetadataRecord(metadata[CODEX_TURN_METADATA_HEADER])]
+    .filter((source): source is Record<string, unknown> => source !== undefined);
+  if (sources.some(source => source.thread_id !== undefined && source.thread_id !== thread)) return true;
+  if (sources.some(source => source.thread_id === thread)) return false;
+  return sources.some(source => source.forked_from_thread_id === thread
+    || (typeof source.history_initialization === "string" && /fork/i.test(source.history_initialization)));
+}
+
+/**
+ * Codex Desktop repeats `history_initialization: "new"` on every tool round of a new history's turn
+ * (#9734). The generation a new-history frame opened remembers that frame's turn, so only the first
+ * frame of the turn retires the previous generation and the later rounds can claim what it kept.
+ */
+const newHistoryTurnByConnection = new WeakMap<NonNullable<WsData["acpResumeConnection"]>, string>();
+
+/** The turn id of a frame whose own turn metadata names the handshake thread's turn and no fork parent. */
+function newHistoryTurn(frame: Record<string, unknown>, thread: string): string | undefined {
+  const client = isPlainObject(frame.client_metadata) ? frame.client_metadata : undefined;
+  const metadata = client ? turnMetadataRecord(client[CODEX_TURN_METADATA_HEADER]) : undefined;
+  if (!metadata || metadata.thread_id !== thread || metadata.request_kind !== "turn") return undefined;
+  if (metadata.forked_from_thread_id != null) return undefined;
+  const turn = metadata.turn_id;
+  return typeof turn === "string" && turn.length > 0 && turn.trim() === turn ? turn : undefined;
+}
+
+export function acpResumeConnectionForFrame(data: WsData, frame: Record<string, unknown>, headers: Headers) {
+  const current = data.acpResumeConnection;
+  if (!current || current.lifetime.signal.aborted || data.link) return undefined;
+  const alternate = frame.conversation != null || frame.previous_response_id != null || Object.hasOwn(frame, "stream_id")
+    || frameLeavesAcpThread(frame, current.thread);
+  const startsNew = codexTurnStartsNewHistory(frame, headers, "websocket");
+  const turn = startsNew && !alternate ? newHistoryTurn(frame, current.thread) : undefined;
+  if (turn !== undefined && newHistoryTurnByConnection.get(current) === turn) return current;
+  // Any other frame ends the run of repeated markers: a later marker of that turn starts fresh again.
+  newHistoryTurnByConnection.delete(current);
+  if (alternate || startsNew) {
+    current.lifetime.abort();
+    data.acpResumeConnection = newAcpResumeConnection(current.thread, current.owner);
+    if (turn !== undefined) newHistoryTurnByConnection.set(data.acpResumeConnection, turn);
+  }
+  return alternate ? undefined : data.acpResumeConnection;
 }
 
 export class WsSendDroppedError extends Error {
@@ -269,6 +343,8 @@ export function selectForwardHeaders(
     // Kept for the WS turn pipeline, which drops it again everywhere except first-party Direct.
     const assertion = headers.get(AGENT_ASSERTION_HEADER);
     if (assertion) selected.set(AGENT_ASSERTION_HEADER, assertion);
+    const routing = headers.get("x-openai-account-routing-override");
+    if (routing) selected.set("x-openai-account-routing-override", routing);
   }
   return selected;
 }
@@ -308,6 +384,17 @@ export function sendTextFrame(ws: ServerWebSocket<WsData>, payload: string): voi
   // A link socket counts what Bun took, queued or written; a local socket has no flow and pays one property read.
   const flow = ws.data.link?.traffic;
   if (flow) flow.fromHome(Buffer.byteLength(payload));
+}
+
+/** Only writes from this response can settle it. A dropped or throwing send never reaches the callback. */
+function responseSender(ws: ServerWebSocket<WsData>, onFirstFrameSent?: () => void) {
+  return (payload: string) => {
+    sendTextFrame(ws, payload);
+    if (!onFirstFrameSent) return;
+    const notify = onFirstFrameSent;
+    onFirstFrameSent = undefined;
+    notify();
+  };
 }
 
 export function sendJsonFrame(ws: ServerWebSocket<WsData>, payload: Record<string, unknown>): void {
@@ -374,6 +461,7 @@ export async function pumpResponsesSseToWebSocket(
   options: {
     isCurrent?: () => boolean;
     untilEof?: boolean;
+    onFirstFrameSent?: () => void;
     onTerminal?: ResponsesTerminalReporter;
     onSsePayload?: ResponsesPayloadObserver;
     /** The body is the upstream itself (native control), so no relay tail follows a bare envelope. */
@@ -381,9 +469,11 @@ export async function pumpResponsesSseToWebSocket(
   } = {},
 ): Promise<void> {
   const reader = sseStream.getReader();
+  const send = responseSender(ws, options.onFirstFrameSent);
   const isCurrent = options.isCurrent ?? (() => true);
   let clientCancelled = false;
   let terminalReported = false;
+  const previousCancel = ws.data.cancel;
   const reportTerminal = (status: ResponsesTerminalStatus) => {
     if (terminalReported || clientCancelled || !isCurrent()) return;
     terminalReported = true;
@@ -391,6 +481,7 @@ export async function pumpResponsesSseToWebSocket(
   };
   const cancel = () => {
     clientCancelled = true;
+    previousCancel?.();
     wakeLinkWait?.();
     void reader.cancel().catch(() => {});
   };
@@ -471,7 +562,7 @@ export async function pumpResponsesSseToWebSocket(
       return true;
     }
     if (terminalSeen) return true;
-    sendTextFrame(ws, payload);
+    send(payload);
     if (options.untilEof && type === "response.created") lastTerminal = undefined;
     const terminalStatus = type === "error" && options.untilEof ? "failed" : terminalStatusFromType(type, parsed);
     if (terminalStatus) {
@@ -537,7 +628,7 @@ export async function pumpResponsesSseToWebSocket(
     // Framing errors can occur while the upstream body is still live. Always
     // release the reader, even when terminal/send paths already cancelled it.
     void reader.cancel().catch(() => {});
-    if (ws.data.cancel === cancel) ws.data.cancel = undefined;
+    if (ws.data.cancel === cancel) ws.data.cancel = previousCancel;
   }
 }
 
@@ -546,7 +637,9 @@ export function sendResponsesJsonAsEvents(
   response: Record<string, unknown>,
   onTerminal?: ResponsesTerminalReporter,
   onPayload?: ResponsesPayloadObserver,
+  onFirstFrameSent?: () => void,
 ): void {
+  const send = responseSender(ws, onFirstFrameSent);
   const sendObservedFrame = (payload: Record<string, unknown>) => {
     const text = JSON.stringify(payload);
     try {
@@ -554,7 +647,7 @@ export function sendResponsesJsonAsEvents(
     } catch {
       /* payload observation must not affect WebSocket delivery */
     }
-    sendTextFrame(ws, text);
+    send(text);
   };
   const finalStatus = response.status === "failed" || response.status === "incomplete"
     ? response.status
@@ -611,7 +704,9 @@ async function sendResponsesJsonAsLinkEvents(
   isCurrent: () => boolean,
   onTerminal?: ResponsesTerminalReporter,
   onPayload?: ResponsesPayloadObserver,
+  onFirstFrameSent?: () => void,
 ): Promise<void> {
+  const send = responseSender(ws, onFirstFrameSent);
   const finalStatus = response.status === "failed" || response.status === "incomplete" ? response.status : "completed";
   const turn: { cancelled: boolean; wake?: () => void; isCurrent: () => boolean } = { cancelled: false, isCurrent };
   const previous = ws.data.cancel;
@@ -632,7 +727,7 @@ async function sendResponsesJsonAsLinkEvents(
         return;
       }
       try { onPayload?.(text); } catch { /* payload observation must not affect WebSocket delivery */ }
-      sendTextFrame(ws, text);
+      send(text);
     }
     onTerminal?.(finalStatus);
   } finally {
@@ -661,6 +756,7 @@ export async function sendResponseToWebSocket(
   isCurrent: () => boolean,
   options: {
     untilEof?: boolean;
+    onFirstFrameSent?: () => void;
     onTerminal?: ResponsesTerminalReporter;
     onSsePayload?: ResponsesPayloadObserver;
     rawUpstream?: boolean;
@@ -678,38 +774,31 @@ export async function sendResponseToWebSocket(
     const refusal = isProxyError(response) ? response.headers.get(WORKFLOW_LOCAL_REFUSAL_HEADER) : null;
     if (refusal) (frame.headers as Record<string, string>)[WORKFLOW_LOCAL_REFUSAL_HEADER] = refusal;
     sendJsonFrame(ws, frame);
+    options.onFirstFrameSent?.();
     return;
   }
 
   const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
   if (!response.body) {
     options.onTerminal?.("incomplete");
-    sendJsonFrame(ws, buildWsErrorFrame(502, {
-      type: "protocol_error",
-      code: "websocket_protocol_error",
-      message: `Unexpected successful upstream response without a body (${response.status})`,
-    }, response.headers));
+    sendProtocolError(ws, 502, `Unexpected successful upstream response without a body (${response.status})`);
     return;
   }
 
+  const sendJson = (json: Record<string, unknown>) => {
+    const { onTerminal, onSsePayload, onFirstFrameSent } = options;
+    if (ws.data.link) return sendResponsesJsonAsLinkEvents(ws, json, isCurrent, onTerminal, onSsePayload, onFirstFrameSent);
+    sendResponsesJsonAsEvents(ws, json, onTerminal, onSsePayload, onFirstFrameSent);
+  };
   if (contentType.includes("text/event-stream")) {
-    await pumpResponsesSseToWebSocket(ws, response.body, {
-      isCurrent,
-      untilEof: options.untilEof,
-      onTerminal: options.onTerminal,
-      onSsePayload: options.onSsePayload,
-      rawUpstream: options.rawUpstream,
-    });
+    await pumpResponsesSseToWebSocket(ws, response.body, { ...options, isCurrent });
     return;
   }
 
   if (contentType.includes("application/json")) {
     const text = await response.text();
     if (!isCurrent()) return;
-    const json = JSON.parse(text) as Record<string, unknown>;
-    if (ws.data.link) await sendResponsesJsonAsLinkEvents(ws, json, isCurrent, options.onTerminal, options.onSsePayload);
-    else sendResponsesJsonAsEvents(ws, json, options.onTerminal, options.onSsePayload);
-    return;
+    return sendJson(JSON.parse(text) as Record<string, unknown>);
   }
 
   const { prefix, stream } = await readBoundedPrefix(response.body);
@@ -718,13 +807,7 @@ export async function sendResponseToWebSocket(
     return;
   }
   if (looksLikeSse(prefix)) {
-    await pumpResponsesSseToWebSocket(ws, stream, {
-      isCurrent,
-      untilEof: options.untilEof,
-      onTerminal: options.onTerminal,
-      onSsePayload: options.onSsePayload,
-      rawUpstream: options.rawUpstream,
-    });
+    await pumpResponsesSseToWebSocket(ws, stream, { ...options, isCurrent });
     return;
   }
 
@@ -732,18 +815,11 @@ export async function sendResponseToWebSocket(
   if (!isCurrent()) return;
   const trimmed = text.trim();
   if (trimmed.startsWith("{")) {
-    const json = JSON.parse(trimmed) as Record<string, unknown>;
-    if (ws.data.link) await sendResponsesJsonAsLinkEvents(ws, json, isCurrent, options.onTerminal, options.onSsePayload);
-    else sendResponsesJsonAsEvents(ws, json, options.onTerminal, options.onSsePayload);
-    return;
+    return sendJson(JSON.parse(trimmed) as Record<string, unknown>);
   }
 
   options.onTerminal?.("incomplete");
-  sendJsonFrame(ws, buildWsErrorFrame(502, {
-    type: "protocol_error",
-    code: "websocket_protocol_error",
-    message: `Unexpected successful non-SSE upstream response (${contentType || "missing content-type"})`,
-  }, response.headers));
+  sendProtocolError(ws, 502, `Unexpected successful non-SSE upstream response (${contentType || "missing content-type"})`);
 }
 
 export async function readBoundedPrefix(

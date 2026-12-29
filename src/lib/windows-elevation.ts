@@ -147,6 +147,72 @@ export function resolveTrustedWindowsSystemDirectory(): string {
   throw new Error("GetSystemDirectoryW required a system directory path larger than expected.");
 }
 
+const TOKEN_QUERY = 0x0008;
+const TOKEN_ELEVATION_TYPE = 18; // TOKEN_INFORMATION_CLASS::TokenElevationType
+const TOKEN_ELEVATION = 20; // TOKEN_INFORMATION_CLASS::TokenElevation
+const TOKEN_ELEVATION_TYPE_DEFAULT = 1;
+
+type WindowsTokenDwordQuery = (
+  informationClass: number,
+  value: Uint32Array,
+  returnedBytes: Uint32Array,
+) => number;
+
+function isOrdinaryUnelevatedWindowsToken(query: WindowsTokenDwordQuery): boolean {
+  function readDword(informationClass: number): number | undefined {
+    const value = new Uint32Array([0xffffffff]);
+    const returnedBytes = new Uint32Array(1);
+    const success = query(informationClass, value, returnedBytes);
+    if (success === 0 || returnedBytes[0] !== value.byteLength) return undefined;
+    return value[0];
+  }
+
+  return readDword(TOKEN_ELEVATION_TYPE) === TOKEN_ELEVATION_TYPE_DEFAULT
+    && readDword(TOKEN_ELEVATION) === 0;
+}
+
+/** Test-only access to the production token information checks. */
+export { isOrdinaryUnelevatedWindowsToken as isOrdinaryUnelevatedWindowsTokenForTests };
+
+/** Confirm an unelevated primary process token with no linked token. */
+export function isOrdinaryUnelevatedWindowsUser(): boolean {
+  if (process.platform !== "win32" || (process.arch !== "x64" && process.arch !== "arm64")) return false;
+
+  try {
+    const directory = resolveTrustedWindowsSystemDirectory();
+    const advapi = dlopen(join(directory, "advapi32.dll"), {
+      OpenProcessToken: { args: ["u64", "u32", "ptr"], returns: "i32" },
+      GetTokenInformation: { args: ["u64", "u32", "ptr", "u32", "ptr"], returns: "i32" },
+    });
+    try {
+      const kernel = dlopen(join(directory, "kernel32.dll"), {
+        GetCurrentProcess: { args: [], returns: "u64" },
+        CloseHandle: { args: ["u64"], returns: "i32" },
+      });
+      try {
+        // Bun's supported Windows architectures have 64-bit HANDLEs.
+        const token = new BigUint64Array(1);
+        const opened = advapi.symbols.OpenProcessToken(kernel.symbols.GetCurrentProcess(), TOKEN_QUERY, ptr(token));
+        const handle = token[0];
+        if (opened === 0 || !handle) return false;
+        try {
+          return isOrdinaryUnelevatedWindowsToken((informationClass, value, returnedBytes) =>
+            advapi.symbols.GetTokenInformation(handle, informationClass, ptr(value), value.byteLength, ptr(returnedBytes)),
+          );
+        } finally {
+          if (kernel.symbols.CloseHandle(handle) === 0) throw new Error("Could not close the Windows process token.");
+        }
+      } finally {
+        kernel.close();
+      }
+    } finally {
+      advapi.close();
+    }
+  } catch {
+    return false;
+  }
+}
+
 /**
  * True when `candidatePath` is the trusted directory itself, or a contained child.
  * Uses path.relative so containment works with host-native separators (Linux/macOS CI
@@ -365,9 +431,21 @@ function ownedSchedulerCreateMode(args: string[]): "fresh" | "replace" | null {
   return args.length === 6 && args[5]?.toLowerCase() === "/f" ? "replace" : null;
 }
 
+/**
+ * Korean schtasks can write its denial in CP949 even in an English session, which the text
+ * matchers cannot read (#9278). Match only that complete diagnostic with exit status 1: the one
+ * detector for every owned create, fresh or replacing.
+ */
+function isKoreanSchtasksAccessDenied(error: unknown): boolean {
+  const child = error as { stderr?: unknown } | null;
+  return schedulerExitStatus(error) === 1 && !!child && Buffer.isBuffer(child.stderr) && child.stderr.length <= 128
+    && decodeWindowsTextBytes(child.stderr, { locale: "ko-KR" }) === "오류: 액세스가 거부되었습니다.";
+}
+
 function isWindowsSchtasksAccessDeniedError(error: unknown, args: string[], taskPresent = false): boolean {
   if (ownedSchedulerCreateMode(args) === "replace") {
     return isWindowsAccessDeniedError(error)
+      || isKoreanSchtasksAccessDenied(error)
       || (schedulerExitStatus(error) === 1 && isCurrentWindowsProcessElevated() === false);
   }
   const operation = schtasksOperationFromArgs(args);
@@ -458,10 +536,7 @@ export function toFreshWindowsSchedulerCreateError(error: unknown, args: string[
     // the child rather than its command line (the XML path can contain arbitrary text).
     const child = error as Error & { stderr?: string | Buffer; stdout?: string | Buffer };
     const status = schedulerExitStatus(child);
-    // Korean schtasks can write CP949 even in an English session. Match only its complete denial.
-    const koreanDenial = status === 1 && Buffer.isBuffer(child.stderr) && child.stderr.length <= 128
-      && decodeWindowsTextBytes(child.stderr, { locale: "ko-KR" }) === "오류: 액세스가 거부되었습니다.";
-    if (status === 5 || koreanDenial
+    if (status === 5 || isKoreanSchtasksAccessDenied(child)
       || [child.stderr, child.stdout].some(output => output && windowsAccessDeniedText(String(output)))) {
       return new WindowsSchtasksError("create", "access-denied", "Windows denied access to create the Task Scheduler task.", null);
     }

@@ -1,5 +1,6 @@
 import { CodexInstallationIdUnavailableError } from "../codex/installation-id";
 import { isolateCodexPoolClientMetadata, mergeCodexSelectedHeaders } from "../codex/forward-transport-headers";
+import { resolveProviderHeaders } from "../providers/provider-header-resolve";
 /**
  * /v1/images/{generations,edits} relay (issue #83).
  *
@@ -15,6 +16,8 @@ import { isolateCodexPoolClientMetadata, mergeCodexSelectedHeaders } from "../co
  * error bodies into the model-visible failure, so upstream errors must stay legible.
  */
 import { formatErrorResponse } from "../bridge";
+import { agentRadarAccountPin, noteAgentRadarAccountDispatch } from "../lib/agentradar-account-pin";
+import { MAIN_CODEX_ACCOUNT_ID } from "../codex/account-id";
 import {
   CodexAccountCooldownError,
   codexMainProfileDrainingResponse,
@@ -30,7 +33,9 @@ import { signalWithTimeout } from "../lib/abort";
 import { readBoundedResponseBytes, type BoundedBytesResult } from "../lib/bounded-body";
 import { sidecarEnter } from "../lib/sidecar-tracker";
 import { isNonReplayableResponse } from "../lib/upstream-retry";
-import type { OcxConfig } from "../types";
+import type { OcxConfig, OcxUsage } from "../types";
+import { totalOnlyTokensFromResponsesPayload, usageFromResponsesPayload } from "./request-log-payload";
+import { MAX_RESPONSE_LOG_INSPECTION_BYTES } from "./response-log-body";
 import { resolveFirstUsableOpenAiSidecar, selectImagesProvider } from "../providers/openai-sidecar";
 import { isProviderApiKeyPaused, ProviderApiKeyPausedError } from "../providers/api-key-pause";
 import { resolveCurrentProviderApiKeyTransport } from "../providers/api-key-selection";
@@ -135,6 +140,46 @@ export async function readImageResponseBytes(
   }
 
   return readBoundedResponseBytes(response, { maxBytes, signal });
+}
+
+/**
+ * Usage extraction from a successful image response shares the response-log metadata
+ * inspection bound. Larger bodies (typically multi-megabyte base64 images) are left
+ * undecoded; their request stays unreported instead of risking a second full-body parse.
+ */
+export const IMAGES_USAGE_MAX_JSON_BYTES = MAX_RESPONSE_LOG_INSPECTION_BYTES;
+
+export type ImageResponseUsageObservation =
+  | { usage: OcxUsage }
+  | { totalTokens: number };
+
+/** Best-effort usage from complete JSON bytes; malformed or unsupported bodies yield undefined. */
+export function imageResponseUsageObservationFromBytes(
+  bytes: Uint8Array,
+  maxBytes = IMAGES_USAGE_MAX_JSON_BYTES,
+): ImageResponseUsageObservation | undefined {
+  if (bytes.byteLength === 0 || bytes.byteLength > maxBytes) return undefined;
+  try {
+    const text = new TextDecoder().decode(bytes);
+    const payload: unknown = JSON.parse(text);
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
+    const usageField = (payload as { usage?: unknown }).usage;
+    const usage = usageFromResponsesPayload(usageField);
+    if (usage) return { usage };
+    const totalTokens = totalOnlyTokensFromResponsesPayload(usageField);
+    return totalTokens !== undefined ? { totalTokens } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Detailed pair usage only; total-only observations stay on the observation seam. */
+export function imageResponseUsageFromBytes(
+  bytes: Uint8Array,
+  maxBytes = IMAGES_USAGE_MAX_JSON_BYTES,
+): OcxUsage | undefined {
+  const observation = imageResponseUsageObservationFromBytes(bytes, maxBytes);
+  return observation && "usage" in observation ? observation.usage : undefined;
 }
 
 const CCA_IMAGE_MODEL = "gemini-3.1-flash-image";
@@ -734,10 +779,21 @@ export async function handleImages(
   turnAdmissionLease?: AdmissionLease,
   admission?: DataPlaneAdmission,
 ): Promise<Response> {
+  // AGE-7846: the AgentRadar bridge may pin a ChatGPT account on image generation. A pinned call is served by that account or
+  // refused: never another account, the xAI bridge, a configured provider, an API key or the Antigravity fallback.
+  const agentRadarAccount = agentRadarAccountPin(req.headers);
+  if (agentRadarAccount === null) return formatErrorResponse(400, "invalid_request_error", "Invalid AgentRadar account pin");
+  if (agentRadarAccount && (agentRadarAccount.provider !== "codex" || agentRadarAccount.accountId === MAIN_CODEX_ACCOUNT_ID
+    || endpoint !== "generations")) {
+    return formatErrorResponse(400, "invalid_request_error", "An AgentRadar account pin on images must name a ChatGPT pool account, on image generation only");
+  }
   // The standalone bridge destination is selected by configuration before reading the body.
   // An explicit provider owns its route, including its own validation errors.
   const xai = config.images?.provider === undefined && config.images?.bridgeEnabled === true
     ? findXaiProvider(config) : undefined;
+  if (agentRadarAccount && (xai || config.images?.provider !== undefined)) {
+    return formatErrorResponse(400, "invalid_request_error", "A pinned image call needs the ChatGPT image route, and this gateway sends images to another provider");
+  }
   const configuredLimit = resolveInboundBodyLimitBytes(config.maxInboundBodyBytes);
   const fixedEditLimit = !!xai && endpoint === "edits" && configuredLimit >= XAI_EDIT_MAX_REQUEST_BYTES;
   const bodyLimit = fixedEditLimit ? XAI_EDIT_MAX_REQUEST_BYTES : configuredLimit;
@@ -778,7 +834,8 @@ export async function handleImages(
   const relaySelector = requestedImageSelector(body);
   let forwardScopeDenial: Response | undefined;
   const eligibleForwardCandidates = candidates.forwardCandidates.filter(candidate => {
-    if (!callerBearerMayBeForwarded && candidate.accountMode === "direct") return false;
+    // A pin resolves the stored credential itself (exactAccount), so a Direct candidate never forwards the caller's bearer then.
+    if (!agentRadarAccount && !callerBearerMayBeForwarded && candidate.accountMode === "direct") return false;
     const denial = admissionScopeDenial(config, admission, relaySelector, {
       providerName: candidate.providerName,
       modelId: relaySelector,
@@ -787,6 +844,9 @@ export async function handleImages(
     return denial === undefined;
   });
   const canUseOpenAiForward = eligibleForwardCandidates.length > 0;
+  if (agentRadarAccount && !canUseOpenAiForward) {
+    return forwardScopeDenial ?? formatErrorResponse(400, "invalid_request_error", "A pinned image call needs a ChatGPT sign-in on this gateway");
+  }
 
   if (!canUseOpenAiForward && !candidates.keyed) {
     const ccaResponse = await tryCcaImageGeneration(body, config, logCtx, req.signal, endpoint, admission);
@@ -815,6 +875,8 @@ export async function handleImages(
     try {
       forward = await resolveFirstUsableOpenAiSidecar(eligibleForwardCandidates, req.headers, config, {
         beginCodexAccountSelection: codexAccountSelectionForTurn(turnAdmissionLease),
+        // An empty model id keeps the unpinned path's quota scope (the shared pool) and no reserve gate.
+        ...(agentRadarAccount ? { exactAccount: { accountId: agentRadarAccount.accountId, modelId: "" } } : {}),
       });
       if (forward) logCtx.provider = formatCodexProviderForLog(forward.providerName, codexLogAccountId(forward.authContext), config);
     } catch (err) {
@@ -863,7 +925,12 @@ export async function handleImages(
     }
     const { provider } = forward;
     try {
-      headers = mergeCodexSelectedHeaders({ "content-type": "application/json", ...provider.headers }, forward.headers);
+      headers = mergeCodexSelectedHeaders({ "content-type": "application/json", ...resolveProviderHeaders(provider.headers) }, forward.headers);
+      const routing = req.headers.get("x-openai-account-routing-override");
+      const callerAuth = req.headers.get("authorization");
+      if (forward.authContext.kind === "main" && callerAuth && headers.get("authorization") === callerAuth && routing) {
+        headers.set("x-openai-account-routing-override", routing);
+      }
       assertImagesUpstreamAuthorization(headers, config);
     } catch {
       releaseForwardProbe();
@@ -871,6 +938,14 @@ export async function handleImages(
     }
     // The ChatGPT codex backend takes bare paths (matches the adapter's `${baseUrl}/responses`).
     url = `${provider.baseUrl}/images/${endpoint}`;
+    // A pin is served only by that stored pool account, never by this copy's own main login.
+    if (agentRadarAccount && forward.authContext.kind !== "pool") {
+      releaseForwardProbe();
+      return formatErrorResponse(401, "authentication_error", "Selected Codex account is unavailable");
+    }
+  } else if (agentRadarAccount) {
+    // A pinned account that cannot serve answers with its own refusal; nothing else is tried.
+    return forwardAuthError ?? formatErrorResponse(401, "authentication_error", "Selected Codex account is unavailable");
   } else if (forwardAuthError) {
     // Before surfacing the OpenAI auth failure, try CCA — the user may have a
     // valid Google Antigravity login even though their OpenAI pool is broken.
@@ -940,7 +1015,7 @@ export async function handleImages(
     // the one that was cooling. Fail loudly instead.
     const apiKey = provider.apiKey;
     try {
-      for (const [name, value] of Object.entries(provider.headers ?? {})) headers.set(name, value);
+      for (const [name, value] of Object.entries(resolveProviderHeaders(provider.headers))) headers.set(name, value);
       headers.set("authorization", `Bearer ${apiKey}`);
       assertImagesUpstreamAuthorization(headers, config);
     } catch {
@@ -972,6 +1047,8 @@ export async function handleImages(
   const linkedSignal = signalWithTimeout(timeoutMs, req.signal);
   const sidecarExit = sidecarEnter("images");
   let upstreamResponse: Response | undefined;
+  // AGE-7846: the answer names the pool account it is sent to (x-agentradar-served-account-id), as the model routes do.
+  if (forward?.authContext.kind === "pool") noteAgentRadarAccountDispatch(logCtx, forward.authContext.accountId);
   try {
     // Images POSTs create paid, non-idempotent work. One fetch only: no reset retry without a
     // source-proven idempotency contract.
@@ -1007,6 +1084,24 @@ export async function handleImages(
     const relayHeaders: Record<string, string> = {};
     const contentType = upstreamResponse.headers.get("content-type");
     if (contentType) relayHeaders["content-type"] = contentType;
+    const imageRequestId = upstreamResponse.headers.get("x-codex-imagegen-request-id");
+    if (imageRequestId && /^[A-Za-z0-9._~:+/=-]{1,256}$/.test(imageRequestId)) relayHeaders["x-codex-imagegen-request-id"] = imageRequestId;
+    // Usage is captured from the already bounded bytes only for complete successful JSON.
+    // The response below still relays those bytes untouched; extraction is best-effort and
+    // must never turn a successful generation into an error.
+    if (/^(?:application\/json|[^/\s]+\/[^/\s]+\+json)$/i.test(contentType?.split(";")[0]?.trim() ?? "")
+      && upstreamResponse.status >= 200 && upstreamResponse.status < 300
+      && upstreamResponse.body !== null && !req.signal.aborted && !linkedSignal.signal.aborted) {
+      const observation = imageResponseUsageObservationFromBytes(observed.bytes);
+      if (observation) {
+        if ("usage" in observation) {
+          logCtx.usage = observation.usage;
+          logCtx.usageWireParsed = true;
+        } else {
+          logCtx.usageTotalOnlyTokens = observation.totalTokens;
+        }
+      }
+    }
     // Fetch represents 204/205/304 responses with a null body. Preserve that
     // invariant: constructing those statuses with even an empty Uint8Array throws.
     const relayBody = upstreamResponse.body === null ? null : observed.bytes;

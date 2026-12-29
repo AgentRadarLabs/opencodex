@@ -4,6 +4,26 @@ import type { OcxTool, OcxToolChoice } from "./tools";
 import type { TierDecision, TierObservationContext } from "./provider";
 import type { TranslatorBudget } from "../lib/translator-budget";
 
+/**
+ * Per-request Auto speed state. Final-route normalization records the accelerated tiers the
+ * route could send; the tier is settled once the serving account is known.
+ */
+export interface OcxJevQuotaPacingPlan {
+  /** Accelerated tiers this route may send, fastest first. Empty means standard only. */
+  candidates: {
+    tier: "fast" | "ultrafast";
+    decision: TierDecision;
+    observation: TierObservationContext;
+    /** Set when the wire forwards the tier from the request body instead of mapping it. */
+    forwardedTier?: string;
+  }[];
+  standardObservation: TierObservationContext;
+  /** The tier chosen for the account currently serving the request, and why. */
+  applied?: "standard" | "fast" | "ultrafast";
+  /** Maximum projected usage at reset, after the configured reserve. */
+  ceilingPercent: number;
+}
+
 /** Exact provider/credential namespace for process-local reasoning replay. */
 export interface OcxReasoningReplayIdentity {
   providerName: string;
@@ -37,6 +57,12 @@ export interface OcxReasoningReplayScopeRef {
    * no identity (keyless loopback); replay state keyed by it then fails closed.
    */
   readonly clientPrincipalId?: string;
+  /**
+   * True only when request preparation admitted the caller on the loopback data plane and resolved
+   * no context principal. Never a principal: it selects the shared keyless namespace for state whose
+   * loopback callers already share one trust domain, which today is the sidecar search replay memo.
+   */
+  readonly keylessLoopback?: boolean;
   /**
    * Conversation namespace for replay state. The request's own thread-id wins so a child agent
    * cannot write its route into the parent's record (#8632); otherwise this is the Codex
@@ -132,6 +158,8 @@ export interface OcxParsedRequest {
   _clientThreadId?: string;
   /** Server-resolved caller for resource admission, including requests without conversation identity. */
   _admissionPrincipalId?: string;
+  /** Internal ACP continuation namespace bound to a verified principal and a thread-pinned socket. */
+  _acpResumeOwner?: Readonly<{ key: string; signal: AbortSignal }>;
   /**
    * This request's OWN Codex thread id (`thread-id`), as opposed to `_clientThreadId`, which
    * carries `x-codex-parent-thread-id` and is therefore shared by every parallel child of one
@@ -140,6 +168,8 @@ export interface OcxParsedRequest {
   _codexOwnThreadId?: string;
   /** True when promptCacheKey identifies a shared cache cohort rather than one conversation. */
   _promptCacheKeyIsSharedCohort?: boolean;
+  /** Synthetic `session_id` promoted from an unclassified `prompt_cache_key` (#9137); never a conversation id. */
+  _promotedPromptCacheSessionId?: string;
   /** Cursor-only thread owner; may be an opaque process-local Desktop session/thread identity. */
   _cursorClientThreadId?: string;
   /** Conversation/provider/account/model-bound namespace for reasoning replay state. */
@@ -269,14 +299,17 @@ export interface OcxParsedRequest {
     firstEvents: AsyncIterable<AdapterEvent>;
     /** One bounded worker continuation re-dispatch (same machinery as the terminal guard). */
     continuation: (parsed: OcxParsedRequest) => AsyncIterable<AdapterEvent> | Promise<AsyncIterable<AdapterEvent>>;
+    /** Physical sends made by this request's continuations so far. */
+    continuationSends?: () => number;
   }) => AsyncGenerator<AdapterEvent>;
 }
 
 export interface OcxContext {
   systemPrompt?: string[];
   /** Proxy-authored suffixes in systemPrompt (including any joining separator). Keeping their
-   * provenance lets adapters relocate caller text while preserving the original system layout. */
-  proxySystemPrompt?: { blockIndex: number; suffix: string }[];
+   * provenance lets adapters relocate caller text while preserving the original system layout.
+   * advisorToolName marks a complete runtime-owned Advisor block for destination name mapping/removal. */
+  proxySystemPrompt?: { blockIndex: number; suffix: string; advisorToolName?: string }[];
   messages: OcxMessage[];
   tools?: OcxTool[];
 }
@@ -467,6 +500,8 @@ export interface OcxRequestOptions {
   tierDecision?: TierDecision;
   /** Internal B0 observation inputs; adapters combine these with the wire they actually serialize. */
   tierObservation?: TierObservationContext;
+  /** JEV quota pacing state for this request; owned by server/responses/jev-quota-pacing-apply.ts. */
+  jevQuotaPacing?: OcxJevQuotaPacingPlan;
   presencePenalty?: number;
   frequencyPenalty?: number;
   /** Responses prompt-cache affinity key. Passthrough preserves it via _rawBody; routed adapters do not consume it unless their upstream wire supports it. */
@@ -618,6 +653,14 @@ export interface PerMessageEffortTurn {
   builds: number;
 }
 
+/** Provider-reported USD charge split by token category. */
+export interface OcxProviderCost {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+}
+
 /**
  * Canonical usage convention (devlog/260711_claude_inbound/070):
  * - `inputTokens` is the TOTAL prompt size, INCLUDING cache reads and cache writes
@@ -632,6 +675,8 @@ export interface PerMessageEffortTurn {
 export interface OcxUsage {
   /** Provider-reported credit spend, independent of token estimates and USD pricing. */
   providerCredits?: number;
+  /** Observed charge for this usage, eligible as a pricing fallback after provider opt-in. */
+  providerCost?: OcxProviderCost;
   inputTokens: number;
   outputTokens: number;
   /**

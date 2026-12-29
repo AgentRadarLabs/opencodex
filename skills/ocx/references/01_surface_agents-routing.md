@@ -8,7 +8,7 @@
 Use these declarations to choose a task, then check its flags and authority before execution.
 Non-mutating probes may still contact providers, consume quota or refresh caches.
 
-Declared capabilities: 73.
+Declared capabilities: 79.
 
 ### `ocx agent subagents force`
 
@@ -182,9 +182,9 @@ Drives no management route.
 
 ### `ocx message mcp`
 
-Usage: `ocx message mcp --codex <absolute-cli-path> --codex-home <absolute-existing-home> [--allow-reply-read] [--allow-resume --resume-socket <absolute-existing-unix-socket> --resume-permissions <profile-id>]`
+Usage: `ocx message mcp --codex <absolute-cli-path> --codex-home <absolute-existing-home> [--allow-reply-read] [--allow-resume --resume-socket <absolute-existing-unix-socket> --resume-permissions <profile-id>] [--allow-handoff --handoff-socket <absolute-existing-unix-socket>]`
 
-Serve MCP tools for stored Codex metadata, queued text, opt-in stored-turn reply reads, bounded waits and guarded existing-server resume preflight.
+Serve MCP tools for stored Codex metadata, queued text, opt-in stored-turn reply reads, bounded waits, guarded existing-server resume preflight and an opt-in loaded-thread handoff.
 
 State-changing: yes. JSON mode: `none`.
 
@@ -198,9 +198,12 @@ Drives no management route.
 | `--allow-resume` | boolean | Expose existing-thread resume preflight; requires --resume-socket and --resume-permissions. Execution is blocked pending native atomic resume support. |
 | `--resume-socket` | string | Existing trusted local Unix App Server socket; requires --allow-resume, --resume-permissions and matching Codex home. |
 | `--resume-permissions` | string | Host-selected native profile for resume preflight; does not bypass the atomicity refusal or preserve saved permissions automatically. |
+| `--allow-handoff` | boolean | Expose codex_handoff_task: queue one task to an exact thread the selected existing server already has loaded in the stated workspace; requires --handoff-socket. |
+| `--handoff-socket` | string | Existing trusted local Unix App Server socket for codex_handoff_task; requires --allow-handoff and a matching Codex home. |
 
 - macOS/Linux only. Default queue/read tools need no proxy/control socket; resume uses the explicitly configured existing Unix socket. Starts bounded stdio helpers only when a tool is called; existing sessions/send behavior stays unchanged.
 - Stored threads are not verified live sessions. queued is not processing; unknown is never replayed. --allow-reply-read exposes bounded same-turn final text, not exclusive reply ownership or goal completion. No daemon start, steer, automatic replies or registration. Resume preflight is separate opt-in through a same-home existing Unix server; managed requirements and unavailable profiles refuse. The checked native API cannot enforce unloaded-only resume atomically, so execution is blocked with resume_atomicity_unsupported; no thread/resume is sent.
+- --allow-handoff exposes codex_handoff_task through the explicitly configured same-home Unix server. It requires an exact thread UUID and the absolute workspace that matches the thread's stored directory, refuses missing, unhealthy and other-workspace threads, returns not_resumed with no turn started for an unloaded thread, and otherwise queues once with a correlated client ID. queued is storage, not processing; no thread/resume, turn/start or fallback thread is used.
 
 ### `ocx message claude-sessions`
 
@@ -218,6 +221,123 @@ Drives no management route.
 | `--json` | boolean | Emit a versioned Claude Code session directory. |
 
 - macOS/Linux only. Invokes the selected local CLI once. Returns only UUID, interactive/background kind and busy/waiting/idle status. Does not test reachability or send a message.
+
+### `ocx agy-task status`
+
+Usage: `ocx agy-task status [--json]`
+
+Inspect Antigravity task delegation settings, resolved binary, and Codex MCP snippet.
+
+State-changing: no. JSON mode: `payload`.
+
+Drives no management route.
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit structured JSON. |
+
+- Opt-in and local-only; disabled by default and separate from `antigravity-acp` model routing.
+
+### `ocx agy-task enable`
+
+Usage: `ocx agy-task enable [--workspace <abs>]... [--agy-bin <abs>] [--timeout-ms <ms>] [--max-concurrent <n>] [--mode <default|plan|accept-edits|auto>] [--json]`
+
+Enable explicit Antigravity task delegation and authorize workspace roots (human terminal only).
+
+State-changing: yes. JSON mode: `payload`.
+
+Drives no management route.
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--workspace` | string | Absolute directory path to authorize (repeatable). |
+| `--agy-bin` | string | Optional absolute path to `agy` or `agy.exe`. |
+| `--timeout-ms` | number | Default timeout in ms (5000-1800000). |
+| `--max-concurrent` | number | Maximum concurrent tasks (1-4). |
+| `--mode` | string | Maximum authorized ACP execution mode (default\|plan\|accept-edits\|auto). |
+| `--json` | boolean | Emit structured JSON. |
+
+- Refuses agent-driven and CI runs with agent_consent_required.
+
+### `ocx agy-task disable`
+
+Usage: `ocx agy-task disable [--json]`
+
+Disable explicit Antigravity task delegation (human terminal only).
+
+State-changing: yes. JSON mode: `payload`.
+
+Drives no management route.
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit structured JSON. |
+
+- Refuses agent-driven and CI runs with agent_consent_required.
+
+### `ocx agy-task config`
+
+Usage: `ocx agy-task config [--add-workspace <abs>]... [--remove-workspace <abs>]... [--agy-bin <abs|->] [--timeout-ms <ms>] [--max-concurrent <n>] [--mode <default|plan|accept-edits|auto>] [--json]`
+
+Update authorized workspaces, binary path, timeout, or concurrency for Antigravity task delegation (human terminal only).
+
+State-changing: yes. JSON mode: `payload`.
+
+Drives no management route.
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--add-workspace` | string | Authorize an additional workspace directory. |
+| `--remove-workspace` | string | Remove an authorized workspace directory. |
+| `--agy-bin` | string | Set absolute `agy` binary path, or `-` to clear. |
+| `--timeout-ms` | number | Default timeout in ms (5000-1800000). |
+| `--max-concurrent` | number | Maximum concurrent tasks (1-4). |
+| `--mode` | string | Maximum authorized ACP execution mode (default\|plan\|accept-edits\|auto). |
+| `--json` | boolean | Emit structured JSON. |
+
+- Refuses agent-driven and CI runs with agent_consent_required.
+
+### `ocx agy-task run`
+
+Usage: `ocx agy-task run --workspace <abs> (--task <text> | --task-stdin) [--constraint <text>]... [--acceptance <text>]... [--model <id>] [--effort <level>] [--timeout-ms <ms>] [--mode <default|plan|accept-edits|auto>] [--json]`
+
+Delegate one complete engineering task to the official Antigravity CLI inside an authorized workspace.
+
+State-changing: yes. JSON mode: `payload`.
+
+Drives no management route.
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--workspace` | string | Absolute path to an authorized workspace or worktree. |
+| `--task` | string | Task description. |
+| `--task-stdin` | boolean | Read task description from stdin. |
+| `--constraint` | string | Optional constraint (repeatable). |
+| `--acceptance` | string | Optional acceptance criterion (repeatable). |
+| `--model` | string | Optional supported Antigravity model identifier. |
+| `--effort` | string | Optional reasoning effort (minimal\|low\|medium\|high\|xhigh\|max). |
+| `--timeout-ms` | number | Execution timeout in ms (5000-1800000). |
+| `--mode` | string | Optional narrowing execution mode (cannot exceed configured executionMode). |
+| `--json` | boolean | Emit structured task result JSON. |
+
+- Requires human opt-in and an authorized workspace. Launches `agy acp --sandbox` directly and never enables `--dangerously-skip-permissions`.
+
+### `ocx agy-task mcp`
+
+Usage: `ocx agy-task mcp [--agy-bin <abs>] [--allow-workspace <abs>]...`
+
+Serve the local stdio MCP tool `delegate_antigravity_task` for Codex.
+
+State-changing: yes. JSON mode: `none`.
+
+Drives no management route.
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--agy-bin` | string | Optional explicit absolute path to `agy` or `agy.exe`. |
+| `--allow-workspace` | string | Optional host-authorized workspace directory (repeatable). |
+
+- Local stdio MCP only; inert at startup and re-reads live config on each call.
 
 ### `ocx advisor`
 
@@ -248,6 +368,7 @@ State-changing: yes. JSON mode: `payload`.
 - `status` (the default) reads the resolved settings; `consult` queries the advisor via `POST /api/advisor/consult` (supports `waitMs` + `202` `consultationId` polling); `mcp` serves `consult_advisor` over stdio MCP for external harnesses; `on`/`off` toggle the sidecar; `consent` records or revokes context-sharing consent; `set` updates model, effort, policy, context mode, task limit, MCP linkage, or timeout.
 - `on` does not grant consent. Without current consent it refuses and prints the disclosure. `on --ack-context-sharing` records consent v1 and enables. `consent --revoke` removes consent: consultations not yet dispatched are blocked, but it cannot cancel a dispatched consultation or retract task context already sent.
 - The advisor model may be any routable model string: a bare native model, an explicit `provider/model`, or an account-qualified native model.
+- For proxy-routed workers, the Advisor skips a primary model that matches the worker literally or resolves through the router to the same provider/model, including aliases. `set --fallback-model <model>` selects a different Advisor for those requests; without one the Advisor is skipped. Combo and policy selectors remain eligible; external CLI/MCP consults keep the configured primary model.
 - `policy: preflight` makes OpenCodex attempt one automatic consultation per task with a stable conversation identity once the task shows orientation evidence (an assistant tool call or a tool result after the latest user message). Without a stable identity, each eligible request may trigger another consultation. `policy: manual` consults only when the worker calls the synthetic `advisor` tool. Neither path sends task context without current context-sharing consent.
 - `policy: adaptive` adds evidence-based failed-repair consultation after the same validation fails, a file edit completes, and validation fails again. Automatic calls require a stable conversation identity. `set --max-consultations <1-3>` caps adaptive task attempts, including manual calls, in a durable 24-hour budget. No semantic stuck detection is claimed.
 - `set --context-mode question-only` sends only a fixed instruction and a required, self-contained worker question (up to 2,000 retained characters plus a truncation notice). No task history, tools, worker identity or repair evidence is attached. Automatic preflight and adaptive repair calls are paused; manual calls, consent and existing limits still apply. `set --context-mode full` expands per-message/transcript caps (128k/512k chars) and strips harness `<system-reminder>` wrappers. `set --context-mode context` restores the default context-sharing behavior.

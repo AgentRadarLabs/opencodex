@@ -1,0 +1,1 @@
+Source: https://docs.bigmodel.cn/api-reference/ (Web Search page, POST https://open.bigmodel.cn/api/paas/v4/web_search), read 2026-12-23. The page gives the answer schema only, no sample, so search-response-schema.json holds the documented field names with the page's own <string> placeholders; nothing is invented. search_intent is marked required on the page and is sent.

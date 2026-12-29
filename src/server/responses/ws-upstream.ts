@@ -1,5 +1,5 @@
 import { codexWsIncrementalHasRetainedState, codexWsIncrementalUploadEnabled, prepareIncrementalFrame } from "./codex-ws-incremental";
-import { assertSendAdmission } from "./send-admission";
+import { assertSendAdmission, assertTurnReplayAdmission } from "./send-admission";
 import type { PhysicalHeaderGuard } from "./fetch-helpers";
 import { OPENAI_API_RESPONSES_URL } from "./native-response-control";
 import { isInjectionRequest } from "./native-injection-protocol";
@@ -28,6 +28,8 @@ import { codexWsExchange } from "./codex-ws-exchange";
 import { TURN_STATE_BINDING_INIT } from "../turn-state-handles";
 import { CodexWsSession } from "./codex-ws-session";
 import { codexWsPool, codexWsReuseIdentity } from "./codex-ws-pool";
+import type { AttemptWsFallback } from "../../usage/attempt-wire";
+import { markAttemptWire } from "./attempt-wire-marks";
 import { codexWsCreateFrameExceedsLimit, type CodexWsPreOutputRefusalHold } from "./codex-ws-wire";
 import { isLoopbackUrl, rewriteWebSocketDial } from "../../plugins/upstream-hooks";
 import { outboundCredentials } from "../../lib/outbound-credential-registry";
@@ -158,6 +160,14 @@ export function shouldUseCodexWsUpstream(
   }
 }
 
+/** #9434: an HTTPS answer to a send that had already taken a socket session names why the socket did not serve it. */
+function wsFellBack(response: Promise<Response>, reason: AttemptWsFallback): Promise<Response> {
+  return response.then(served => {
+    if (served instanceof Response) markAttemptWire(served, { transport: "https", wsFallback: reason });
+    return served;
+  });
+}
+
 /** Select the bounded WS lane or HTTP fallback, forwarding receipts at physical dispatch. */
 export async function codexWsUpstreamFetch(
   url: string,
@@ -171,12 +181,13 @@ export async function codexWsUpstreamFetch(
   onPhysicalDispatch?: (body: BodyInit | null | undefined) => void,
   /** Opt-in pre-output refusal hold (#6969); see codexWsExchange. */
   preOutputRefusalHold?: CodexWsPreOutputRefusalHold,
-  onContinuationDispatch?: (frame: { body: Record<string, unknown>; text: string }) => void,
+  onContinuationDispatch?: (frame: { body: Record<string, unknown>; text: string; explicitReasoningOverride?: boolean }) => void,
   explicitProxy?: string,
   /** Trusted admitted caller (codexWsCallerKey); scopes pooled sockets and incremental prefixes. */
   caller?: string,
   recoverPhysicalSend?: (send: () => Promise<void>, estimatedInputTokens: number) => Promise<boolean>,
   providerName?: string,
+  onFrameSent?: (serviceTier: unknown, model?: unknown) => void,
 ): Promise<Response> {
   const prepared = prepareCodexWsRequest(url, init);
   if (!prepared) return sseFallback(url, prepareCodexHttpInit(url, init));
@@ -231,6 +242,7 @@ export async function codexWsUpstreamFetch(
   // A local refusal is not a failed upgrade and must never enter the SSE fallback path.
   try {
     assertSendAdmission();
+    assertTurnReplayAdmission();
     beforeDispatch?.(new Headers(headers));
   } catch (error) {
     return Promise.reject(error);
@@ -263,28 +275,29 @@ export async function codexWsUpstreamFetch(
         : codexWsPool.acquire(identity, dial.url, dial.headers, dial.proxy)
       : null;
     if (reuseAcrossTurns && signal?.aborted) {
+      pooled?.dispose();
       return Promise.reject(signal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
     }
     session = pooled ?? new CodexWsSession(dial.url, dial.headers, false, undefined, dial.proxy);
     if (!session.busy && !session.reserve()) {
       session.dispose();
-      return sseFallback(url, init);
+      return wsFellBack(sseFallback(url, init), "session-unavailable");
     }
   } catch {
-    return sseFallback(url, init);
+    return wsFellBack(sseFallback(url, init), "session-unavailable");
   }
   const incrementalPlan = incrementalEligible ? prepareIncrementalFrame(session, frameText, caller) : undefined;
   const outboundPrepared = incrementalPlan ? { ...prepared, frameText: incrementalPlan.frameText } : prepared;
   if (codexWsCreateFrameExceedsLimit(outboundPrepared.frameText)) {
     session.dispose();
-    return sseFallback(url, init);
+    return wsFellBack(sseFallback(url, init), "frame-too-large");
   }
   return codexWsExchange({
     session, url, init, prepared: outboundPrepared, incrementalPlan, sseFallback, onQuota, beforeDispatch: frameGuard,
     nativeControl: control,
     // The exchange reports the frame that actually leaves: the delta for an incremental send,
     // the full create for its cache-miss recovery (#8453 replay guard).
-    beforeContinuation, onPhysicalDispatch, onContinuationDispatch,
+    beforeContinuation, onPhysicalDispatch, onContinuationDispatch, onFrameSent,
     recoverPhysicalSend: recoverPhysicalSend && (send => recoverPhysicalSend(send, estimateTokens(frameText, prepared.model))),
     preOutputRefusalHold,
     bunVersion: typeof runtime === "string" ? runtime : runtime.version,

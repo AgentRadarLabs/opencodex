@@ -1,3 +1,4 @@
+import { hasNoRetryDirective, replayRefusalProviderErrorVerdict, UPSTREAM_RESPONSE_REFUSED_CODE } from "../lib/upstream-retry";
 import { captureAnthropicRejectionPayloads, keepAnthropicReplayBlock } from "./anthropic-rejection-memo";
 import { anthropicDeclaredTools } from "./anthropic-tool-catalog";
 import { anthropicReplayContent, createAnthropicReplayCapture } from "./anthropic-replay";
@@ -5,6 +6,7 @@ import { withAnthropicProgressUpdates } from "./anthropic-progress";
 import type { IncomingMeta, ProviderAdapter } from "./base";
 import { createAdapterTierMetadata, type AdapterTierMetadata } from "../providers/fastwire";
 import { ANTHROPIC_FAST_MODE_BETA, mergeAnthropicBetaHeader } from "../providers/anthropic-fast";
+import { applyCommandCodeProviderSessionHeader } from "../providers/command-code-session";
 import { createToolCallIdAllocator, type ToolCallIdAllocator } from "./tool-call-id";
 import { debugDroppedFrame } from "../lib/debug";
 import { reportResponseServedModel } from "../lib/response-served-model";
@@ -22,6 +24,7 @@ import type {
   OcxUsage,
 } from "../types";
 import { isAllowedToolChoice, namespacedToolName, resolveToolChoiceWireName } from "../types";
+import { resolveProviderHeaders } from "../providers/provider-header-resolve";
 import { ANTHROPIC_OAUTH_BETA, CLAUDE_CODE_SYSTEM_INSTRUCTION, applyClaudeToolPrefix, stripClaudeToolPrefix } from "../oauth/anthropic";
 import { sameProviderContinuationOwner } from "../responses/provider-continuation";
 import { parseDataUrl } from "./image";
@@ -846,7 +849,20 @@ function messagesToAnthropicFormat(
     undefined,
     tool => toolNames.toWire(namespacedToolName(tool.namespace, tool.name)),
   );
-  const { systemPrompt = [], proxySystemPrompt = [] } = parsed.context;
+  const { systemPrompt: originalSystem = [], proxySystemPrompt: originalOwned = [] } = parsed.context;
+  // Translate only the name in the runtime-owned notice, using the same mapping as the tool catalog.
+  const systemPrompt = [...originalSystem];
+  const proxySystemPrompt = originalOwned.map(part => {
+    if (part.advisorToolName === undefined || systemPrompt[part.blockIndex] !== part.suffix) return part;
+    const wireName = toolNames.toWire(part.advisorToolName);
+    const suffix = wireName === part.advisorToolName
+      ? part.suffix
+      : part.suffix
+        .split("`" + part.advisorToolName + "`").join("`" + wireName + "`")
+        .split("`tools." + part.advisorToolName + "`").join("`tools." + wireName + "`");
+    systemPrompt[part.blockIndex] = suffix;
+    return { ...part, suffix };
+  });
   const promptParts = relocateCallerSystem && proxySystemPrompt.length > 0
     ? systemPrompt.flatMap((text, blockIndex) => {
       const owned = proxySystemPrompt.find(part => part.blockIndex === blockIndex);
@@ -1040,7 +1056,9 @@ function withAnthropicServerTools(tools: unknown[] | undefined, parsed: OcxParse
   const serverTools = declared.filter(t => !parsed.context.tools?.some(f => f.name === t.name));
   if (!serverTools.length) return tools;
   // The caller's breakpoints are dropped on this lane; applyPromptCaching places its own.
-  return [...(tools ?? []), ...serverTools.map(t => ({ ...t, cache_control: undefined }))];
+  // Deferral is dropped too: this lane sends every tool eagerly, and the last tool takes that
+  // breakpoint, which Anthropic rejects on a `defer_loading` tool (Claude Code's Advisor).
+  return [...(tools ?? []), ...serverTools.map(t => ({ ...t, cache_control: undefined, defer_loading: undefined }))];
 }
 
 export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetention?: "none" | "short" | "long"): ProviderAdapter {
@@ -1332,7 +1350,15 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
           ? { header: "authorization" as const, value: headers.Authorization }
           : { header: "x-api-key" as const, value: headers["x-api-key"]! }
         : undefined;
-      if (provider.headers) Object.assign(headers, provider.headers);
+      const providerHeaders = resolveProviderHeaders(provider.headers);
+      for (const name of Object.keys(providerHeaders)) {
+        if (name.toLowerCase() === "anthropic-beta") continue;
+        for (const existing of Object.keys(headers)) {
+          if (existing.toLowerCase() === name.toLowerCase() && existing !== name) delete headers[existing];
+        }
+      }
+      Object.assign(headers, providerHeaders);
+      applyCommandCodeProviderSessionHeader(headers, url, { parsed, incomingHeaders: incoming?.headers });
       mergeAnthropicBetaHeader(headers, [...(fastSpeed?.betas ?? []), ...(progressUpdates ? ["thinking-display-updates-2026-08-18"] : []), ...serverToolPlan.betas]);
 
       // Prompt caching: native Anthropic supports top-level automatic caching, which
@@ -1626,12 +1652,18 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
                 break;
               }
               case "error": {
-                const err = data.error as { message?: unknown; type?: unknown; code?: unknown; status?: unknown } | undefined;
+                const err = (data.error ?? data.last_error) as { message?: unknown; type?: unknown; code?: unknown; status?: unknown } | undefined;
+                const { refusalCode, explicitVeto } = replayRefusalProviderErrorVerdict(data);
+                const veto = explicitVeto || hasNoRetryDirective(response) || refusalCode === UPSTREAM_RESPONSE_REFUSED_CODE;
                 yield { type: "error", message: typeof err?.message === "string" ? err.message : "Anthropic error",
                   ...(typeof err?.type === "string" ? { errorType: err.type } : {}),
                   ...(typeof err?.code === "string" ? { code: err.code } : {}),
                   ...(typeof err?.status === "number" && Number.isInteger(err.status) && err.status >= 400 && err.status <= 599
                     ? { status: err.status } : {}),
+                  ...(refusalCode === undefined ? {} : { code: refusalCode }),
+                  ...(veto ? { retryable: false } : {}),
+                  ...(veto || refusalCode !== undefined
+                    ? { usage: usageFromAnthropic(mergeAnthropicUsage(pendingUsage, data.usage)) } : {}),
                 };
                 return;
               }
@@ -1742,6 +1774,26 @@ export function createAnthropicAdapter(provider: OcxProviderConfig, cacheRetenti
         retainTranslatedEventBatch(batch, budget);
         return batch;
       };
+      if (json.type === "error" || json.error != null || json.last_error != null) {
+        const { refusalCode, explicitVeto } = replayRefusalProviderErrorVerdict(json);
+        const veto = explicitVeto || hasNoRetryDirective(response) || refusalCode === UPSTREAM_RESPONSE_REFUSED_CODE;
+        // Any 2xx error envelope is still an error: falling through would find no `content` and
+        // report an empty success. Mirror the streaming `error` frame for both ordinary and
+        // veto/refusal envelopes.
+        const err = json.error ?? json.last_error;
+        const errRecord = isAnthropicRecord(err) ? err : undefined;
+        return finishWithEvents([{
+          type: "error",
+          message: typeof errRecord?.message === "string" ? errRecord.message : "Anthropic error",
+          ...(typeof errRecord?.type === "string" ? { errorType: errRecord.type } : {}),
+          ...(typeof errRecord?.code === "string" ? { code: errRecord.code } : {}),
+          ...(typeof errRecord?.status === "number" && Number.isInteger(errRecord.status)
+            && errRecord.status >= 400 && errRecord.status <= 599 ? { status: errRecord.status } : {}),
+          ...(refusalCode === undefined ? {} : { code: refusalCode }),
+          ...(veto ? { retryable: false } : {}),
+          ...(veto || refusalCode !== undefined ? { usage: usageFromAnthropic(json.usage) } : {}),
+        }]);
+      }
       const rawContent: unknown = json.content;
       // `content` is claimed model output inside a well-formed response, so it is governed by the
       // #1332 nested-shape rule (fail closed) rather than #1240's root-frame padding rule (skip).

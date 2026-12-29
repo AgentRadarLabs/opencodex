@@ -14,6 +14,58 @@ provider events → internal adapter events → client dialect
 
 La representación Responses es el centro del puente. Las rutas nativas compatibles pueden omitir partes de la traducción y pasar una solicitud, pero la autenticación, el enrutamiento, el control de admisión y la seguridad de la respuesta aún ocurren en el límite del proxy. Configure el oyente y las claves de admisión en [Configuración](/es/reference/configuration/); use [Combos](/es/guides/combos/) cuando un identificador de modelo público seleccione entre varios objetivos.
 
+<a id="replay-refusals"></a>
+
+## Rechazo del reenvío
+
+Si un fallo del proveedor incluye `x-should-retry: false`, el proxy detiene los reintentos
+automáticos e impide que el combo pruebe otro destino. Si Responses falla sin generar salida
+y devuelve `response.retryable: false`, el proxy también impide que el combo pruebe otro
+destino o que se recurra a la compactación como alternativa. Si una solicitud de reemplazo
+autorizada en Responses termina en un rechazo definitivo, el proxy devuelve un mensaje de
+error fijo tanto en rutas nativas como en rutas traducidas. En Responses nativo, el proxy
+conserva el código de rechazo que ya recibió aunque falle la entrega del cuerpo de la respuesta
+de reemplazo. La cancelación del cliente tiene prioridad.
+
+En Responses nativo, un código de rechazo reconocido en JSON detiene el reenvío incluso si
+el proveedor indica que la respuesta está completa. Un evento `error` con un veto termina
+el flujo con un único evento de fallo. Las rutas directas y Combo usan un mensaje fijo también
+cuando el veto figura en los detalles de una respuesta incompleta sin otro error.
+Cuando se devuelve como error HTTP, un rechazo reconocido usa por defecto 429 y `x-should-retry: false`.
+Con [`replayRefusalRetryable`](/es/reference/configuration/server/) activado, un `upstream_reset_replay_refused`
+ambiguo sin veto explícito devuelve HTTP 502 y `x-should-retry: true`. Un `upstream_response_refused`
+o un veto explícito sobre un código reconocido conserva 429/false. El evento transmite el valor
+correspondiente en `response.retryable`. Las rutas nativas de Responses y
+Messages respetan los códigos de rechazo reconocidos en el cuerpo de las respuestas HTTP 429
+antes de reintentar con la misma clave. Los límites de frecuencia reales del proveedor siguen
+influyendo en las pausas temporales de las cuentas.
+Responses traducido también comprueba si las respuestas de reemplazo incluyen un código de
+rechazo antes de rotar credenciales.
+
+Si no se puede determinar a partir del cuerpo del error que sea seguro volver a enviar la solicitud,
+OpenCodex detiene los reintentos automáticos salvo que exista una garantía independiente de reenvío.
+Esto también se aplica al cambio de cuenta de Compact tras un HTTP 402. Responses, Compact, Chat Completions
+y Messages enrutado devuelven `x-should-retry: false` y omiten `Retry-After`. La contabilidad de cuota y de pausas conserva las cabeceras originales.
+
+Si una solicitud de Messages sin streaming recibe un rechazo de reenvío reconocido al
+procesar un flujo de Responses o eventos directos del proveedor, devuelve el mismo código, mensaje fijo,
+estado y directiva de reintento en el error de Messages, sin `Retry-After`.
+En Messages traducido con streaming, un evento `response.failed` con
+`response.retryable: false` y un código reconocido conserva el código y el mensaje fijo en
+el error SSE. El flujo conserva el estado HTTP ya enviado al cliente.
+
+Si el proxy vuelve a pedir al proveedor que termine un turno incompleto, un rechazo de
+reenvío en esa continuación también usa un mensaje fijo. Esto incluye los errores HTTP y
+los eventos de error dentro de una respuesta HTTP exitosa. Responses sin streaming informa
+del fallo e incluye la directiva de reintento correspondiente. Chat Completions y Messages enrutado, sin streaming,
+devuelven el estado del código de rechazo reconocido y conservan el estado del error
+cuando el veto carece de código.
+
+Si ya se envió una solicitud de inferencia por la ruta nativa de Anthropic Messages y se agota
+el plazo para recibir los encabezados del proveedor, el proxy devuelve
+`error.code: "upstream_reset_replay_refused"` con la política descrita arriba. Es posible que el
+proveedor ya haya ejecutado la inferencia.
+
 <a id="required-tools-on-buffered-native-combo-routes"></a>
 
 ## Herramientas obligatorias en rutas nativas de combo sin streaming
@@ -131,6 +183,10 @@ actualización de protocolo del cliente.
 
 En el punto final Responses, cuando una solicitud declara un catálogo de herramientas, una respuesta de paso a través nativa que llama a una herramienta ejecutada por el cliente fuera de ese catálogo falla el turno en lugar de retransmitir la llamada: un evento `response.failed` con el código de error `undeclared_tool_call`, luego `data: [DONE]`; JSON almacenado en memoria intermedia devuelve HTTP 502 con el mismo código. El rechazo se ejecuta antes de que la respuesta pueda entrar en estado de continuación, y se desactiva solo para `authMode: "forward"` proveedores o una solicitud sin catálogo declarado.
 
+Cuando el puente de Responses rechaza una llamada a una herramienta no declarada en una solicitud directa, `error.type` y `error.code` son ambos `invalid_request_error` en las respuestas de flujo continuo y en las almacenadas en memoria intermedia, para que el cliente deje de reintentar la misma solicitud. El mensaje termina con el nombre que llamó el modelo, por ejemplo `(called tool: linear_list_issues)`, cuando ese nombre tiene como máximo 64 letras, dígitos, `_`, `.` o `-` y no contiene nada que parezca una credencial; si no, es solo la frase fija. En un combo, el puente conserva el error aguas arriba y la frase fija para que el enrutador pueda probar un respaldo antes de que ninguna salida llegue al cliente.
+
+En las rutas traducidas que no son `authMode: "forward"`, el proxy comprueba las llamadas a herramientas antes del puente si el catálogo está explícitamente vacío (`tools: []`) o la solicitud reproduce historial mediante `previous_response_id`. Las llamadas rechazadas en ese paso mantienen `upstream_error` como tipo y `undeclared_tool_call` como código.
+
 Los puntos finales Chat Completions y Messages honran catálogos de herramientas diferidos: esos clientes pueden declarar un catálogo parcial y descubrir el resto en entorno de ejecución a través de su propio registro de herramientas, que, no la instantánea del catálogo traducida, posee el límite de declaración completo. Una llamada fuera de la lista declarada se retransmite para que el cliente valide; una llamada inventada contra un `tools: []` explícitamente vacío todavía se rechaza, porque no existe ningún registro diferido bajo una declaración vacía. Esto se aplica a las rutas nativas administradas y las respuestas traducidas, incluidas las llamadas de herramientas de cliente en las respuestas finales de búsqueda alojada, imagen o video. Solo se aplica la declaración del turno actual; los catálogos omitidos, parciales y solo alojados mantienen su comportamiento existente. Las rutas de reenvío de llamadas conservan su exención y las operaciones internas alojadas no se ven afectadas. Esas denegaciones mantienen el código `undeclared_tool_call` en cada cable:
 
 - **Chat Completions:** una trama `data:` que contiene un objeto OpenAI-estilo `error` que lleva el código, entonces el flujo se cierra sin una finalización satisfactoria o `[DONE]`; JSON almacenado en memoria intermedia devuelve HTTP 502 con el código.
@@ -151,6 +207,7 @@ Por separado, en cada cable de entrada, una llamada con espacio de nombres `defa
 | --- | --- | --- | --- |
 | OpenAI Responses | `POST /v1/responses` | Responses JSON | Responses SSE o Responses JSON marcos de texto sobre WebSocket |
 | OpenAI Chat Completions | `POST /v1/chat/completions` | `chat.completion` JSON | `chat.completion.chunk` SSE terminado en `[DONE]` |
+| OpenAI Embeddings | `POST /v1/embeddings` | Embeddings JSON | No se aplica |
 | Anthropic Messages | `POST /v1/messages` | Anthropic `message` JSON | Anthropic Messages SSE |
 | Anthropic recuento de tokens | `POST /v1/messages/count_tokens` | `{ "input_tokens": number }` | No se requiere |
 | Descubrimiento del modelo | `GET /v1/models` | Catálogo o instantánea de escritorio explícita | No se requiere |
@@ -306,7 +363,8 @@ El WebSocket aguas arriba comprueba `NO_PROXY` / `no_proxy` primero. De lo contr
 
 Estas reglas pertenecen al transporte WebSocket ascendente, independientemente del proveedor seleccionado. adaptador. HTTP Las solicitudes fetch basadas en Responses, incluida la reserva SSE, utilizan el
 [fetch de salida configurada](/es/reference/configuration/server/#server-fields). Un servidor proxy SOCKS5 — conjunto con `config.proxy` o heredado de un SOCKS5 `ALL_PROXY` — utiliza el túnel incorporado de OpenCodex cuando
-`NO_PROXY`/`no_proxy` No exime al objetivo. Esquema específico
+`NO_PROXY`/`no_proxy` no exime al objetivo; las cargas fragmentadas en streaming omiten los fragmentos
+de longitud cero del cuerpo de la solicitud para que un fragmento vacío no finalice la carga antes de tiempo. Esquema específico
 `HTTP_PROXY`/`HTTPS_PROXY` Los valores retienen el manejo nativo de HTTP(S) de Bun, mientras que un manejo que no es SOCKS
 `ALL_PROXY` No es un nativo HTTP fetch ruta. `config.proxy` llena faltante
 `HTTP_PROXY`/`HTTPS_PROXY` valores; el valor específico del esquema resultante también tiene prioridad sobre Un existente `ALL_PROXY` para WebSocket. Para un HTTPS de origen que requiere un proxy, establezca
@@ -325,6 +383,12 @@ Cada objeto de uso del terminal Responses incluye ambos objetos de detalle, incl
 ```
 
 Cuando esté disponible, `input_tokens_details` También puede incluir `cache_write_tokens`. El siempre presente Los objetos de detalle son una garantía de compatibilidad para clientes Responses estrictos; cero puede significar "no" No necesariamente "el proveedor no realizó tal trabajo".
+
+En las solicitudes directas de Responses traducidas a Anthropic, un marcador `::browser-complete` inicial
+después de Codex Browser Use se entrega como comentario. Una respuesta que sigue al marcador se entrega
+por separado. Si el proveedor termina el turno solo con el marcador, el guardián de continuación del terminal puede pedir
+la respuesta una vez. Esta solicitud adicional cuenta para los límites de envíos y de gasto. Si el proveedor
+vuelve a terminar sin una respuesta ni una llamada a herramienta, el cliente recibe `terminal_continuation_failed`.
 
 Cuando el guardián de continuación del terminal vuelve a preguntar dentro de un turno, una respuesta correcta que informa el uso muestra el uso del último tramo de esa nueva pregunta. En Chat Completions esto incluye `prompt_tokens`, que refleja el contexto enviado en el último tramo. Una nueva pregunta de Chat con búsqueda alojada sigue la misma regla. Cuando un reintento por respuesta vacía vuelve a preguntar, el uso informado también incluye el intento vacío descartado. Una respuesta que termina incompleta o fallida muestra el uso sumado de todos los tramos, al igual que un último tramo que no informa uso propio. Una respuesta incompleta incluye la que se detiene en el límite de tokens de salida. El registro de solicitudes incluye una sola vez el uso informado de cada tramo, y el presupuesto de envíos cuenta cada tramo. El libro de gasto liquida el envío de cada tramo con el uso que ese tramo informó. Un envío que no informó uso queda sin resolver con su reserva. Si la recuperación OAuth cambia de cuenta, cada intento registra el uso informado por su propia cuenta. Si un tramo no informa uso, el total de créditos del proveedor de ese intento se marca como incompleto. Un reintento del proveedor enviado mientras todavía se lee una respuesta, como el reintento de finalización de Kiro, se liquida con el uso que informó su propia respuesta, y el primer envío conserva su propia lectura. Un reintento cuya respuesta no informa uso de tokens propio queda sin resolver con su reserva, aunque el cliente y el registro de solicitudes muestren una estimación local para él. Un turno de Chat Completions en streaming que falla termina con un fragmento de error en lugar de un fragmento final. Si el cliente estableció `stream_options.include_usage`, justo antes de ese fragmento de error llega un fragmento con `choices` vacío que lleva el uso del turno fallido. El cuerpo de error de Chat sin streaming no tiene campo de uso.
 
@@ -417,6 +481,12 @@ Debido a que la ruta de ejecución interna está basada en Responses, un adaptad
 
 <a id="post-v1messages-and-count_tokens"></a>
 
+## `POST /v1/embeddings`
+
+`POST /v1/embeddings` atiende una solicitud de embeddings compatible con OpenAI para un `provider/model` explícito. El adaptador del proveedor debe ser `openai-chat`, y el id nativo debe ser una entrada exacta de `embeddingModels`. Un id de modelo sin proveedor, un id de combo, un proveedor desconocido o un modelo que no está en la lista responden `404` con `model_not_found` y no se envían aguas arriba. Un proveedor cuyo `authMode` es `oauth` o `forward` es rechazado. Los combos de embeddings quedan fuera de alcance, y la entrada de Link no expone esta ruta. El socket de loopback sin autenticación la sirve igual que `POST /v1/chat/completions`.
+
+La admisión coincide con Chat Completions: se aceptan el bearer de `Authorization` y `x-opencodex-api-key`, y se rechaza `x-api-key`. El alcance de modelos de una clave configurada se aplica al proveedor y al id nativo resueltos. El cuerpo JSON puede incluir `model`, `input`, `dimensions`, `encoding_format` (`float` o `base64`) y `user`. Cualquier otro campo se rechaza. `model` se sustituye por el id nativo antes del envío, y los valores de `Authorization`, `x-api-key` y `x-opencodex-api-key` del cliente no se reenvían. La credencial del proveedor se envía como `Authorization`. Un destino privado o de metadatos se rechaza salvo que `allowPrivateNetwork` esté activo, y no se envía nada. Un cuerpo JSON de éxito del proveedor se devuelve sin cambios. Cualquier otro estado aguas arriba, incluido un redirect, se convierte en un error fijo. No se hace eco del cuerpo, del texto de estado ni de `Location`. `prompt_tokens` y `total_tokens` del objeto `usage` aguas arriba se guardan en el registro de la solicitud como tokens de entrada y totales, con cero tokens de salida. El uso ausente no se estima y la solicitud no se reintenta.
+
 ## `POST /v1/messages` y `count_tokens`
 
 Estos puntos finales hablan el dialecto Anthropic Messages utilizado por Claude Code y clientes compatibles. La mayoría de las solicitudes se traducen a Responses, se enrutan normalmente, luego se traducen a Anthropic JSON o Anthropic SSE.
@@ -450,6 +520,8 @@ El encabezado de admisión dedicado nunca se reenvía. También se eliminan los 
 ```json
 { "input_tokens": 123 }
 ```
+
+En las rutas de OpenAI Responses, la estimación local cuenta el texto visible del razonamiento, pero no las firmas opacas ni los bloques de razonamiento oculto. La misma regla se aplica al recuento provisional de tokens de entrada en `message_start`. Si el flujo termina con un error antes de `message_delta`, es posible que el cliente solo reciba esa estimación y no el recuento del proveedor.
 
 Un ID de escritorio en forma de fecha no resuelto también puede ser un modelo nativo genuino que falta en el descubrimiento. Messages y count-tokens devuelven HTTP 503 con el error `desktop_model_mapping_unavailable` fijo cuando la evidencia disponible no puede resolver ese ID; esto no establece que el modelo no es válido. Los alias de hash heredados desconocidos todavía devuelven HTTP 400. Ninguno de los casos quita la fecha o vuelve a otra ruta. Los ID conocidos, las asignaciones registradas y las coincidencias exactas `modelMap` mantienen su comportamiento existente, incluidos los ID nativos reales reconocidos. Actualizar el descubrimiento del modelo o volver a aplicar el perfil del concentrador conectado antes de volver a intentarlo; reintentar solo no garantiza la resolución.
 

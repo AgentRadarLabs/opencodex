@@ -1,3 +1,5 @@
+import { currentTurnReplayState, turnReplayRefusal } from "../lib/turn-replay-gate";
+import { replayRefusalEvent, UPSTREAM_RESET_REPLAY_REFUSED_CODE } from "../lib/upstream-retry";
 // LOCAL PATCH (runturn-websearch): web-search sidecar loop for runTurn adapters.
 //
 // Upstream's runWithWebSearch (loop.ts) only drives the buildRequest/fetch/
@@ -35,6 +37,8 @@ import type { AuxiliaryModelSend } from "../lib/request-execution-budget";
 import { runXaiWebSearch } from "./xai-executor";
 import { runGeminiWebSearch } from "./gemini-executor";
 import { runExaWebSearch } from "./exa-executor";
+import { runKeyWebSearch } from "./key-search-executor";
+import { runOwnKeySearch } from "./own-key-search";
 import { formatWebSearchResults } from "./format-result";
 import { cloneProviderOpaqueToolCallMetadata } from "../responses/provider-opaque-metadata";
 import { redactSecretString } from "../lib/redact";
@@ -208,6 +212,12 @@ export async function* runTurnWebSearchLoop(
   deps: RunTurnWebSearchDeps,
 ): AsyncGenerator<AdapterEvent> {
   const { parsed, plan, abortSignal } = deps;
+  // Every later iteration, empty-completion retry and forced answer is another send of the turn:
+  // a sealed turn gets the fixed no-retry refusal instead (src/lib/turn-replay-gate.ts, #7148).
+  const turnReplay = currentTurnReplayState();
+  const dispatch = (iterParsed: OcxParsedRequest): AsyncIterable<AdapterEvent> => turnReplayRefusal(turnReplay) === undefined
+    ? deps.dispatch(iterParsed)
+    : (async function* () { yield replayRefusalEvent(UPSTREAM_RESET_REPLAY_REFUSED_CODE, true); })();
   const messages: OcxMessage[] = [...parsed.context.messages];
   const allTools = [...(parsed.context.tools ?? []), buildWebSearchTool()];
   const failedQueries = new Set<string>();
@@ -285,14 +295,23 @@ export async function* runTurnWebSearchLoop(
           return plan.geminiSidecar
             ? await runGeminiWebSearch(query, plan.geminiSidecar.providerName, plan.geminiSidecar.provider, plan.settings, signal)
             : { text: "", sources: [], error: "gemini backend selected without a resolved Antigravity provider" };
+        case "key":
+          return plan.keySearchSidecar
+            ? await runKeyWebSearch(query, plan.keySearchSidecar.provider, plan.settings, signal)
+            : { text: "", sources: [], error: "key backend selected without a resolved provider" };
         case "exa":
           return deps.exaApiKey
             ? await runExaWebSearch(query, deps.exaApiKey, plan.settings, signal)
             : { text: "", sources: [], error: "exa backend selected without an exaApiKey" };
-        default:
+        case "openai":
           return deps.forwardProvider
             ? await runWebSearch(query, plan.hostedTool, deps.forwardProvider, deps.forwardHeaders ?? new Headers(), plan.settings, signal, deps.recordSidecarOutcome, plan.forwardSidecar?.beforeDispatch)
             : { text: "", sources: [], error: "openai backend selected without a resolved forward sidecar" };
+        default: {
+          // A new backend id that is not handled above is a compile error here.
+          const unhandled: never = plan.backend;
+          return { text: "", sources: [], error: `unknown search backend ${String(unhandled)}` };
+        }
       }
     } catch (e) {
       return { text: "", sources: [], error: `sidecar failed: ${redactSecretString(e instanceof Error ? e.message : String(e))}` };
@@ -334,7 +353,11 @@ export async function* runTurnWebSearchLoop(
           yield { type: "web_search_call_end", id: call.id, queries: call.queries, status: "failed" };
           return;
         }
-        outcome = await executeQuery(query, abortSignal);
+        const search = () => executeQuery(query, abortSignal);
+        outcome = plan.ownKeyRow
+          ? await runOwnKeySearch(query, search, { row: plan.ownKeyRow, fallback: plan.fallback, headers: deps.forwardHeaders ?? new Headers(),
+            signal: abortSignal, dispatchSidecarSend: deps.dispatchSidecarSend })
+          : await search();
         if (abortSignal?.aborted) {
           // The client already saw this cell's begin — close it so the UI never
           // shows a "Searching the web" spinner that never resolves.
@@ -434,7 +457,7 @@ export async function* runTurnWebSearchLoop(
           firstEvents: source,
           continuation: () => {
             ordinaryEmptyRetries++;
-            return deps.dispatch(currentParsed);
+            return dispatch(currentParsed);
           },
         });
       }
@@ -521,7 +544,7 @@ export async function* runTurnWebSearchLoop(
               console.warn("[web-search-runturn] empty forced answer — retrying once without tools");
               yield { type: "heartbeat" };
               if (abortSignal?.aborted) { yield abortEvent(); return; }
-              source = deps.dispatch({
+              source = dispatch({
                 ...parsed,
                 options: { ...parsed.options, toolChoice: "none" as const },
                 context: {
@@ -576,7 +599,7 @@ export async function* runTurnWebSearchLoop(
         },
       };
       currentParsed = iterParsed;
-      source = deps.dispatch(iterParsed);
+      source = dispatch(iterParsed);
     }
 
     // Repeated over-budget calls terminate instead of leaving an unfinished stream.

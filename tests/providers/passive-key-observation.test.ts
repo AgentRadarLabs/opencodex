@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import * as wireModel from "../../src/providers/quota/passive-wire-model";
 import { routedProviderConfig } from "../../src/providers/routed-config";
+import { retainReplayRefusal } from "../../src/lib/upstream-retry";
 import { markPassiveKeyTransparent } from "../../src/lib/passive-key-fetch-proof";
 import * as observations from "../../src/providers/passive-key-observation";
 const { getPassiveKeyLimits, listPassiveKeyLimits, passiveKeyPhysicalFetch } = observations;
@@ -20,6 +21,8 @@ import { providerKeychainEntry } from "../../src/providers/api-key-resolve";
 import { MistralBudgetPacer, resolveMistralTransport } from "../../src/providers/mistral-transport";
 import { getConfigDir } from "../../src/config/paths";
 import { createHash } from "node:crypto";
+import { sendWithConnectionPolicy } from "../../src/server/responses/fetch-helpers";
+import { bindUpstreamRequestCompressionConfig } from "../../src/server/responses/request-compression";
 
 const quotaId = (name: string, id: string) => createHash("sha256").update(JSON.stringify([getConfigDir(), name, id])).digest("hex");
 
@@ -30,6 +33,23 @@ function fixture(name: string): OcxConfig {
 const init = { method: "POST", headers: { authorization: "Bearer synthetic-key" }, body: JSON.stringify({ model: "model" }) };
 const response = () => new Response(null, { headers: { "x-ratelimit-limit-requests": "100", "x-ratelimit-remaining-requests": "5" } });
 const trusted = (fetcher: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>) => markPassiveKeyTransparent(fetcher as typeof globalThis.fetch);
+
+test.each(["synthetic", "wire refusal code", "ordinary quota"])("passive quota respects source provenance: %s", async source => {
+  const name = `quota-provenance-${source}`, config = fixture(name), provider = config.providers[name]!;
+  const code = source === "ordinary quota" ? "rate_limit_exceeded" : "upstream_response_refused";
+  const base = trusted(async () => {
+    const response = Response.json({ error: { type: "upstream_error", code } }, { status: 429,
+      headers: { "x-should-retry": "false", "x-ratelimit-limit-requests": "100", "x-ratelimit-remaining-requests": "0" } });
+    return source === "synthetic" ? retainReplayRefusal(response) : response;
+  });
+  try {
+    await passiveKeyPhysicalFetch(base, config, name, routedProviderConfig(name, provider))(
+      "https://api.groq.com/openai/v1/chat/completions", init);
+    const limits = getPassiveKeyLimits(config, name, "model");
+    if (source === "synthetic") expect(limits).toEqual([]);
+    else expect(limits).toEqual(expect.arrayContaining([expect.objectContaining({ dimension: "requests", limit: 100, remaining: 0 })]));
+  } finally { observations.clearPassiveKeyLimits(name); }
+});
 
 test("Mistral pacing does not make an opaque executor trusted for passive limits", async () => {
   const name = "opaque-mistral", config = fixture(name), provider = config.providers[name]!;
@@ -515,6 +535,44 @@ test("ineligible destinations and credentials never invoke the wire model parser
       { dimension: "requests", window: "day", remaining: 5 }, { dimension: "tokens", window: "minute" },
     ]);
   } finally { parser.mockRestore(); observations.clearPassiveKeyLimits("parser-gate"); }
+});
+
+test("AGE-6145: a gzip-compressed Anthropic send still gives the passive observation its model", async () => {
+  const name = "anthropic-gzip";
+  const config: OcxConfig = { port: 0, defaultProvider: name, providers: { [name]: { adapter: "anthropic", authMode: "key",
+    baseUrl: "https://api.anthropic.com", apiKey: "synthetic-key", models: ["model"] } } };
+  let sent: RequestInit | undefined;
+  const send = passiveKeyPhysicalFetch(trusted(async (_input, request) => { sent = request; return response(); }), config, name, routedProviderConfig(name, config.providers[name]!));
+  const parser = spyOn(wireModel, "extractPassiveWireModel");
+  bindUpstreamRequestCompressionConfig({ anthropicRequestCompression: "gzip" });
+  try {
+    const body = JSON.stringify({ model: "model", messages: [{ role: "user", content: "x".repeat(4096) }] });
+    await sendWithConnectionPolicy(send, "https://api.anthropic.com/v1/messages", { method: "POST", headers: { "x-api-key": "synthetic-key" }, body });
+    expect(new Headers(sent?.headers).get("content-encoding")).toBe("gzip");
+    expect(typeof sent?.body).not.toBe("string");
+    expect(parser).toHaveBeenCalledTimes(1);
+    expect(parser.mock.calls[0]![0]).toBe(body);
+    expect(parser.mock.results[0]!.value).toBe("model");
+  } finally { parser.mockRestore(); bindUpstreamRequestCompressionConfig(null); observations.clearPassiveKeyLimits(name); }
+});
+
+test("AGE-8743: a zstd-compressed Anthropic send still gives the passive observation its model", async () => {
+  const name = "anthropic-zstd";
+  const config: OcxConfig = { port: 0, defaultProvider: name, providers: { [name]: { adapter: "anthropic", authMode: "key",
+    baseUrl: "https://api.anthropic.com", apiKey: "synthetic-key", models: ["model"] } } };
+  let sent: RequestInit | undefined;
+  const send = passiveKeyPhysicalFetch(trusted(async (_input, request) => { sent = request; return response(); }), config, name, routedProviderConfig(name, config.providers[name]!));
+  const parser = spyOn(wireModel, "extractPassiveWireModel");
+  bindUpstreamRequestCompressionConfig({ anthropicRequestCompression: "zstd" });
+  try {
+    const body = JSON.stringify({ model: "model", messages: [{ role: "user", content: "x".repeat(4096) }] });
+    await sendWithConnectionPolicy(send, "https://api.anthropic.com/v1/messages", { method: "POST", headers: { "x-api-key": "synthetic-key" }, body });
+    expect(new Headers(sent?.headers).get("content-encoding")).toBe("zstd");
+    expect(typeof sent?.body).not.toBe("string");
+    expect(parser).toHaveBeenCalledTimes(1);
+    expect(parser.mock.calls[0]![0]).toBe(body);
+    expect(parser.mock.results[0]!.value).toBe("model");
+  } finally { parser.mockRestore(); bindUpstreamRequestCompressionConfig(null); observations.clearPassiveKeyLimits(name); }
 });
 
 test("a same-origin non-inference target cannot publish passive limits", async () => {

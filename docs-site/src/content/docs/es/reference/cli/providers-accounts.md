@@ -5,6 +5,71 @@ description: "Comandos de configuración, credenciales, cuota y catálogo de pro
 
 Estos comandos configuran proveedores ascendentes, autentican cuentas, administran grupos de credenciales y controlan el catálogo de modelos expuesto a Codex.
 
+<a id="deferred-text-work-with-openai-batch"></a>
+
+## Procesamiento diferido de texto con OpenAI Batch
+
+`ocx batch submit` envía solicitudes de texto independientes a la API asíncrona Batch de OpenAI con la clave activa del proveedor oficial `openai-apikey`. El coste se factura al proyecto de la API, no a la suscripción de ChatGPT. Batch está desactivado de forma predeterminada. Para activarlo, añade esto a `config.json`:
+
+```json
+{ "openaiBatch": { "enabled": true } }
+```
+
+Elige un modelo nativo [compatible con Batch](https://platform.openai.com/docs/guides/batch). Empieza por la vista previa, que no necesita configuración, clave ni red:
+
+```sh
+ocx batch submit --model gpt-4.1-mini --prompt "Summarize in three lines" --file one.txt --file two.txt --dry-run
+```
+
+La vista previa muestra los nombres y el número de solicitudes sin subir archivos. El envío es una acción de pago que ejecutas tú: quita `--dry-run` en tu propia terminal y el comando envía una sola vez y devuelve un identificador `batch_…`. Rechaza los envíos iniciados por un agente de programación o un ejecutor de CI, así que Codex puede preparar la vista previa y leer resultados, pero no gastar el crédito. Sin archivos se envía una sola instrucción. Cada archivo de texto UTF-8 indicado se procesa por separado: se envían su contenido, el nombre abreviado y la instrucción común. No se incluyen el historial del chat ni el directorio. OpenAI dispone de 24 horas para procesar el lote; si caduca, puede haber resultados parciales. Después del envío puedes cerrar Codex o apagar el equipo. El lote no ejecuta herramientas interactivas ni turnos de seguimiento.
+
+Si el texto de la instrucción empieza literalmente por `--`, usa la forma `--prompt=TEXT`:
+
+```sh
+ocx batch submit --model gpt-4.1-mini --prompt="-- Summarize in three lines" --file one.txt --dry-run
+```
+
+Sin `--dry-run`, comprueba el modelo, el número de solicitudes, el tamaño en bytes y el resumen SHA-256 en la terminal. Elige **Yes** para cobrar el trabajo al proyecto de la clave de API activa. La opción predeterminada es **No**. La entrada estándar y la salida de error deben ser terminales incluso con `--json`. Puedes redirigir la salida estándar para guardar el resultado JSON. Para especificar el proyecto, usa `batch review` y `batch approve`.
+
+Conserva la salida del envío: incluye el identificador del lote, su estado y el identificador del archivo de entrada. Añade `--json > batch-receipt.json` para guardar un comprobante JSON con `job.id` y `job.input_file_id`.
+
+Cada entrada enviada aparece en el registro de uso de OpenCodex como una solicitud `ocx-batch` de `openai-apikey` con uso no informado. OpenAI solo informa de los tokens cuando el lote termina, así que consulta el coste final en la página de uso del proyecto de la API.
+
+Los comandos que contactan con OpenAI se conectan directamente a `api.openai.com`. Si a ese host se le aplica un proxy del proveedor, el `proxy` global o una variable `HTTPS_PROXY`/`ALL_PROXY`, esos comandos se rechazan antes de leer la clave. Para permitir la conexión directa, configura el `proxy` del proveedor `openai-apikey` como `"direct"` o añade `api.openai.com` a `noProxy`.
+
+<a id="review-and-approve-an-existing-jsonl-file"></a>
+
+### Revisar y aprobar un archivo JSONL existente
+
+Usa un archivo regular JSONL en UTF-8 de hasta 16 MiB con una solicitud de Responses de solo texto por línea, sin marca de orden de bytes y con un salto de línea final (LF). El archivo admite hasta 500 solicitudes.
+
+- Cada línea debe contener exactamente `custom_id`, `method` (la cadena `"POST"`), `url` (la cadena `"/v1/responses"`) y `body` (un objeto).
+- Cada `custom_id` debe ser único en el archivo y ajustarse a `/^item-\d{4}(?:-[\p{L}\p{N}._-]{1,20})?$/u`. Escribe `item-` seguido de cuatro dígitos ASCII y, opcionalmente, un guion y entre 1 y 20 letras o números Unicode, puntos, guiones bajos o guiones.
+- Cada `body` debe incluir `model` (el mismo modelo nativo compatible con Batch en todas las líneas), `input` (una cadena de hasta 2 MiB en UTF-8 con algún carácter distinto de un espacio en blanco) y `store` (el booleano `false`). El único campo opcional es `instructions`, una cadena de hasta 64 KiB en UTF-8. Se rechazan las propiedades JSON duplicadas.
+
+Por ejemplo, `requests.jsonl` puede contener esta línea:
+
+```jsonl
+{"custom_id":"item-0001","method":"POST","url":"/v1/responses","body":{"model":"gpt-4.1-mini","input":"Summarize this note: The library will open at noon on Friday.","store":false}}
+```
+
+Sustituye `PROJECT` por el identificador de tu proyecto de API de OpenAI. Guarda el comprobante de revisión sin conexión y comprueba el modelo, los identificadores, el número de solicitudes y el proyecto. El comprobante vincula los bytes exactos del archivo mediante SHA-256 y registra el endpoint `/v1/responses` y el plazo de 24 horas. Usa Bash o PowerShell 7.4 o posterior para redirigir el comprobante como se muestra abajo.
+
+```sh
+ocx batch review --input requests.jsonl --project PROJECT --json > review.json
+ocx batch approve --input requests.jsonl --receipt review.json --project PROJECT --dry-run --json
+```
+
+Ambos comandos funcionan sin configuración, credenciales ni red. Si otra herramienta te entregó el JSONL sin un comprobante para tu proyecto, revisa el archivo con `ocx batch review` para crear ese comprobante.
+
+Cuando un agente prepare el trabajo, conserva la clave del proyecto en una cuenta del sistema operativo o un entorno separado bajo control del operador. Para aprobar el envío de pago, activa Batch y selecciona la clave del proyecto como clave activa del proveedor oficial local `openai-apikey`. Ejecuta `approve` sin `--dry-run` en tu propia terminal con el mismo `--project` que figura en el comprobante. Comprueba el proyecto y los detalles de la revisión que se muestran y elige Yes para enviar. Si pulsas Enter con la opción inicial No, el envío se cancela. Mantén la entrada estándar y la salida de error conectadas a la terminal. Puedes redirigir la salida estándar con `--json > batch-receipt.json` para guardar los identificadores del lote y del archivo de entrada.
+
+Después de confirmar, el comando vuelve a comprobar ambos archivos e incluye el identificador del proyecto en el encabezado `OpenAI-Project` tanto al cargar el archivo como al crear el lote. Si cancelas o los datos no coinciden, no se envía ninguna solicitud.
+
+Más tarde usa `ocx batch status BATCH_ID --project PROJECT` u `ocx batch results BATCH_ID --project PROJECT --json` en el mismo proyecto de la API. Los resultados, incluidos los errores, se asocian con cada identificador de entrada. `ocx batch list --project PROJECT` muestra los lotes de OpenCodex de ese proyecto. Añade `--after BATCH_ID` para leer la página siguiente. La opción de proyecto es opcional para estas consultas. Los archivos del lote están sujetos a la política de conservación del proyecto.
+
+Puedes reutilizar el comprobante de revisión sin conexión en otro comando `approve` que confirmes explícitamente. Cada comando confirmado intenta crear el lote como máximo una vez, así que comprueba si el intento anterior creó un lote antes de reintentar. Si un error proporciona un `input_file_id`, compara ese identificador con `ocx batch list --project PROJECT` antes de considerar otro envío. Si perdiste el comprobante de envío y no conservas ni el identificador del lote ni el del archivo de entrada, consulta los posibles identificadores con `status` y `results` y compara sus detalles y resultados con la tarea original. Si la coincidencia sigue siendo incierta, no vuelvas a enviar el mismo trabajo.
+
 Los errores de argumento sobrante de `account list`, `account current`, perfiles principales nativos y comandos de proveedor redactan valores de opciones de credenciales, incluidos `--code`, `--token`, `--api-key`, `--key`, `--secret`, `--password` y `--admin-token`, en ambos formularios `--option value` y `--option=value`. El registro de proveedores locales utiliza `ocx provider add <name> --api-key <key>`; se rechaza un `--api-key=<key>` en línea con su valor editado. `ocx provider edit` no acepta `--api-key`.
 
 <a id="providers"></a>
@@ -278,7 +343,7 @@ ocx account pool openai --json
 ocx account pool anthropic --json
 ```
 
-Estas son las lecturas de gestión en vivo. La respuesta incluye `provider`, `kind`, `supported`, la política almacenada nullable, `enabledEffective` y opcional `inert`. Sólo los campos nombrados por `supported` se pueden escribir; nulo no es falso, y una política inerte no es agrupación activa. Los umbrales cero y `enabled:false` son independientes. Utilice `--enabled on|off`, `--threshold 0..100`, `--strategy`, `--sticky 1..100` y `--quota-window` solo donde sea compatible. OpenAI no admite escrituras de agrupación/ventana habilitadas; `reset-first` es para OpenAI y grupos OAuth genéricos (nunca Anthropic), `reset-near-weighted` solo para los grupos de Codex y Anthropic, `least-loaded` solo para Kiro, y las ventanas de Anthropic son `five-hour`, `weekly`, `max-utilization`. Los campos omitidos permanecen sin cambios. Los campos de lectura DTO como rutas, concurrencia por cuenta o Anthropic `nativeMessages` no implican un setter en este comando; use solo las opciones CLI enumeradas. Un guardado que devuelve `warning: "config_bookkeeping_failed"` se persistió, pero necesita una lectura nueva para confirmar el estado en vivo.
+Estas son las lecturas de gestión en vivo. La respuesta incluye `provider`, `kind`, `supported`, la política almacenada nullable, `enabledEffective` y opcional `inert`. Sólo los campos nombrados por `supported` se pueden escribir; nulo no es falso, y una política inerte no es agrupación activa. Los umbrales cero y `enabled:false` son independientes. Utilice `--enabled on|off`, `--threshold 0..100`, `--strategy`, `--sticky 1..100` y `--quota-window` solo donde sea compatible. OpenAI no admite escrituras de agrupación/ventana habilitadas; `reset-first` es para OpenAI y grupos OAuth genéricos (nunca Anthropic), `reset-near-weighted` solo para los grupos de Codex y Anthropic, `preserve-long-quota` solo para Codex, `least-loaded` solo para Kiro, y las ventanas de Anthropic son `five-hour`, `weekly`, `max-utilization`. Los campos omitidos permanecen sin cambios. Los campos de lectura DTO como rutas, concurrencia por cuenta o Anthropic `nativeMessages` no implican un setter en este comando; use solo las opciones CLI enumeradas. Un guardado que devuelve `warning: "config_bookkeeping_failed"` se persistió, pero necesita una lectura nueva para confirmar el estado en vivo.
 
 Para activar la [rotación ponderada por la próxima renovación](/es/reference/configuration/providers/#reset-near-weighted), ejecuta `ocx account pool openai --strategy reset-near-weighted` o `ocx account pool anthropic --strategy reset-near-weighted`.
 
@@ -319,7 +384,7 @@ ocx account use-remaining openai main status --json
 ocx account use-remaining openai main off
 ```
 
-Reemplace `main` con un ID o alias de cuenta de grupo único para orientar una cuenta agregada. Al habilitar esto, se desactiva el cambio de uso proactivo para esa cuenta. Para el inicio de sesión principal, también mueve ambos umbrales efectivos de bloqueo duro al 100%, por lo que una lectura del 95% aún puede admitir una solicitud. La preferencia persiste en los reinicios hasta que se desactiva; la configuración del umbral original permanece almacenada y se reanuda la aplicación cuando está desactivada. No selecciona una cuenta en sí ni anula la programación de round-robin, la pausa manual / automática, las verificaciones de derechos, la reautenticación o los tiempos de reutilización ascendentes. El permiso de crédito pagado sigue siendo una configuración separada; habilitar esto nunca opta por una cuenta en créditos o canjea una subvención de restablecimiento. La cerradura rígida principal por defecto todavía se niega al 100%.
+Reemplace `main` con un ID o alias de cuenta de grupo único para orientar una cuenta agregada. Al habilitar esto, se desactiva el cambio de uso proactivo para esa cuenta. Para el inicio de sesión principal, también evita el bloqueo de la cuenta principal, incluso al 100%. La preferencia persiste en los reinicios hasta que se desactiva; la configuración del umbral original permanece almacenada y se reanuda la aplicación cuando está desactivada. No selecciona una cuenta en sí ni anula la programación de round-robin, la pausa manual / automática, las verificaciones de derechos, la reautenticación o los tiempos de reutilización ascendentes. El permiso de crédito pagado sigue siendo una configuración separada; habilitar esto nunca opta por una cuenta en créditos o canjea una subvención de restablecimiento. Al 100%, Codex Desktop desactiva Enviar para todos los modelos.
 
 `GET /api/codex-auth/accounts/use-remaining?id=<account-id>` lee la política en vivo. `PUT /api/codex-auth/accounts/use-remaining` acepta `{ id, useRemainingQuota: boolean }`. Ambos requieren la autenticación de gestión existente. Este control está expuesto actualmente a través de los CLI y API.
 
@@ -329,15 +394,15 @@ Reemplace `main` con un ID o alias de cuenta de grupo único para orientar una c
 
 En **Codex ajustes → Multi-auth → Ajustes avanzados**, **Bloquear cuenta principal** está activado por defecto junto a Ultra Fast. Apagarlo se aplica inmediatamente; volver a encenderlo primero muestra las consecuencias, y la cancelación no cambia la configuración. La tarjeta de la cuenta principal muestra la supervisión, el uso desconocido o un bloque de directiva actual incluso cuando se cierra la configuración avanzada.
 
-El valor predeterminado sigue a lo que hace una cuenta principal drenada en Codex Desktop: una vez que la ventana de la cuenta ChatGPT informa **0%** restante, Desktop deshabilita su botón de envío y la cuenta deja de aceptar turnos hasta que la ventana se restablece. Mantener el tráfico propio de ocx por debajo de ese punto mantiene la cuenta utilizable ([#5694](https://github.com/lidge-jun/opencodex/issues/5694)). El coste es Luna Reserve: mientras el bloque esté vigente, Reserve en esa cuenta principal no podrá activarse. Para que la cuenta principal se agote y se entregue a Reserve, apague el interruptor.
-
-El **Ventana de 5h y la ventana semanal cada bloque por su cuenta**: la ventana de 5h alcanza el 90% o la ventana semanal alcanza el 98% de bloques de inmediato, incluso cuando el otro todavía tiene espacio para la cabeza. Las cuentas solo mensuales usan su ventana mensual. El bloque se libera automáticamente, con el interruptor todavía encendido, una vez que cada ventana de bloqueo informa una nueva lectura por debajo de su umbral (un 0% de recuentos de reinicio); la siguiente observación en el umbral bloquea nuevamente. Configure `codexMainAccountHardLockThresholds` en `config.json` con los porcentajes opcionales `short` y `long`, por ejemplo `{ "short": 90, "long": 98 }`. Ambos deben ser números enteros de 80 a 100, y `short` no debe exceder `long`; campos omitidos utilizan los valores predeterminados. La configuración API acepta el mismo objeto y devuelve los valores efectivos en `mainAccountHardLock.thresholds`.
+El valor predeterminado sigue a lo que hace una cuenta principal drenada en Codex Desktop: una vez que la ventana de la cuenta ChatGPT informa **0%** restante, Desktop deshabilita su botón de envío y la cuenta deja de aceptar turnos hasta que la ventana se restablece. El bloqueo puede reducir el tráfico propio de ocx antes de ese punto ([#5694](https://github.com/lidge-jun/opencodex/issues/5694)). El coste es Luna Reserve: mientras el bloque esté vigente, Reserve en esa cuenta principal no podrá activarse. Para que la cuenta principal se agote y se entregue a Reserve, apague el interruptor.
 
 **Mientras que el bloqueo bloquea, las solicitudes pueden recaer en otro modelo en lugar de fallar.** La fila **Retroceso mientras está bloqueado** se encuentra al lado del interruptor de protección y funciona como la fila de llamada a la sombra: elegir un modelo, por ejemplo `deepseek/deepseek-chat`, enciende la redirección inmediatamente, se le aplica el esfuerzo de pensamiento opcional y el interruptor pausa la redirección sin olvidar el modelo. Mientras que el bloque está en vigor y no Codex cuenta puede servir a una solicitud de un modelo nativo Codex, esa solicitud se encamina al modelo de reserva (con el esfuerzo configurado) en lugar de ser rechazada. Una cuenta Pool utilizable todavía sirve la solicitud primero; selectores calificados por el proveedor, combos, filas calificadas por la cuenta y Luna Reserve mantienen sus propios destinos; y se ignora una reserva que nombra un modelo Codex nativo, porque el reencaminamiento gpt-? solo volvería a ingresar el mismo rechazo. La cerradura en sí no cambia: se suelta por sí misma como antes, y el desvío termina con ella. Configurar `codexMainAccountHardLockFallback` en `config.json` como `{ "model": "deepseek/deepseek-chat", "reasoningEffort": "low" }`; `enabled: false` pausa el desvío mientras mantiene el modelo. Una sección ausente, un modelo omitido o una sección mal formada significa que las solicitudes son rechazadas como de costumbre; `reasoningEffort` debe ser un esfuerzo declarado. La configuración API acepta el mismo objeto, rechaza escrituras inválidas antes de la mutación y `null` borra la sección.
 
+**Las sesiones enrutadas siguen funcionando mientras el bloqueo está activo.** Si cambias una conversación a un modelo enrutado (Claude, Gemini o cualquier modelo de un proveedor no nativo) mientras el bloqueo está en vigor, Codex puede seguir enviando una compactación con el modelo nativo anterior, o una compactación que `compactionRouting` envía a un modelo nativo. OpenCodex envía esa compactación al modelo enrutado de la conversación en lugar de rechazarla, siempre que un turno anterior del mismo hilo de conversación, desde el mismo cliente, se haya enrutado. Una conversación cuyo último turno enviaste a un modelo nativo mantiene el rechazo del bloqueo. La primera compactación justo después de cambiar desde un modelo nativo, antes de cualquier turno enrutado, se rechaza; las versiones actuales de Codex la reintentan con el modelo recién seleccionado.
+
 El panel de control y el `ocx status` muestran **posible uso fuera del opencodex** cuando las lecturas nuevas aumentan en al menos un punto en el mismo episodio de reinicio sin actividad reciente de la cuenta principal a través de este proxy. Esta es una observación de asesoramiento, no una prueba: un giro de larga duración también puede causarlo. La cerradura no puede evitar el agotamiento del tráfico exterior. El aviso de proceso local borra los cambios de identidad o de restablecimiento y caduca después de seis horas o en el restablecimiento observado, lo que ocurra primero. `ocx status --json` expone el estado, los umbrales efectivos, el tipo de ventana de bloqueo y la advertencia opcional `externalUsage` bajo `mainAccountHardLock` cuando hay evidencia de gestión en vivo disponible.
 
-Una lectura ilegible de 5h no puede ocultar un bloque semanal. El uso desconocido no fabrica un cero, y una lectura faltante no borra una tupla de bloqueo ya medida. Un tiempo de reinicio predicho solo no lo desbloquea. Mientras está bloqueado, la recuperación comprueba los metadatos de uso propio en un horario limitado de 5/10/20/40/60 minutos, por lo que se observa un restablecimiento canjeado fuera de opencodex antes del restablecimiento previsto; el primer cheque espera cinco minutos, los cheques permanecen al menos cinco minutos de diferencia y el siguiente cheque se introduce al último restablecimiento de bloqueo conocido. Un principal en pausa o requerido para la re-autenticación no recibe ninguna comprobación antes de su reset predicho. Un `Retry-After` más largo también retrasa la preparación de perfiles y tokens. Solo el uso nuevo y válido o la evidencia autorizada de ausencia de ventana pueden levantar el bloqueo. En el modo Pool, una cuota `--refresh` evita la frescura de la memoria caché, pero aún honra el ritmo de lectura fallida; una lectura diferida no hace ningún nuevo intento de diagnóstico. Otros límites de pausa, reautenticación y aguas arriba permanecen independientes.
+Una lectura ilegible de 5h no puede ocultar un bloque semanal. El uso desconocido no fabrica un cero, y una lectura faltante no borra una tupla de bloqueo ya medida. Al pasar el reinicio conocido de una ventana, esta deja de bloquear y solicita una lectura nueva. Mientras está bloqueado, la recuperación comprueba los metadatos de uso propio en un horario limitado de 5/10/20/40/60 minutos, por lo que se observa un restablecimiento canjeado fuera de opencodex antes del restablecimiento previsto; el primer cheque espera cinco minutos, los cheques permanecen al menos cinco minutos de diferencia y el siguiente cheque se introduce al último restablecimiento de bloqueo conocido. Un principal en pausa o requerido para la re-autenticación no recibe ninguna comprobación antes de su reset predicho. Un `Retry-After` más largo también retrasa la preparación de perfiles y tokens. El uso nuevo válido o la evidencia autorizada de ausencia de ventana también pueden levantar el bloqueo. En el modo Pool, una cuota `--refresh` evita la frescura de la memoria caché, pero aún honra el ritmo de lectura fallida; una lectura diferida no hace ningún nuevo intento de diagnóstico. Otros límites de pausa, reautenticación y aguas arriba permanecen independientes.
 
 Antes de rechazar una solicitud, si el uso que sostiene el bloqueo se midió por última vez hace más de 60 segundos, OpenCodex puede volver a leer el uso una vez. Si esa lectura nueva ya no bloquea según los umbrales configurados, por ejemplo después de que un restablecimiento canjeado fuera de OpenCodex despejara todas las ventanas bloqueantes, la solicitud se resuelve de nuevo; una lectura que sigue bloqueando, o una lectura fallida o aplazada, mantiene el rechazo. Las solicitudes rechazadas a la vez comparten esa lectura, la cuenta principal recibe como máximo una lectura así por minuto, y el ritmo de lecturas fallidas, una cuenta principal en pausa o pendiente de reautenticación y el mantenimiento del perfil nativo la omiten. Una solicitud que se autentica con el propio inicio de sesión principal usa su propia credencial para esa lectura y nunca la almacenada.
 
@@ -363,7 +428,7 @@ Habilite Reserve con `ocx system settings --reserve on` (o `"codexReserveEnabled
 
 Las versiones anteriores habilitaban Reserve mediante el interruptor sin autenticación. Una instalación existente conserva lo que tenía: Reserve sigue el valor sin autenticación hasta que una siembra única lo copia en `codexReserveEnabled` y registra `codexReserveMigration`. El primer inicio con esta versión registra la siembra. Después, los dos ajustes son independientes, y eliminar `codexReserveEnabled` desactiva Reserve en lugar de volver a seguir el modo sin autenticación. Habilitar el ajuste no concede ningún derecho; las comprobaciones siguientes deciden cada solicitud.
 
-Cada solicitud de compatibilidad comprueba una autorización de servidor vinculada a credenciales, almacenada en caché durante un máximo de 60 segundos. OpenCodex envía el encabezado de capacidad de reserva en una lectura de uso de cuenta principal propia y requiere que el uso ordinario no esté permitido, la bandera de Reserva Luna y exactamente un cubo de reserva permitido. La evidencia faltante, denegada, rancia o no coincidente rechaza la solicitud; no cambia de cuentas ni usa silenciosamente la Luna ordinaria. El uso pasivo puede revocar la autorización, pero no puede crearla. El tiempo de reutilización global, la pausa, la reautenticación y el bloqueo de la cuenta principal aún se aplican. Apague el bloqueo duro si desea usar Reserve en una cuenta principal agotada; al hacerlo, no otorga derecho al servidor. Esta ruta de compatibilidad admite solicitudes de conversación y compactación, no se reserva como un ayudante de visión o búsqueda web o un modelo de relé de búsqueda independiente. Elija otro modelo para esos ayudantes.
+Cada solicitud de compatibilidad comprueba una autorización de servidor vinculada a credenciales, almacenada en caché durante un máximo de 60 segundos. OpenCodex envía el encabezado de capacidad de reserva en una lectura de uso de cuenta principal propia y requiere que el uso ordinario no esté permitido, la bandera de Reserva Luna y exactamente un cubo de reserva permitido. La evidencia faltante, denegada, rancia o no coincidente rechaza la solicitud; no cambia de cuentas ni usa silenciosamente la Luna ordinaria. El uso pasivo puede revocar la autorización, pero no puede crearla. El tiempo de reutilización global, la pausa, la reautenticación y el bloqueo de la cuenta principal aún se aplican, sujetos a las excepciones descritas. Cambiar el bloqueo no otorga derecho al servidor. Esta ruta de compatibilidad admite solicitudes de conversación y compactación, no se reserva como un ayudante de visión o búsqueda web o un modelo de relé de búsqueda independiente. Elija otro modelo para esos ayudantes.
 
 El selector prefiere los metadatos de reserva reales. Cuando no se ha observado ninguno, utiliza una adaptación de metadatos de Luna explícitamente marcada, siguiendo el mapeo preestablecido de Reserva o Luna de Desktop. Una entrada visible no es prueba de disponibilidad. Se verificaron las rutas de origen del escritorio y las rutas respaldadas por accesorios; no se usó una cuenta activa de reserva en vivo para validar esta ruta de compatibilidad.
 
@@ -387,14 +452,14 @@ resume <provider> <id|alias|main>  Return a paused account to automatic selectio
 pause-exhausted <provider>  Pause every account whose quota is spent.
 clear-cooldown <openai|anthropic> <id|alias|main>  Drop a cooldown the proxy set after an upstream failure.
 reset-affinity <anthropic|anthropic2> [--json]  Confirm all session bindings are cleared, even with no accounts; selection and pause state stay unchanged. Run on the Home; a Remote Link Child names the Home and sends no request.
-strategy <provider> [<quota|round-robin|fill-first|reset-near-weighted|least-loaded|reset-first>]  Pool placement strategy; least-loaded is Kiro-only.
+strategy <provider> [<quota|round-robin|fill-first|reset-near-weighted|least-loaded|reset-first|preserve-long-quota>]  Pool placement strategy; least-loaded is Kiro-only.
 sticky <provider> [<1-100>]  Requests a bound thread keeps on one account; omit the value to read it.
 priority <provider> <id|alias|main> [first|earlier|normal|later|last|-100..100|reset]  Selection order; omit the value to read it.
 remove <provider> <id|alias|main> --yes  Remove a stored account or key after an existence check.
 add-key <provider> [--label <label>]  Add a key read only from piped stdin.
 login/reauth/code/cancel  Run browser or manual-code auth from a headless shell.
-reset-credits <id|main> [--consume --yes]  Inspect or consume Codex reset credits.
-grok-reset-coupons [<id>] [--consume --yes] [--token-id <token-id>] [--operation-id <uuid>]  Inspect or redeem Grok reset coupons.
+reset-credits <id|main> [--confirm-account] [--json]  Inspect Codex reset credits.
+grok-reset-coupons [<id>] [--json]  Inspect Grok reset coupons.
 import <provider> --format <format> (--file <path>|--stdin)  Import credentials from a named external format.
 import-orca --source <dir> --registry <file> [--apply]  Preview or apply imports from Orca-managed Codex homes.
 main <doctor|list|register|add|reauth|switch|recover>  Manage the Codex App login the pool calls 'main'.
@@ -608,7 +673,7 @@ Para **Nunca use esta identidad a través del grupo.**, use `ocx account pause o
 
 ### `ocx account priority <provider> <account-id|alias|main> [<-100..100|first|earlier|normal|later|last|reset>] [--json]`
 
-Lee o establece el orden de selección de una cuenta del grupo Codex: **un valor más alto se usa antes**, el predeterminado es `0` y el rango va de `-100` a `100`. Solo se ordena el grupo Codex `openai`, por lo que otros proveedores salen con 1. `main` apunta al inicio de sesión de Codex Desktop, que se ordena como cualquier otra cuenta del grupo. `ocx account priority openai main last` solo baja esa entrada; use `preserve-signed-in` (arriba) para reservar también sus entradas ordinarias correspondientes del grupo.
+Lee o establece el orden de selección de una cuenta del grupo Codex: **un valor más alto se usa antes**, el predeterminado es `0` y el rango va de `-100` a `100`. Se ordenan el grupo Codex `openai` y los grupos OAuth de Anthropic (`anthropic`, `anthropic2`); otros proveedores salen con 1. Los párrafos siguientes describen el grupo Codex. En un grupo de Anthropic el comando acepta un id de cuenta o un alias, y, mientras el grupo está activado, el orden se aplica a las sesiones nuevas y a la recuperación: una sesión ya vinculada a una cuenta, una selección manual y una ruta de modelo estricta no se ven afectadas, y no se libera ningún pin. `main` apunta al inicio de sesión de Codex Desktop, que se ordena como cualquier otra cuenta del grupo. `ocx account priority openai main last` solo baja esa entrada; use `preserve-signed-in` (arriba) para reservar también sus entradas ordinarias correspondientes del grupo.
 
 Las palabras preestablecidas representan números enteros pequeños: `first` es `+2`, `earlier` es `+1`, `normal` es `0`, `later` es `-1` y `last` es `-2`. `reset` devuelve la cuenta al valor predeterminado y elimina su entrada almacenada. **Omitir el valor leído** el orden actual en lugar de escribir uno.
 
@@ -674,33 +739,28 @@ security find-generic-password -w openrouter | ocx account add-key openrouter --
 
 `--json` devuelve `{ ok: true, id: string | null, label?: string }` y nunca incluye la clave.
 
-### `ocx account reset-credits <id|main> [--consume --yes]`
+### `ocx account reset-credits <id|main> [--confirm-account] [--json]`
 
-Inspeccione los créditos de reinicio Codex para una cuenta. Consumir un crédito es destructivo y requiere `--consume` y `--yes`.
+Consulta los créditos de reinicio de Codex. Puedes consultar el inventario con un token de administrador. Las opciones antiguas `--consume --yes` no autorizan el canje.
 
-Después de un `reset` confirmado, el nuevo uso puede recuperar el tiempo de reutilización derivado del restablecimiento compartido elegible existente de la misma cuenta. Las cuentas en pausa, las cuentas que necesitan reautenticación y los tiempos de reutilización propiedad de una sonda en curso quedan excluidos de esta recuperación. Una actualización de uso fallida u ocupada tras el consumo confirmado no requiere otro crédito: vuelva a comprobar el uso en lugar de repetir `--consume`. El éxito del consumo no garantiza la capacidad de rotación; consulte el [contrato de recuperación de la API de gestión](/es/reference/management-api/#codex-authentication-delegation) para restablecer/reproducir, frescura y límites de alcance.
+```bash
+ocx account reset-credits main --confirm-account --json
+```
 
-### `ocx account grok-reset-coupons [<account-id>] [--consume --yes [--token-id <id>] [--operation-id <uuid>]] [--json]`
+Para canjear un crédito, abre **Reset Credits** en la cuenta correspondiente del panel de OCX. La opción de solo lectura `--confirm-account` exige un `accountReceipt` de la cuenta consultada; si el servidor no puede proporcionarlo, la consulta falla. Un recibo no autoriza ningún gasto.
 
-Inspecciona los cupones restantes o canjea uno por una cuenta xAI / Grok.
+Después de un reinicio confirmado, actualiza el uso para comprobar la disponibilidad en lugar de gastar otro crédito. Consulta el [contrato de recuperación de la API de administración](/es/reference/management-api/#codex-authentication-delegation).
 
-Cuando se invoca sin `--consume`, devuelve los tokens de cupón disponibles y las ventanas de validez:
+### `ocx account grok-reset-coupons [<account-id>] [--json]`
+
+Consulta los cupones de reinicio de Grok. Puedes consultar el inventario con un token de administrador. Las opciones antiguas `--consume --yes` no autorizan el canje.
 
 ```bash
 ocx account grok-reset-coupons
 ocx account grok-reset-coupons acc_xai_01 --json
 ```
 
-Canjear un cupón de reinicio muta el estado de facturación y agota permanentemente un token de cupón. `--consume` requiere estrictamente `--yes`:
-
-```bash
-ocx account grok-reset-coupons --consume --yes
-ocx account grok-reset-coupons --consume --yes --token-id <token-id>
-```
-
-Pase `--operation-id <uuid>` (debe ser un UUIDv4 válido) para garantizar la liquidación idempotente. Si la red cae o se vuelve a intentar la orden, IDs de operación idénticas reproducen el resultado grabado de forma duradera en lugar de consumir un segundo cupón.
-
-El comando sale con un valor distinto de cero a menos que el código establecido sea `redeemed` (incluido un `redeemed` reproducido). Cuando el resultado no está confirmado (un código establecido ausente o no reconocido, `attempt_unresolved`, `attempt_in_progress`, `attempt_reconcile_failed`, `operation_state_changed`, `operation_token_mismatch`, `attempt_mark_failed` o `ledger_unavailable`/`capacity` con un id de operación), imprime el `--operation-id` que debe conservar; vuelva a ejecutar con ese mismo id en lugar de iniciar una nueva operación. Un rechazo registrado (`auth_failed`, `fetch_resets_failed`, `no_coupons_available`, `coupon_unavailable` o `token_unresolved`), como un fallo repetido, imprime `Coupon was not redeemed (<code>)`; cualquier otro código establecido cuenta como no confirmado.
+Para canjear un cupón, abre **Providers > xAI Grok > Accounts** en el panel de OCX y selecciona el icono de billete de la cuenta.
 
 ### `ocx account main <subcommand>`
 
@@ -858,7 +918,7 @@ Use `ocx provider add mine --adapter openai-chat --base-url https://example.com/
 
 ### Historial de cuotas en caché
 
-Los cheques automáticos de agotamiento de la cuenta OpenAI distinguen los créditos de uso comprados de los tickets de restablecimiento. El gasto permanece desactivado de forma predeterminada: habilite **Usar créditos** para esa cuenta (almacenada en `creditCodexAccountIds`). Solo que la aceptación junto con un saldo gastable positivo fresco o créditos ilimitados puede mantener una cuenta elegible después de que el uso incluido alcance el 100%; un límite de rechazo o exceso de edad aún bloquea esa evidencia. La evidencia de crédito expira después de cinco minutos, y los encabezados de uso no renuevan su reloj. `pause-exhausted` utiliza esta regla. Restablecer tickets por sí solo nunca otorga espacio libre automático, y una respuesta de solo créditos no puede borrar un tiempo de reutilización de la solicitud. El bloqueo de la cuenta principal por defecto sigue siendo una política local separada y no se levanta por el interruptor de créditos.
+Los cheques automáticos de agotamiento de la cuenta OpenAI distinguen los créditos de uso comprados de los tickets de restablecimiento. El gasto permanece desactivado de forma predeterminada: habilite **Usar créditos** para esa cuenta (almacenada en `creditCodexAccountIds`). Solo que la aceptación junto con un saldo gastable positivo fresco o créditos ilimitados puede mantener una cuenta elegible después de que el uso incluido alcance el 100%; un límite de rechazo o exceso de edad aún bloquea esa evidencia. La evidencia de crédito expira después de cinco minutos, y los encabezados de uso no renuevan su reloj. `pause-exhausted` utiliza esta regla. Restablecer tickets por sí solo nunca otorga espacio libre automático, y una respuesta de solo créditos no puede borrar un tiempo de reutilización de la solicitud. Los créditos gastables autorizados después del límite evitan el bloqueo de la cuenta principal.
 
 `ocx account history openai <pool-account-id> [--limit 1-200] [--json]` lee las observaciones almacenadas sin ponerse en contacto con el proveedor. La salida separa el tiempo de observación real, WHAM o fuente de encabezado de respuesta, familia de ventanas y porcentaje de uso. Como máximo 200 observaciones por cuenta se conservan durante 30 días, con límites de almacenamiento global.
 
@@ -896,3 +956,10 @@ Cuando el saldo es desconocido, `quotaUnknownReason` explica `no_balance_source`
 Un enfriamiento Anthropic 429 con ventanas de cuota identificadas se puede levantar al observar margen en todas: el barrido de instancias OAuth activas consulta aproximadamente cada minuto, o diez mientras sigan agotadas. Un 429 que no identifica ninguna ventana se asocia a la ventana que su primera relectura encuentra agotada; si esa lectura encuentra todas las ventanas abiertas, el uso no explica el rechazo y el enfriamiento conserva su plazo. Clear-cooldown sigue siendo el override manual.
 
 `ocx models` sin subcomando lista modelos locales guardados, semillas y caché de descubrimiento de ese proceso, no el catálogo del proxy. `reasoningEfforts` solo aparece con JSON: null es escala desconocida o no consultada, también si exigiría abrir el llavero; `[]` es escala explícitamente vacía o razonamiento desactivado, como `noReasoningModels`. Usa `ocx models live` para el catálogo activo. `new-policy [on\|off\|admit]` permite `admit`, que añade llegadas a `selectedModels` personalizado; sin proveedor selecciona política global y una lectura de proveedor puede decir inherit.
+
+
+La protección de la cuenta principal usa umbrales independientes para las ventanas corta y larga: ambos son 98% por defecto, enteros de 80 a 100, con `short <= long`. Cada ventana puede bloquear por sí sola. Al pasar su reinicio conocido deja de bloquear y OpenCodex solicita una nueva lectura de uso. La tarjeta principal puede mostrar una ventana medida como bloqueada con **hora de restablecimiento desconocida** cuando su hora de reinicio no está disponible o no es utilizable; elige **Actualizar las cuotas** para pedir una nueva lectura, que puede aportar una hora de reinicio o levantar el bloqueo si el uso está por debajo del umbral.
+
+En la tarjeta principal, **Usar esta ventana hasta el 100%** desbloquea temporalmente esa ventana hasta su reinicio. Si la hora de reinicio es desconocida, la tarjeta pide confirmación y aplica un vencimiento alternativo de como máximo la duración de una ventana; un reinicio observado puede terminar ese desbloqueo antes, y un cambio del inicio de sesión principal, un reinicio de OpenCodex o una ventana observada distinta también lo terminan. La otra ventana puede seguir bloqueando.
+
+También se puede usar `PUT /api/settings` con `codexMainAccountHardLockUnlock` o `codexMainAccountHardLockResume`, o `ocx system settings --main-account-hard-lock-unlock short` / `--main-account-hard-lock-resume short` (valores `short`, `long` o `both`, enviados solos). Los umbrales `codexMainAccountHardLockThresholds` se editan en la tarjeta o con `--main-account-hard-lock-short N` y `--main-account-hard-lock-long N`; por ejemplo, `ocx system settings --main-account-hard-lock-short 95 --main-account-hard-lock-long 98`. `GET /api/settings` muestra la configuración. `use-remaining` para `__main__` y los créditos gastables autorizados después del límite evitan el bloqueo; los créditos de pago siguen requiriendo permiso. Al 100%, Codex Desktop desactiva Enviar para todos los modelos. La protección no reserva cuota frente al uso concurrente o externo. Los ajustes inválidos aparecen en los diagnósticos de inicio y en `mainAccountHardLock.configIssues`.

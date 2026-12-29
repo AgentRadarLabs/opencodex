@@ -1,4 +1,6 @@
+import { currentTurnReplayState, turnReplayRefusal } from "../lib/turn-replay-gate";
 import type { AnthropicImageRecovery } from "../server/responses/image-context-recovery";
+import { messagesCarryThinkingReplay } from "../responses/reasoning-envelope";
 import { bindAnthropicRejectionResponse } from "../adapters/anthropic-rejection-memo";
 import { anthropicDeclaredTools } from "../adapters/anthropic-tool-catalog";
 import { enableAnthropicReplayCapture, takeAnthropicReplay, bindAnthropicReplay, type AnthropicReplaySnapshot } from "../adapters/anthropic-replay";
@@ -13,9 +15,9 @@ import type { AttemptRecoveryKind } from "../usage/log";
 import { isTruncatedStopReason } from "../responses/truncated-stop-reason";
 import { bridgeToResponsesSSE } from "../bridge";
 import { guardEmptyToolCatalogStream, type ClientToolCatalogRestriction } from "../lib/empty-tool-catalog";
+import { withIncompleteCharges } from "../usage/provider-cost";
 import { emptyCompletionRetryFailedEvent, mergeUsage } from "../server/responses/empty-completion-guard";
 import { analyzeTerminalTurn, buildContinuationRequest } from "../server/responses/terminal-guard";
-import { withMissingCreditReading } from "../usage/credit-billing";
 import { markSidecarContextOverflow, sidecarLoopTerminalEvent, upstreamErrorCode, type SidecarLoopFailure } from "../server/responses/context-overflow";
 import { markVerifiedModelNotInPlanResponse, MODEL_NOT_IN_PLAN_CODE, UNDECLARED_TOOL_CALL_ERROR_CODE, verifiedPlanRefusalMessage } from "../lib/errors";
 import { runWebSearch, type SidecarOutcome, type SidecarOutcomeRecorder, type SidecarSettings } from "./executor";
@@ -24,12 +26,17 @@ import type { AuxiliaryModelSend } from "../lib/request-execution-budget";
 import { runXaiWebSearch, type XaiSearchOptions } from "./xai-executor";
 import { runGeminiWebSearch } from "./gemini-executor";
 import { runExaWebSearch } from "./exa-executor";
-import type { WebSearchBackendId } from "./index";
+import { runKeyWebSearch } from "./key-search-executor";
+import { runOwnKeySearch } from "./own-key-search";
+import type { AgentRadarKeySearch } from "../lib/agentradar-native-search";
+import type { SidecarPlan } from "./index";
+import type { PlannedSearchBackend } from "./sidecar-providers";
 import { pacingHeaderDeadline } from "./header-deadline";
 import { redactSecretString } from "../lib/redact";
 import { recordLocalFailureDetail, type FailureDetail } from "../server/request-log-failure-detail";
 import { readBoundedResponseBody } from "../lib/bounded-body";
-import { applyUpstreamRecoveryInit, fetchWithResetRetry, prepareSameTarget429Wait, isNonReplayableResponse, isSameTargetRetryHold, RESET_RETRY_MAX_ATTEMPTS, SendBudgetExhaustedError } from "../lib/upstream-retry";
+import { formatClientRetryAfter } from "../lib/client-retry-after";
+import { REPLAY_REFUSAL_MESSAGE, UPSTREAM_RESET_REPLAY_REFUSED_CODE, applyUpstreamRecoveryInit, fetchWithResetRetry, prepareSameTarget429Wait, isAutomaticReplayBlocked, isReplayRefusalCode, hasExplicitClientReplayVeto, hasUpstreamReplayRefusal, markResponseNonReplayable, observedReplayRefusalCode, replayRefusalBodyVerdict, replayRefusalEvent, isSameTargetRetryHold, RESET_RETRY_MAX_ATTEMPTS, SendBudgetExhaustedError } from "../lib/upstream-retry";
 import { unwrapUpstreamRetryEvidenceError } from "../codex/auth-context";
 import { HostedAdvisorSpendRefusal } from "../server/responses/policy-request-scope";
 import { rateLimitRetryDelayMs } from "../providers/key-failover";
@@ -51,6 +58,7 @@ import {
   createAdvisorCallResolver,
   MAX_ADVISOR_CONTINUATIONS_PER_REQUEST,
   parseAdvisorQuestionArgs,
+  removeAdvisorWorkerSystemNotice,
   type AdvisorSidecarStep,
 } from "../server/responses/advisor-slot";
 
@@ -336,10 +344,13 @@ function forcedAnswerRetryNudge(): OcxMessage {
 }
 
 function jsonError(status: number, message: string, event?: Extract<AdapterEvent, { type: "error" }>): Response {
-  return new Response(JSON.stringify({ error: { message, type: event?.errorType ?? "upstream_error", code: event?.code ?? null, ...(event?.retryable === false ? { retryable: false } : {}) } }), {
+  const retryable = event?.retryable === false || isReplayRefusalCode(event?.code) ? event?.retryable : undefined;
+  const response = new Response(JSON.stringify({ error: { message, type: event?.errorType ?? "upstream_error", code: event?.code ?? null, ...(retryable !== undefined ? { retryable } : {}) } }), {
     status,
-    headers: { "Content-Type": "application/json", ...(event?.retryable === false ? { "x-should-retry": "false" } : {}) },
+    headers: { "Content-Type": "application/json", ...(retryable !== undefined ? { "x-should-retry": String(retryable) } : {}) },
   });
+  if (isReplayRefusalCode(event?.code)) markResponseNonReplayable(response);
+  return response;
 }
 
 /** Hard provider/parse failure inside an iteration. The eager first iteration converts it to a
@@ -349,7 +360,7 @@ class LoopError extends Error {
     readonly status: number,
     message: string,
     readonly event?: Extract<AdapterEvent, { type: "error" }>,
-    readonly detail?: Pick<SidecarLoopFailure, "upstreamCode" | "nonReplayable" | "verifiedPlanRefusal">,
+    readonly detail?: Pick<SidecarLoopFailure, "upstreamCode" | "nonReplayable" | "verifiedPlanRefusal"> & { retryAfter?: string },
     /** A deadline this proxy enforced; logged as local failure detail, never as upstream evidence. */
     readonly localFailure?: FailureDetail,
   ) {
@@ -388,7 +399,7 @@ export interface WebSearchLoopDeps {
    * (audit F4). The widened ids (xai/gemini/exa) cannot reach the loop yet: planWebSearch returns
    * no plan for them (inert 060 arms), and the dispatch below only branches on "anthropic".
    */
-  backend?: WebSearchBackendId;
+  backend?: PlannedSearchBackend;
   /** Required for the openai backend; unused (and typically undefined) for the anthropic backend. */
   forwardProvider?: OcxProviderConfig;
   /** Required for the anthropic backend: the stored-OAuth provider that runs web_search_20250305. */
@@ -398,6 +409,11 @@ export interface WebSearchLoopDeps {
   xaiSidecar?: { providerName: string; provider: OcxProviderConfig };
   /** Required for the gemini backend: the stored Antigravity CCA provider (L8). */
   geminiSidecar?: { providerName: string; provider: OcxProviderConfig };
+  /** Required for the internal key backend: the step's own provider, searched with its own API key. */
+  keySearchSidecar?: { providerName: string; provider: OcxProviderConfig };
+  /** Set with fallback when the search runs on the step's own API key (see SidecarPlan). */
+  ownKeyRow?: AgentRadarKeySearch;
+  fallback?: SidecarPlan;
   /** Required for the exa backend: the operator key, read from config at plan unpack (L9). */
   exaApiKey?: string;
   /** Opt-in x_search options for the xai backend. */
@@ -504,6 +520,8 @@ export interface WebSearchLoopDeps {
  * inject the answer as a tool_result, and loop (bounded by `maxSearches`).
  */
 export async function runWithWebSearch(deps: WebSearchLoopDeps): Promise<Response> {
+  // Captured here: the live iterations run in stream callbacks after this returns.
+  const turnReplay = currentTurnReplayState();
   const translatorBudget = deps.incomingMeta.translatorBudget;
   const routedProviderFetch = deps.incomingMeta.providerFetch ?? globalThis.fetch;
   const { parsed, selectedForwardHeaders, forwardProvider, hostedTool, settings, maxSearches, abortSignal, recordSidecarOutcome } = deps;
@@ -574,7 +592,7 @@ export async function runWithWebSearch(deps: WebSearchLoopDeps): Promise<Respons
   let errorUsage: OcxUsage | undefined;
   const mergePendingUsage = (previous: OcxUsage | undefined, usage: OcxUsage | undefined): OcxUsage | undefined => {
     if (pendingLegs === 0) return previous;
-    const reading = pendingLegs > 1 ? withMissingCreditReading(usage) : usage;
+    const reading = pendingLegs > 1 ? withIncompleteCharges(usage) : usage;
     return mergeUsage(previous, reading, hiddenLegs > 0);
   };
   const takeUsage = (usage: OcxUsage | undefined): void => {
@@ -640,7 +658,9 @@ export async function runWithWebSearch(deps: WebSearchLoopDeps): Promise<Respons
         const event = await deps.thinkingRecovery.projectHttpFailure(prepared.response, signal);
         throw new LoopError(event.status ?? prepared.response.status, event.message, event);
       }
-      let body: Awaited<ReturnType<typeof readBoundedResponseBody>>;
+      const retryAfter = prepared.response.status === 429 && prepared.responseAdapter.name === "google"
+        ? formatClientRetryAfter(prepared.response.headers.get("retry-after")) : undefined;
+      let body: Awaited<ReturnType<typeof readBoundedResponseBody>> | undefined;
       try {
         body = await readBoundedResponseBody(prepared.response, { signal });
       } catch {
@@ -649,32 +669,36 @@ export async function runWithWebSearch(deps: WebSearchLoopDeps): Promise<Respons
         // through the adapter formatter or the generic transport error, which could expose its
         // raw message. A parent/client cancellation still owns the request lifecycle as 499.
         if (signal.aborted) throw new LoopError(499, "client closed request during web-search");
-        throw new LoopError(prepared.response.status, `Provider error ${prepared.response.status}`, undefined,
-          { nonReplayable: isNonReplayableResponse(prepared.response) });
       }
       let formatted = "";
-      let upstreamCode: string | undefined;
-      if (body.displaySafe && !body.truncated && body.text.trim() && prepared.responseAdapter.formatErrorBody) {
+      const safeText = body?.displaySafe && !body.truncated ? body.text : "";
+      const verdict = replayRefusalBodyVerdict(safeText);
+      const upstreamCode = verdict.refusalCode ?? observedReplayRefusalCode(prepared.response)
+        ?? upstreamErrorCode(safeText);
+      if (isReplayRefusalCode(upstreamCode)) {
+        const refusal = replayRefusalEvent(upstreamCode, verdict.explicitVeto || hasExplicitClientReplayVeto(prepared.response));
+        throw new LoopError(refusal.status, refusal.message, refusal);
+      }
+      if (safeText.trim() && prepared.responseAdapter.formatErrorBody) {
         try {
           formatted = prepared.responseAdapter.formatErrorBody(
             prepared.response.status,
             prepared.response.headers,
-            body.text,
+            safeText,
           ).trim();
         } catch { /* formatter hooks are best-effort; unsafe raw text is never the fallback */ }
       }
-      if (body.displaySafe && !body.truncated) upstreamCode = upstreamErrorCode(body.text);
       // A verified plan refusal keeps its fixed copy, code and provenance through this envelope, so a
       // combo or policy can still move past it; an unverified echo of the code stays an ordinary failure.
-      const planMessage = body.displaySafe && !body.truncated ? verifiedPlanRefusalMessage(prepared.response, body.text) : undefined;
+      const planMessage = safeText ? verifiedPlanRefusalMessage(prepared.response, safeText) : undefined;
       if (planMessage !== undefined) {
         throw new LoopError(400, `Provider error 400: ${planMessage}`,
           { type: "error", status: 400, message: planMessage, errorType: "invalid_request_error", code: MODEL_NOT_IN_PLAN_CODE },
-          { upstreamCode: MODEL_NOT_IN_PLAN_CODE, nonReplayable: isNonReplayableResponse(prepared.response), verifiedPlanRefusal: true });
+          { upstreamCode: MODEL_NOT_IN_PLAN_CODE, nonReplayable: verdict.explicitVeto || isAutomaticReplayBlocked(prepared.response), verifiedPlanRefusal: true });
       }
       const suffix = formatted ? `: ${formatted.slice(0, 400)}` : "";
       throw new LoopError(prepared.response.status, `Provider error ${prepared.response.status}${suffix}`, undefined,
-        { upstreamCode, nonReplayable: isNonReplayableResponse(prepared.response) });
+        { upstreamCode, nonReplayable: verdict.explicitVeto || isAutomaticReplayBlocked(prepared.response), retryAfter });
     }
   };
 
@@ -824,6 +848,9 @@ export async function runWithWebSearch(deps: WebSearchLoopDeps): Promise<Respons
           awaitingHeaders = false;
           request.releaseBodyObservation?.();
         }
+        if (!response.ok) await hasUpstreamReplayRefusal(response, headerDeadline.signal,
+          { requireCompleteBody: [400, 401, 403, 413, 429].includes(response.status) });
+        signal.throwIfAborted();
         bindAnthropicRejectionResponse(request, response);
         const iterTools = iterParsed.context.tools ?? [];
         const declaredAdvisor = iterTools.find(tool => tool.advisor && tool.name === ADVISOR_TOOL_NAME);
@@ -837,7 +864,7 @@ export async function runWithWebSearch(deps: WebSearchLoopDeps): Promise<Respons
       };
 
       const recover = async (error: WebSearchAdapterEventError): Promise<IterationResponse | undefined> => {
-        if (signal.aborted || !error.replaySafe || isNonReplayableResponse(prepared.response)
+        if (signal.aborted || !error.replaySafe || error.event.retryable === false || isReplayRefusalCode(error.event.code) || isAutomaticReplayBlocked(prepared.response)
           || !deps.thinkingRecovery?.prepareEvent(error.event.message, prepared.responseAdapter.name, iterParsed, prepared.response)) return;
         cachedRequest = undefined;
         cachedAdapter = undefined;
@@ -864,7 +891,7 @@ export async function runWithWebSearch(deps: WebSearchLoopDeps): Promise<Respons
       // Same-target 429 wait-and-retry (opt-in `retryOn429`) BEFORE key rotation: a primary-key
       // rate-limit blip replays on the SAME key; rotation only runs after attempts exhaust.
       while (
-        prepared.response.status === 429 && !isSameTargetRetryHold(prepared.response)
+        prepared.response.status === 429 && !isAutomaticReplayBlocked(prepared.response) && !isSameTargetRetryHold(prepared.response)
         && rateLimitRetryPolicy !== null
         && rateLimitRetries < rateLimitRetryPolicy.attempts
       ) {
@@ -896,7 +923,7 @@ export async function runWithWebSearch(deps: WebSearchLoopDeps): Promise<Respons
       }
       // 429 key-failover parity with the normal routed path: rotate pool keys until one responds
       // or the pool is exhausted (deps.on429 returns null — cooldown map guarantees termination).
-      while ((prepared.response.status === 429
+      while (!isAutomaticReplayBlocked(prepared.response) && (prepared.response.status === 429
         || ((prepared.response.status === 401 || prepared.response.status === 400) && isAnthropicInstanceId(deps.incomingMeta?.providerName)
           && !accountRefusalOutputStarted)
         || (prepared.response.status === 403
@@ -936,7 +963,7 @@ export async function runWithWebSearch(deps: WebSearchLoopDeps): Promise<Respons
       }
 
       let imageReplacement: AdapterRequest | undefined;
-      if (deps.imageRecovery && prepared.response.status === 413) {
+      if (!isAutomaticReplayBlocked(prepared.response) && deps.imageRecovery && prepared.response.status === 413) {
         headerDeadline.clear();
         const recovered = yield* withHeartbeats(deps.imageRecovery(prepared.response, iterParsed, prepared.responseAdapter, signal), signal);
         prepared.response = recovered.response;
@@ -947,7 +974,7 @@ export async function runWithWebSearch(deps: WebSearchLoopDeps): Promise<Respons
           cachedRequest = imageReplacement;
         }
       }
-      if (!imageReplacement && await deps.thinkingRecovery?.prepareHttp(prepared.response, prepared.responseAdapter.name, iterParsed)) {
+      if (!imageReplacement && !isAutomaticReplayBlocked(prepared.response) && await deps.thinkingRecovery?.prepareHttp(prepared.response, prepared.responseAdapter.name, iterParsed)) {
         try { void prepared.response.body?.cancel().catch(() => {}); } catch { /* closed */ }
         cachedRequest = undefined;
         cachedAdapter = undefined;
@@ -1011,7 +1038,7 @@ export async function runWithWebSearch(deps: WebSearchLoopDeps): Promise<Respons
         signal,
         inactivityTimeoutMs: routedModelStallTimeoutMs,
         translatorBudget,
-        preserveAdapterError: deps.thinkingRecovery !== undefined,
+        preserveAdapterError: deps.thinkingRecovery !== undefined || isAutomaticReplayBlocked(prepared.response),
         // A pass that fails was still billed; the error path reports it with the hidden passes.
         onErrorUsage: usage => {
           errorUsage = usage;
@@ -1056,7 +1083,9 @@ export async function runWithWebSearch(deps: WebSearchLoopDeps): Promise<Respons
       if (error instanceof WebSearchAdapterEventError) {
         const replacement = await prepared.recover?.(error);
         if (replacement) return yield* consumeIterationEvents(replacement);
-        const event = isNonReplayableResponse(prepared.response)
+        const event = isReplayRefusalCode(error.event.code)
+          ? { ...error.event, ...replayRefusalEvent(error.event.code, error.event.retryable === false || hasExplicitClientReplayVeto(prepared.response)) }
+          : isAutomaticReplayBlocked(prepared.response)
           ? { ...error.event, message: "Provider stream error: upstream diagnostic withheld for a non-replayable failure", retryable: false as const }
           : error.event;
         throw new LoopError(event.status ?? 502, event.message, event);
@@ -1079,6 +1108,10 @@ export async function runWithWebSearch(deps: WebSearchLoopDeps): Promise<Respons
     if (terminal.type === "error") {
       if (terminal.code === "translation_buffer_limit") {
         throw new TranslatorBudgetExceededError("retained_collectors", TRANSLATOR_MAX_TURN_BYTES);
+      }
+      if (isReplayRefusalCode(terminal.code)) {
+        const refusal = replayRefusalEvent(terminal.code, terminal.retryable === false || hasExplicitClientReplayVeto(prepared.response));
+        throw new LoopError(refusal.status, refusal.message, { ...terminal, ...refusal });
       }
       // Keep an adapter's own overflow verdict; every other terminal stays a generic 502.
       throw new LoopError(502, terminal.message, terminal.code === "context_length_exceeded" ? terminal : undefined);
@@ -1122,7 +1155,9 @@ export async function runWithWebSearch(deps: WebSearchLoopDeps): Promise<Respons
     ));
     if (signal.aborted) throw new LoopError(499, "client closed request during advisor consultation");
     messages.push(consulted.message);
-    if (advisor.exhausted()) {
+    // Signed or redacted thinking binds the declared catalog; further calls are refused instead.
+    if (advisor.exhausted() && !messagesCarryThinkingReplay(messages)) {
+      removeAdvisorWorkerSystemNotice(parsed, messages);
       allTools = allTools.filter(tool => !tool.advisor && tool.name !== ADVISOR_TOOL_NAME);
       activeToolChoice = withoutAdvisorChoice(activeToolChoice, allTools, advisor.coolingDown());
     }
@@ -1169,30 +1204,40 @@ export async function runWithWebSearch(deps: WebSearchLoopDeps): Promise<Respons
         // signal.aborted both after the await and in the catch (a fulfilled {error} on an aborted
         // signal would otherwise look like an ordinary degradable failure).
         try {
-          if (backend === "anthropic" && anthropicSidecar) {
-            outcome = await runAnthropicWebSearch(query, anthropicSidecar.providerName, anthropicSidecar.provider, settings, signal, anthropicSidecar.config, deps.dispatchSidecarSend);
-          } else if (backend === "xai") {
-            // L7: stored Grok OAuth to the pinned api.x.ai Responses endpoint; same
-            // never-throws contract and no Codex/OpenAI pool outcome recording (F5 parity).
-            // A missing xaiSidecar is an invariant violation — fail CLOSED with an error
-            // outcome rather than falling through to the forward-header OpenAI executor
-            // (review High: that fallthrough would be credential-sensitive).
-            outcome = deps.xaiSidecar
-              ? await runXaiWebSearch(query, deps.xaiSidecar.providerName, deps.xaiSidecar.provider, settings, deps.xaiSearchOptions ?? {}, signal)
-              : { text: "", sources: [], error: "xai backend selected without a resolved Grok OAuth provider" };
-          } else if (backend === "gemini") {
-            // L8: Antigravity CCA grounding; same fail-closed invariant stance as xai.
-            outcome = deps.geminiSidecar
-              ? await runGeminiWebSearch(query, deps.geminiSidecar.providerName, deps.geminiSidecar.provider, settings, signal)
-              : { text: "", sources: [], error: "gemini backend selected without a resolved Antigravity provider" };
-          } else if (backend === "exa") {
-            // L9: non-LLM lane; key comes from the loop deps, never the plan. Fail closed.
-            outcome = deps.exaApiKey
-              ? await runExaWebSearch(query, deps.exaApiKey, settings, signal)
-              : { text: "", sources: [], error: "exa backend selected without an exaApiKey" };
-          } else {
-            outcome = await runWebSearch(query, hostedTool, forwardProvider!, selectedForwardHeaders, settings, signal, recordSidecarOutcome, deps.beforeSidecarDispatch);
-          }
+          const search = async (): Promise<SidecarOutcome> => {
+            if (backend === "anthropic" && anthropicSidecar) {
+              return await runAnthropicWebSearch(query, anthropicSidecar.providerName, anthropicSidecar.provider, settings, signal, anthropicSidecar.config, deps.dispatchSidecarSend);
+            } else if (backend === "xai") {
+              // L7: stored Grok OAuth to the pinned api.x.ai Responses endpoint; same
+              // never-throws contract and no Codex/OpenAI pool outcome recording (F5 parity).
+              // A missing xaiSidecar is an invariant violation — fail CLOSED with an error
+              // outcome rather than falling through to the forward-header OpenAI executor
+              // (review High: that fallthrough would be credential-sensitive).
+              return deps.xaiSidecar
+                ? await runXaiWebSearch(query, deps.xaiSidecar.providerName, deps.xaiSidecar.provider, settings, deps.xaiSearchOptions ?? {}, signal)
+                : { text: "", sources: [], error: "xai backend selected without a resolved Grok OAuth provider" };
+            } else if (backend === "gemini") {
+              // L8: Antigravity CCA grounding; same fail-closed invariant stance as xai.
+              return deps.geminiSidecar
+                ? await runGeminiWebSearch(query, deps.geminiSidecar.providerName, deps.geminiSidecar.provider, settings, signal)
+                : { text: "", sources: [], error: "gemini backend selected without a resolved Antigravity provider" };
+            } else if (backend === "key") {
+              // AGE-8746: the step's own API key; fail closed without its provider.
+              return deps.keySearchSidecar
+                ? await runKeyWebSearch(query, deps.keySearchSidecar.provider, settings, signal)
+                : { text: "", sources: [], error: "key backend selected without a resolved provider" };
+            } else if (backend === "exa") {
+              // L9: non-LLM lane; key comes from the loop deps, never the plan. Fail closed.
+              return deps.exaApiKey
+                ? await runExaWebSearch(query, deps.exaApiKey, settings, signal)
+                : { text: "", sources: [], error: "exa backend selected without an exaApiKey" };
+            } else {
+              return await runWebSearch(query, hostedTool, forwardProvider!, selectedForwardHeaders, settings, signal, recordSidecarOutcome, deps.beforeSidecarDispatch);
+            }
+          };
+          outcome = deps.ownKeyRow
+            ? await runOwnKeySearch(query, search, { row: deps.ownKeyRow, fallback: deps.fallback, headers: selectedForwardHeaders, signal, dispatchSidecarSend: deps.dispatchSidecarSend })
+            : await search();
           if (signal.aborted) throw new LoopError(499, "client closed request during web-search");
         } catch (e) {
           if (e instanceof LoopError) throw e;
@@ -1277,7 +1322,9 @@ export async function runWithWebSearch(deps: WebSearchLoopDeps): Promise<Respons
     if (e instanceof LoopError) {
       recordLocalLoopFailure(e);
       const failure = loopFailure(e);
-      const failed = markSidecarContextOverflow(jsonError(e.status, e.message, e.event), failure);
+      const event = e.event ?? (failure.nonReplayable ? sidecarLoopTerminalEvent(failure) : undefined);
+      const failed = markSidecarContextOverflow(jsonError(e.status, e.message, event), failure);
+      if (e.detail?.retryAfter !== undefined) failed.headers.set("Retry-After", e.detail.retryAfter);
       if (failure.verifiedPlanRefusal) markVerifiedModelNotInPlanResponse(failed);
       return failed;
     }
@@ -1315,6 +1362,11 @@ export async function runWithWebSearch(deps: WebSearchLoopDeps): Promise<Respons
         try {
           // First loop turn reuses the eager HEADERS. Subsequent header acquisitions run here.
           if (i > 0) {
+            // A sealed turn sends no further iteration, continuation or retry (#7148).
+            if (turnReplayRefusal(turnReplay) !== undefined) {
+              throw new LoopError(429, REPLAY_REFUSAL_MESSAGE, replayRefusalEvent(UPSTREAM_RESET_REPLAY_REFUSED_CODE, true),
+                { upstreamCode: UPSTREAM_RESET_REPLAY_REFUSED_CODE, nonReplayable: true });
+            }
             yield { type: "heartbeat" };
             prepared = yield* prepareIterationEvents(forceAnswer);
           }
@@ -1344,6 +1396,10 @@ export async function runWithWebSearch(deps: WebSearchLoopDeps): Promise<Respons
               && !signal.aborted && !split.hasMalformedToolCall && !split.hasRealToolCall
               && split.streamedPassthroughCount === 0 && !hasVisibleAssistantText(split.passthrough)) {
               takeUsage(final.usage);
+              if (isAutomaticReplayBlocked(prepared.response)) throw new LoopError(502,
+                "Provider completed without usable output and automatic replay was refused",
+                { ...emptyCompletionRetryFailedEvent(), retryable: false,
+                  message: "Provider completed without usable output and automatic replay was refused" });
               if (completionRetries++ === 0) { yield { type: "heartbeat" }; continue; }
               throw new LoopError(502, "Provider completed without usable output after one retry", emptyCompletionRetryFailedEvent());
             }
@@ -1397,6 +1453,10 @@ export async function runWithWebSearch(deps: WebSearchLoopDeps): Promise<Respons
                   eventTypes: [...new Set(split.passthrough.map(event => event.type))],
                 }));
                 takeUsage(terminalEvent.usage);
+                if (isAutomaticReplayBlocked(prepared.response)) throw new LoopError(502,
+                  "Provider completed without usable output and automatic replay was refused",
+                  { ...emptyCompletionRetryFailedEvent(), retryable: false,
+                    message: "Provider completed without usable output and automatic replay was refused" });
                 if (!split.hasMalformedToolCall && !split.hasRealToolCall && emptyAnswerRetries < forcedAnswerRetries) {
                   emptyAnswerRetries++;
                   console.warn("[web-search-loop] empty forced answer — retrying once with tool calls disabled");

@@ -20,6 +20,7 @@ import { handleManagementAPI } from "../../src/server/management-api";
 import { decodeRequestErrorResponse } from "../../src/server/responses/core";
 import { serializedJsonByteLength } from "../../src/server/json-serialized-bytes";
 import type { OcxConfig } from "../../src/types";
+import { fixturePath } from "../helpers/repo-root";
 
 const PAYLOAD = { model: "gpt-5.5", input: "hello", stream: true };
 const PAYLOAD_BYTES = new TextEncoder().encode(JSON.stringify(PAYLOAD));
@@ -673,5 +674,37 @@ describe("a parsed body bound to its own request (#8600)", () => {
     expect(await child.json()).toEqual({ model: "b/m", input: "hi" });
     expect(takeParsedRequestBody(original)).toEqual({ body: parsed });
     expect(takeParsedRequestBody(original)).toBeUndefined();
+  });
+});
+
+describe("readBoundedJsonRequestBody wire copy release", () => {
+  // The measurement runs in a fresh process: see the fixture for why a shared process cannot hold it.
+  test("releases compressed wire bytes before JSON.parse while preserving facts and budget accounting", () => {
+    const run = Bun.spawnSync({ cmd: [process.execPath, fixturePath("request-decompress-wire-release.ts")], stdout: "pipe", stderr: "pipe" });
+    expect(run.stderr.toString()).toBe("");
+    expect(run.exitCode).toBe(0);
+    const result = JSON.parse(run.stdout.toString().trim()) as {
+      parsed: unknown; expected: unknown; compressedBytes: number; decodedBytes: number; weakRawSeen: boolean;
+      rawAliveDuringDecode: boolean | null; rawAliveDuringParse: boolean | null; facts: unknown;
+      budget: { currentBytes: number; highWaterBytes: number }; inboundReservedBytes: number;
+    };
+    expect(result.compressedBytes).toBeGreaterThan(0);
+    expect(result.compressedBytes).toBeLessThan(64 * 1024);
+    expect(result.parsed).toEqual(result.expected);
+    expect(result.weakRawSeen).toBe(true);
+    expect(result.rawAliveDuringDecode).toBe(false);
+    expect(result.rawAliveDuringParse).toBe(false);
+    expect(result.facts).toEqual({
+      wireBytes: result.compressedBytes,
+      encoding: "zstd",
+      decodedBytes: result.decodedBytes,
+      // #9434: read, decode and parse time, recorded once the body parsed.
+      receiveMs: expect.any(Number),
+    });
+    expect(result.budget).toMatchObject({
+      currentBytes: result.decodedBytes,
+      highWaterBytes: result.compressedBytes + result.decodedBytes * 3,
+    });
+    expect(result.inboundReservedBytes).toBe(Math.max(result.compressedBytes, result.decodedBytes));
   });
 });

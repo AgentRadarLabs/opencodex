@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, spyOn } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { installEndpointHooks, test, startServer, testDir, originalFetch } from "../helpers/claude-endpoint-lifetime";
+import { clearAnthropicThinkingMintsForTests, rememberAnthropicThinkingMint } from "../../src/adapters/anthropic/thinking-mint-owner";
 import { clearComboTargetCooldowns, coolComboTarget } from "../../src/combos";
 import { saveConfig } from "../../src/config";
 import { handleClaudeCountTokens, handleClaudeMessages } from "../../src/server/claude-messages";
@@ -466,6 +467,99 @@ test("a pinned count_tokens counts on the pinned account only and commits nothin
   } finally {
     await server.stop(true);
   }
+});
+
+test("a pinned count_tokens leaves out a thinking block another account slot minted, and keeps it on the minting slot", async () => {
+  const bodies: Array<Record<string, any>> = [];
+  globalThis.fetch = async (input, init) => {
+    const request = new Request(input, init);
+    if (request.url !== "https://api.anthropic.com/v1/messages/count_tokens") throw new Error(`unexpected egress ${request.url}`);
+    bodies.push(await request.json() as Record<string, any>);
+    return Response.json({ input_tokens: 31 });
+  };
+  writeAccounts("acct-a", ["acct-a", "acct-b"]);
+  saveConfig(OAUTH_POOL_CONFIG);
+  clearAnthropicThinkingMintsForTests();
+  rememberAnthropicThinkingMint({ type: "thinking", signature: "SIG-A-COUNT" }, "acct-a");
+  const messages = [
+    { role: "user", content: [{ type: "text", text: "first question" }] },
+    { role: "assistant", content: [{ type: "thinking", thinking: "pondering", signature: "SIG-A-COUNT" }, { type: "text", text: "first answer" }] },
+    { role: "user", content: [{ type: "text", text: "second question" }] },
+  ];
+  const server = startServer(0);
+  const count = (slot: string) => originalFetch(new URL("/v1/messages/count_tokens", server.url), {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-agentradar-account-provider": "claude", "x-agentradar-account-id": slot },
+    body: JSON.stringify({ model: "claude-opus-5", messages }),
+  });
+  try {
+    expect((await count("acct-b")).status).toBe(200);
+    expect(bodies).toHaveLength(1);
+    expect(JSON.stringify(bodies[0])).not.toContain("SIG-A-COUNT");
+    expect(bodies[0]!.messages[1]).toEqual({ role: "assistant", content: [{ type: "text", text: "first answer" }] });
+
+    expect((await count("acct-a")).status).toBe(200);
+    expect(bodies).toHaveLength(2);
+    expect(JSON.stringify(bodies[1])).toContain("SIG-A-COUNT");
+    expect(bodies[1]!.messages).toEqual(messages);
+  } finally {
+    clearAnthropicThinkingMintsForTests();
+    await server.stop(true);
+  }
+});
+
+// AGE-7846 (12-20): a refused count keeps the local estimate on the same account only; a pinned 401 still fails closed.
+async function refusedCount(status: number, pinned: boolean): Promise<{ response: Response; sends: number }> {
+  let sends = 0;
+  globalThis.fetch = async (input, init) => {
+    const request = new Request(input, init);
+    if (request.url !== "https://api.anthropic.com/v1/messages/count_tokens") throw new Error(`unexpected egress ${request.url}`);
+    sends++;
+    return Response.json({ type: "error", error: { type: "permission_error", message: "refused" } }, { status });
+  };
+  writeAccounts("acct-a", ["acct-a", "acct-b"]);
+  saveConfig(OAUTH_POOL_CONFIG);
+  const server = startServer(0);
+  try {
+    const response = await originalFetch(new URL("/v1/messages/count_tokens", server.url), {
+      method: "POST",
+      headers: { "content-type": "application/json", ...(pinned ? { "x-agentradar-account-provider": "claude", "x-agentradar-account-id": "acct-b" } : {}) },
+      body: JSON.stringify({ model: "claude-opus-5", messages: [{ role: "user", content: "count" }] }),
+    });
+    return { response: new Response(await response.arrayBuffer(), { status: response.status }), sends };
+  } finally {
+    await server.stop(true);
+  }
+}
+
+for (const [status, pinned] of [[403, true], [404, true], [403, false], [404, false], [401, false]] as const) {
+  test(`an upstream ${status} on a ${pinned ? "pinned" : "pool"} count_tokens keeps the local estimate with one send`, async () => {
+    const { response, sends } = await refusedCount(status, pinned);
+    expect(response.status).toBe(200);
+    expect((await response.json() as { input_tokens: number }).input_tokens).toBeGreaterThan(0);
+    expect(sends).toBe(1);
+  });
+}
+
+test("each upstream count answer writes one [count-tokens] line with its status and no text", async () => {
+  const lines: string[] = [];
+  const warn = console.warn;
+  console.warn = (...args: unknown[]) => { lines.push(args.map(String).join(" ")); };
+  try {
+    const { response } = await refusedCount(403, true);
+    expect(response.status).toBe(200);
+  } finally {
+    console.warn = warn;
+  }
+  expect(lines).toContain("[count-tokens] upstream status=403 lane=exact pin=1 fallback=1");
+  expect(lines).toContain("[count-tokens] answer status=200");
+  expect(lines.filter(line => line.startsWith("[count-tokens]")).every(line => !line.includes("refused"))).toBe(true);
+});
+
+test("an upstream 401 on a pinned count_tokens is relayed: the pin fails closed", async () => {
+  const { response, sends } = await refusedCount(401, true);
+  expect(response.status).toBe(401);
+  expect(sends).toBe(1);
 });
 
 test("a pinned count_tokens on an unknown account fails closed with no send", async () => {

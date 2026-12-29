@@ -1,7 +1,8 @@
 import { findLiveProxy, proveLiveProxyOwnedByHome, proxyIdentityAt, SERVICE_STOP_LIVENESS } from "../server/proxy-liveness";
 import { existsSync, unlinkSync } from "node:fs";
-import { durableBunRuntime, type DurableBunRuntime } from "../lib/bun-runtime";
-import { assertSelectedRuntimeWritable, type RuntimePreflightDeps } from "../lib/bun-runtime-preflight";
+import type { DurableBunRuntime } from "../lib/bun-runtime";
+import { admitServiceRuntime, type RuntimePreflightDeps } from "../lib/bun-runtime-preflight";
+import { selectServiceRuntime } from "./desktop-runtime";
 import { getConfigDir } from "../config";
 import { readPid, readRuntimePort, removePid, removeRuntimePort, verifyPidIdentity } from "../config/process-state";
 import { isWslRuntime } from "../codex/home";
@@ -32,7 +33,7 @@ import { win32 } from "node:path";
 import { launchdGuiDomain } from "./launchd";
 import { LABEL } from "./state";
 import { assertNoDesktopSupervision, createSupervisionLatch, type SupervisionInspector, type SupervisionLatch } from "./desktop-command-guard";
-import type { HeldRestartReceipt } from "./restart-proxy-stop";
+import type { HeldRestartReceipt, RestartWindowsPartA } from "./restart-proxy-stop";
 import { readClientConnectionState } from "../client/state";
 
 type ServiceOps = {
@@ -305,14 +306,17 @@ export async function stopTrackedProxyIfRunning(io: TrackedProxyStopIo = {}): Pr
  */
 export async function stopTrackedProxyForServiceRestart(
   hold: (receipt: HeldRestartReceipt) => void,
-  deps: { linkChild?: () => boolean } = {},
+  deps: { linkChild?: () => boolean; windowsPartA?: RestartWindowsPartA } = {},
 ): Promise<TrackedProxyCleanupResult> {
   const { stopProxyForServiceRestart } = await import("./restart-proxy-stop");
   // Re-decided before every stop, not only before the restart began: a Link connection or a Child
   // that started meanwhile must not be stopped through a deferral that keeps its route.
   assertNotLinkChildForRestart(deps.linkChild);
   return stopTrackedProxyIfRunning({
-    stop: async pid => { assertNotLinkChildForRestart(deps.linkChild); return stopProxyForServiceRestart(pid, hold); },
+    stop: async pid => {
+      assertNotLinkChildForRestart(deps.linkChild);
+      return stopProxyForServiceRestart(pid, hold, deps.windowsPartA ? { windowsPartA: deps.windowsPartA } : {});
+    },
     refuseUnverifiedLive: true,
   });
 }
@@ -568,9 +572,10 @@ export async function installServiceSafely(
 ): Promise<void> {
   const latch = deps.supervisionLatch ?? createSupervisionLatch();
   assertNoDesktopSupervision(deps.inspectSupervision, latch);
-  const runtime = Object.freeze({ ...(deps.selectRuntime ?? durableBunRuntime)() });
+  // On Windows a usable OpenCodex Desktop's ocx.exe becomes the scheduler runtime (#8938).
+  const selected = Object.freeze({ ...(deps.selectRuntime ?? (() => selectServiceRuntime(requestedBackend)))() });
   const configDir = (deps.configDir ?? getConfigDir)();
-  (deps.assertRuntimeWritable ?? assertSelectedRuntimeWritable)(runtime, configDir, { platform: deps.platform, rootWasAbsent: !existsSync(configDir) });
+  const runtime = admitServiceRuntime(selected, configDir, { platform: deps.platform, rootWasAbsent: !existsSync(configDir) }, deps.assertRuntimeWritable);
   const prepared = await prepareServiceInstall(requestedBackend, { ...deps, supervisionLatch: latch });
   assertNoDesktopSupervision(deps.inspectSupervision, latch);
   await install(runtime);
@@ -653,7 +658,7 @@ export async function installFreshWindowsSchedulerSafely(
   const attemptNonce = randomUUID();
   const configDir = (deps.configDir ?? getConfigDir)();
   const configRootWasAbsent = !existsSync(configDir);
-  const runtime = Object.freeze({ ...(deps.selectRuntime ?? durableBunRuntime)() });
+  let runtime: DurableBunRuntime = Object.freeze({ ...(deps.selectRuntime ?? (() => selectServiceRuntime("scheduler")))() });
   let registered = false;
   let started = false;
   try {
@@ -674,7 +679,7 @@ export async function installFreshWindowsSchedulerSafely(
         + "aborting before service-manager cleanup or asset publication.",
       );
     }
-    (deps.assertRuntimeWritable ?? assertSelectedRuntimeWritable)(runtime, configDir, { platform: deps.platform, rootWasAbsent: false });
+    runtime = admitServiceRuntime(runtime, configDir, { platform: deps.platform, rootWasAbsent: false }, deps.assertRuntimeWritable);
     const prepared = await prepare();
     assertNoDesktopSupervision(deps.inspectSupervision, latch);
     removeNativeService();

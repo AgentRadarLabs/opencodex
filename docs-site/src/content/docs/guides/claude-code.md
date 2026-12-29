@@ -102,11 +102,14 @@ Unrecognized names and invalid values are omitted; missing observations are not 
 Tests check the forwarded-header contract used by Claude Code statusLine consumers, including
 fractional utilization and reset times. Account selection and retry behavior are unchanged.
 
-Usage reads support Ultra (formerly Max 20x). Pro, Max 5x and Team retain their measured
-five-hour and weekly meters whichever one is currently binding. An Ultra null five-hour limit
-leaves that meter absent unless Anthropic marks a finite session meter active. Current `limits`
-counters take precedence over legacy duplicates; shared usage can affect routing even when
-inactive, while only active model-specific weekly limits affect that model family. An inactive
+Usage reads support Ultra (formerly Max 20x). Pro, Max 5x and Team keep their measured weekly
+meter whichever limit is currently binding. When Anthropic marks the session limit inactive, no
+five-hour meter is shown and that session does not affect routing or exhaustion; the legacy
+five-hour reading cannot restore it, although cooldown recovery still uses the session's real
+percent when that legacy reading is present. An Ultra null five-hour limit leaves that meter absent unless Anthropic marks a finite
+session meter active. Current `limits` counters take precedence over legacy duplicates; the
+shared weekly limit affects routing even when inactive, while only active model-specific weekly
+limits affect that model family. An inactive
 model-specific limit, such as Fable while the shared week is the binding limit, still appears on
 the account's quota bars tagged "Not in effect now". A Fable bar also shows the share Anthropic
 reports, for example "Up to 50% of your weekly limit". A plan whose usage has no Fable row shows
@@ -133,6 +136,13 @@ sessions,
 (default 80), then moves to the least-used account, preferring accounts still under their own threshold; `round-robin` spreads evenly
 (`stickyLimit`, default `1`); `fill-first` drains the active account until cooldown,
 reauthentication, or threshold, then advances. It is **off by default** and experimental.
+
+Each account row also has a **Selection order** (First, Earlier, Normal, Later, Last). While the pool
+is enabled, new sessions and recovery from the ordinary pool use the earliest order that still has an
+account under its threshold, and the strategy above chooses inside it. Sessions already bound to an
+account stay where they are, a manual account choice is honored for its next dispatch, a model route
+that declares its own account list keeps that list's order, and a disabled pool ignores the order. The
+same setting is available as `ocx account priority anthropic <account-id|alias> <first|earlier|normal|later|last|reset>`.
 
 The dashboard lists the conditions the pool is meant for: subscriptions you own or are authorized
 to use, the genuine Claude Code client, and a person supervising the session. Anthropic has not
@@ -414,7 +424,7 @@ entries, is kept.
 
 Claude Desktop first-party routes its Code tab and subagents through OpenCodex. The standalone Claude Code CLI has a separate first-party switch. Both clients read the same `~/.claude/settings.json` proxy and CA settings: if only one switch is on, the other client still transits the local proxy, where TLS terminates, but its Messages requests relay to Anthropic unchanged. Other Anthropic paths relay unchanged and unrelated hosts remain blind tunnels. With the CLI switch on, the standalone `claude` also lists routed models in `/model`; see [Model picker in the CLI](#model-picker-in-the-cli).
 
-Remote Control WebSocket connections to the Anthropic API are relayed through the intercept. If Remote Control remains unavailable, check Claude Code's [Remote Control requirements](https://code.claude.com/docs/en/remote-control#requirements): settings such as `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` can disable its feature checks independently of OpenCodex routing.
+Remote Control WebSocket connections to the Anthropic API are relayed through the intercept. With `claudeCode.anthropicBaseUrl` set, the connections OpenCodex routes go to that base the same way HTTP requests do, with its path kept in front: a base of `https://gateway.example/anthropic` receives `/anthropic/v1/session_ingress/ws/...`. Connections relayed natively go to `api.anthropic.com`; on a Linked Child, every Remote Control WebSocket upgrade does. If Remote Control remains unavailable, check Claude Code's [Remote Control requirements](https://code.claude.com/docs/en/remote-control#requirements): settings such as `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` can disable its feature checks independently of OpenCodex routing.
 
 :::note[Windows system proxy (Clash, v2rayN, corporate proxies)]
 When picker intent is off at OpenCodex startup, its Windows relay stays unbound. Turning picker
@@ -1133,7 +1143,7 @@ The proxy translates every Anthropic Messages API request into the Codex Respons
 
 | Messages input | Responses output |
 | --- | --- |
-| Top-level `system` | `instructions` (text blocks joined with `\n\n`). For GPT-6.2 Sol and Astra via Codex login, sent as the first `developer` message so it can be cached. |
+| Top-level `system` | `instructions` (text blocks joined with `\n\n`). For GPT-6.2 Sol/Astra and GPT-6.3 Astra via Codex login, sent as the first `developer` message so it can be cached. |
 | `messages[].role: "system"` | Translated to `developer` messages at their original positions. |
 | User text / image | `input_text` / `input_image` (base64 → data URL) |
 | Assistant text | `output_text` |
@@ -1141,7 +1151,7 @@ The proxy translates every Anthropic Messages API request into the Codex Respons
 | User `tool_result` | `function_call_output` (`is_error` → `[tool error]` prefix) |
 | `tool_reference` in a tool result | Text `Tool loaded: <tool_name>` in the paired result by default. The [append-only opt-in](#preserve-cache-prefixes-when-client-tools-load) may place a currently declared deferred function at its successful client discovery result on an eligible final Responses route; a reference alone never grants a tool or enables server-side search |
 | `thinking` / `redacted_thinking` replay | `reasoning` items with bounded `ocxr1` envelopes for signatures and redacted payloads |
-| Function tools | `{type: "function"}` (`web_search*` → `{type: "web_search"}`). On a route to `api.anthropic.com`, the typed `web_search_*` and `web_fetch_*` declarations are also sent to Anthropic as declared and run server-side, unless the web-search sidecar supplies `web_search` itself. A search or fetch with a matching call and complete input comes back to the client as its `server_tool_use` block and its `web_search_tool_result` or `web_fetch_tool_result`, verbatim. Orphan results are dropped without synthesizing a call, while the surrounding text is preserved. When the client sends a complete pair back in its history, the next `api.anthropic.com` request carries it in place only if the following block uniquely identifies its original turn. Repeated anchors, unmatched or duplicate call/result ids, malformed call input, or a result appearing before its call drop the exchange. Call input must be an object with a nonempty search query or fetch URL string; other destinations never see the exchange. The typed `advisor_*` declaration follows [its own destination rules](#anthropics-advisor-tool-on-translated-routes). Hosted search with `allowed_domains`, `blocked_domains` or `user_location` is omitted on translated Responses/Chat routes; forcing omitted search returns 400. Valid `defer_loading` function definitions remain callable as ordinary functions. See [translation limits](#search-restrictions-and-deferred-tools-on-translated-routes). |
+| Function tools | `{type: "function"}` (`web_search*` → `{type: "web_search"}`). On a route to `api.anthropic.com`, the typed `web_search_*` and `web_fetch_*` declarations are also sent to Anthropic as declared, minus the caller's `cache_control` and `defer_loading` (OpenCodex may add its own cache breakpoint), and run server-side, unless the web-search sidecar supplies `web_search` itself. A search or fetch with a matching call and complete input comes back to the client as its `server_tool_use` block and its `web_search_tool_result` or `web_fetch_tool_result`, verbatim. Orphan results are dropped without synthesizing a call, while the surrounding text is preserved. When the client sends a complete pair back in its history, the next `api.anthropic.com` request carries it in place only if the following block uniquely identifies its original turn. Repeated anchors, unmatched or duplicate call/result ids, malformed call input, or a result appearing before its call drop the exchange. Call input must be an object with a nonempty search query or fetch URL string; other destinations never see the exchange. The typed `advisor_*` declaration follows [its own destination rules](#anthropics-advisor-tool-on-translated-routes). Hosted search with `allowed_domains`, `blocked_domains` or `user_location` is omitted on translated Responses/Chat routes; forcing omitted search returns 400. Valid `defer_loading` function definitions remain callable as ordinary functions. See [translation limits](#search-restrictions-and-deferred-tools-on-translated-routes). |
 | `tool_choice` | `auto`→`auto`, `none`→`none`, `any`→`required`, named function→`{type:"function",name}`, hosted WebSearch/web_search→`{type:"web_search"}` |
 | `max_tokens` | `max_output_tokens` |
 | `stop_sequences` | `stop` |
@@ -1161,8 +1171,10 @@ OpenCodex omits hosted search from the translated Responses/Chat catalog, includ
 fallbacks and search sidecars. Those destinations cannot uniformly preserve the constraints;
 search is never silently widened. Duplicate search declarations cannot bypass this rule.
 A forced hosted-search choice with no surviving declaration returns HTTP 400.
-First-party Anthropic destinations still receive the original typed declarations through the
-existing server-tool lane when translation proceeds; native passthrough preserves them directly.
+First-party Anthropic destinations still receive the typed declarations, without the caller's
+`cache_control` and `defer_loading`, through the existing server-tool lane when translation proceeds. Native passthrough forwards them
+directly, except that under the first-party default 1-hour retention a `cache_control` breakpoint
+without a `ttl` gains `ttl: "1h"` unless the caller pinned another breakpoint to a different TTL.
 Unrestricted translated search remains available under the existing sidecar and admission rules.
 
 Valid function definitions with `defer_loading: true` remain callable as ordinary functions on
@@ -1179,7 +1191,9 @@ request and returns a `server_tool_use` block named `advisor` followed by an
 `advisor_tool_result`. On the translated path OpenCodex handles it this way:
 
 - A destination whose selected adapter is `anthropic` on first-party `https://api.anthropic.com` receives the
-  declaration as sent and the beta header. An Anthropic-compatible gateway receives them only when
+  declaration as sent and the beta header, minus the caller's `cache_control` and `defer_loading`
+  (this path sends every tool eagerly, and OpenCodex may place its own cache breakpoint on the
+  Advisor). An Anthropic-compatible gateway receives them only when
   its provider sets [`forwardAdvisorTool: true`](/reference/configuration/providers/), because a
   gateway without the Advisor would reject every Claude Code request that declares it.
   `forwardAdvisorTool: false` turns it off for first-party Anthropic too. This uses the model's
@@ -1358,6 +1372,8 @@ fields; `null` resets context/blocklist/compact-window values.
 [Anthropic Verification Portal](https://portal.anthropic.com/verify) and sign in to the affected account.
 OpenCodex keeps the HTTP 403 and records `account_verification_required` in its request logs for this notice.
 
+**A Claude Code response looks stuck** — Open the request in the dashboard Logs and check **Client delivery** (#9692). `stream` shows what Claude Code asked for (`true`, `false`, `omitted` or `unknown`). **Collected JSON** means OpenCodex returns the whole answer at the end, so no progress before completion is expected. A collected answer sent to a streaming client in one piece shows as a single SSE event stream, where buffering is also expected. On an **SSE stream**, the text delta count and the first and last text times (from the request start) show when OpenCodex queued visible text for Claude Code; heartbeats, thinking and tool input are not counted. These are counters and times only. They describe what the proxy queued, not what Claude Code displayed. Requests recorded before this field say **Not recorded for this request**. Native Anthropic passthrough, managed native Messages routes and the direct Antigravity lane record only the `stream` value, so their delivery shows as not measured.
+
 ### Windows Desktop apply reports `client_lifecycle_lock_failed`
 
 Update OpenCodex if Desktop apply stalls while many old lock files are present. Lifecycle acquisition
@@ -1442,6 +1458,8 @@ directives, not the Agent tool's `model` argument. Make sure the directive match
 route. Pass `"haiku"` as the model placeholder.
 
 Set `claudeCode.stabilizePromptCache` to `true` in `config.json` to peel supported trailing Claude harness notices from system instructions on translated routes. Recognized `<total_tokens>N tokens left</total_tokens>` footers are dropped, including repeated footers. TaskCreate reminders still move to a trailing user message; if only token footers were peeled, no input message is added. The default is `false`. Enable it only when this role change is appropriate for your clients. It preserves fenced examples and unmatched text; native Anthropic passthrough is unchanged. The metadata-less prompt-cache key then follows stabilized instructions. This does not create conversation identity or guarantee upstream cache hits.
+
+Set `claudeCode.compactGuidance` to `true` in `config.json` to ask for a concise Claude Code `/compact` summary on translated routes, such as native GPT models (#9691). When the final user message is Claude Code's complete compact prompt, OpenCodex adds one paragraph that targets about 3,000 to 5,000 tokens. The paragraph also says to keep pending tasks, the current work and the next step. It goes before any `/compact <instructions>` you typed, and your instructions win if they ask for a different length or detail. Output is never cut off, ordinary messages are unchanged, and native Anthropic passthrough and native Messages routes never see it. The default is `false`. A message that is a verbatim copy of the whole compact prompt is treated as a compact.
 
 On every translated Chat route, timeline reminders keep their position in the
 conversation, after any pending tool results. This prevents a newly appended
