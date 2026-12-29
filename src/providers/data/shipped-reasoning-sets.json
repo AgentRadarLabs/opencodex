@@ -742,6 +742,13 @@
     "grok-4.7": [["high,low,medium,xhigh",null,"high"]],
     "grok-4.7-build-fast": [["high,low,medium,xhigh",null,"high"]]
   },
+  "xai-apikey": {
+    "grok-4.20-multi-agent-0309": [["high,low,medium,xhigh",null,null]],
+    "grok-4.5": [["high,low,medium",null,null]],
+    "grok-4.6": [["high,low,medium,xhigh",null,"high"]],
+    "grok-4.7": [["high,low,medium,xhigh",null,"high"]],
+    "grok-4.7-build-fast": [["high,low,medium,xhigh",null,"high"]]
+  },
   "xiaomi-mimo": {
     "*": [["high,low,medium",{"max":"high","ultra":"high","xhigh":"high"},null]]
   },

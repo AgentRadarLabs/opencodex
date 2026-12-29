@@ -104,6 +104,10 @@ export function projectedComboUsage(
 export function normalizePhysicalEntry(entry: PersistedUsageEntry): PersistedUsageEntry {
   if (entry.attempts === undefined) return entry;
   const attempts = physicalUsageAttempts(entry.attempts).map(attempt => ({ ...attempt }));
+  // Attempts the ledger had no room for carry no tokens here, so only the row knows its whole total.
+  if (entry.droppedAttempts?.some(group => group.missing)) {
+    return { ...entry, attempts, ...(entry.attemptNormalizationDropped === true ? { attemptNormalizationDropped: true } : {}) };
+  }
   const finalAttempt = attempts.at(-1);
   if (finalAttempt && entry.usage && !attempts.some(attempt => attempt.usage !== undefined)) {
     finalAttempt.usage = entry.usage;
@@ -116,8 +120,6 @@ export function normalizePhysicalEntry(entry: PersistedUsageEntry): PersistedUsa
     attempts,
     usageStatus: statusFromRequestFacts(attempts.reduce((facts, attempt) => facts | requestStatusFact(attempt.usageStatus), 0)),
     ...projectedComboUsage(attempts),
-    // Attempts the ledger had no room for carry no tokens here, so the request is not measured.
-    ...(entry.droppedAttempts?.some(group => group.missing) ? { usageStatus: "unreported" as const } : {}),
     // Normalization loss can be non-enumerable and must survive the spread.
     ...(entry.attemptNormalizationDropped === true ? { attemptNormalizationDropped: true } : {}),
   };

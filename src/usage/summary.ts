@@ -474,8 +474,11 @@ export function usageAttributions(entry: PersistedUsageEntry): UsageAttribution[
   // would invent a request out of stale parent usage. Absent attempts is the older, different case.
   if (!entry.attempts?.length) {
     // Only a filtered row names nothing but missing attempts, and it has no tokens of its own.
-    const missing = entry.usage || entry.totalTokens !== undefined ? [] : missingAttributions(entry);
-    if (missing.length > 0) return missing;
+    const missing = missingAttributions(entry);
+    if (missing.length > 0) {
+      if (!entry.usage && entry.totalTokens === undefined) return missing;
+      entry = { ...entry, attempts: undefined };
+    }
   }
   if (entry.attempts === undefined) {
     return [{

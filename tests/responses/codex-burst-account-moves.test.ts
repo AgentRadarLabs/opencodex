@@ -310,6 +310,39 @@ describe("Commit 5 e2e: Codex Responses burst account moves", () => {
     }
   });
 
+  test("AgentRadar: a 429 move does NOT use the burst allowance when shared backpressure is spent", async () => {
+    const seenWorkspaces: string[] = [];
+    config.providers.openai!.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const ws = new Headers(init?.headers).get("chatgpt-account-id") ?? "";
+      seenWorkspaces.push(ws);
+      return ws === "ws-a"
+        ? Response.json(
+          { error: { type: "usage_limit_reached", code: "usage_limit_reached", message: "Limit hit" } },
+          { status: 429, headers: { "retry-after": "120" } },
+        )
+        : okSse("resp_b");
+    }) as typeof fetch;
+    const send = async (thread: string) => {
+      const res = await handleResponses(new Request("http://localhost/v1/responses", {
+        method: "POST",
+        headers: { "content-type": "application/json", "thread-id": thread },
+        body: JSON.stringify({ model: "gpt-6.3-astra", input: "hi", stream: true }),
+      }), config, { model: "", provider: "" });
+      await res.text();
+      return res.status;
+    };
+
+    const previous = process.env.OPENCODEX_AGENTRADAR;
+    process.env.OPENCODEX_AGENTRADAR = "1";
+    try {
+      expect(await send("thr-hosted")).toBe(429);
+      expect(seenWorkspaces).toEqual(["ws-a"]);
+    } finally {
+      if (previous === undefined) delete process.env.OPENCODEX_AGENTRADAR;
+      else process.env.OPENCODEX_AGENTRADAR = previous;
+    }
+  });
+
   test("model 400 move does NOT use the burst allowance when shared backpressure is spent", async () => {
     const seenWorkspaces: string[] = [];
     config.providers.openai!.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {

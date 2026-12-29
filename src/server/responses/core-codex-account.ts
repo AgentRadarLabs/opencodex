@@ -1109,7 +1109,9 @@ export async function retryCodexPoolOnAlternateAccount(
   // Confirmed quota moves whose first account is already cooled get a separate per-destination
   // allowance of 3 unanswered moves (later requests wait for that answer). Model 400s, deferred
   // combo cooldowns, and transient 5xx storms stay on the shared recovery ratio window (#4701).
-  const quotaBurstMoveEligible = (outcomeStatus === 429 || outcomeStatus === 402)
+  // AgentRadar keeps every move on that shared window: a move costs the chat its prompt cache.
+  const quotaBurstMoveEligible = process.env.OPENCODEX_AGENTRADAR !== "1"
+    && (outcomeStatus === 429 || outcomeStatus === 402)
     && !deferFirstOutcome
     && movedAccount;
   try {

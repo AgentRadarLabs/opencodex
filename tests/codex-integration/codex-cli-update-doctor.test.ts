@@ -149,8 +149,9 @@ describe("ocx doctor after an unfinished Codex update", () => {
       writeFileSync(join(s.records, token + ".json"), JSON.stringify({ version: 1, token, parentPid: 4242, pgid: null, ...body })); };
     for (let index = 0; index < 257; index++) put(index, { phase: "terminal" });
     const report = checkCodexUpdateLeftovers(s.config, [s.command], probes())!;
+    const lines = [...report.lines];
     expect(report).toMatchObject({ failed: true, open: false, lines: [expect.stringContaining("257 records of finished Codex updates"), expect.stringContaining("'ocx start'")] });
-    expect(report.lines.some(line => REMOVE.test(line) || line.includes("may still be running"))).toBe(false);
+    expect(lines.some(line => REMOVE.test(line) || line.includes("may still be running"))).toBe(false);
     mkdirSync(s.lock);
     const locked = checkCodexUpdateLeftovers(s.config, [s.command], probes())!;
     expect(locked.lines.filter(line => REMOVE.test(line)).map(line => line.includes(".lock'"))).toEqual([true]);

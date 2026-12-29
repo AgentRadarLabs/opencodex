@@ -998,8 +998,7 @@ export async function executeComboResponses(
   // Snapshotted before dispatch: a 401/403 inside this ladder cools its own provider, and that
   // fresh cooldown is not a reason the request found no target.
   const quotaCooldownSnapshot = snapshotComboQuotaCooldowns(config, comboId);
-  const exhaustedFailure = (targetsExhausted = false): Response => { const failure = rawExhaustedFailure(targetsExhausted); return verbatimComboFailure(failure) ?? failure; }; // AgentRadar: client gets a canonical Anthropic child's own error
-  const rawExhaustedFailure = (targetsExhausted = false): Response => {
+  const exhaustedFailure = (targetsExhausted = false): Response => { const failure = rawExhaustedFailure(targetsExhausted); return verbatimComboFailure(failure) ?? failure; }; /* AgentRadar: client gets a canonical Anthropic child's own error */ const rawExhaustedFailure = (targetsExhausted = false): Response => {
     const terminal = exhaustionOwner?.response ?? lastFailure;
     const finalize = (response: Response, childLog = exhaustionOwner?.childLog ?? lastFailedChildLog): Response => {
       if (childLog) adoptFailedChildLog(childLog);
@@ -1990,8 +1989,7 @@ export async function executeComboResponses(
         if (!pick && visionDescriptionRefused) return unservableImageResponse();
       }
     }
-    if (pick) logCtx.comboTargetAdvanced = true; // one logical request moved to another target (row + routing analytics)
-    } finally {
+    if (pick) logCtx.comboTargetAdvanced = true; } finally { // one logical request moved to another target (row + routing analytics)
       // External receipts make release a no-op after real work. runTurn owns its asynchronous
       // producer; core transfers cleanup there before returning a streaming response.
       if (!initialSend?.producerOwned) initialSend?.permit.release();

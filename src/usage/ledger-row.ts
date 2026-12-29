@@ -42,7 +42,7 @@ function foldedUsage(usages: readonly Usage[], newest: Usage): Usage {
     ...sum("inputTokens"), ...sum("outputTokens"), ...sum("cachedInputTokens"), ...sum("cacheReadInputTokens"),
     ...sum("cacheCreationInputTokens"), ...sum("cacheCreation1hInputTokens"), ...sum("reasoningOutputTokens"),
     // Older adapters report reads and writes in one number, and readers take the writes off again.
-    ...(legacyCache ? { cachedInputTokens: usages.reduce((total, usage) => total + (cacheTokensFromUsage(usage).read ?? 0) + (usage.cacheCreationInputTokens ?? 0), 0) } : {}),
+    ...(legacyCache ? { cachedInputTokens: usages.reduce((total, usage) => total + (cacheTokensFromUsage(usage).read ?? 0), 0) } : {}),
     // A checkpoint of one attempt, not an amount.
     ...(newest.contextTotalTokens === undefined ? {} : { contextTotalTokens: newest.contextTotalTokens }),
     ...(newest.estimated ? { estimated: true } : {}),

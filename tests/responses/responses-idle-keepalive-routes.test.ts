@@ -90,12 +90,14 @@ test("HTTP upstreams: every /v1/responses route stays alive during silence and s
       combos: { duo: { strategy: "failover", targets: [{ provider: "mock", model: "test-model" }] } },
     } as unknown as Partial<OcxConfig>, false));
     const proxy = startServer(0).url;
-    const [keyedResult, headersOnly, combo, codex] = await Promise.all([
-      collect(proxy, "mock/test-model"), collect(proxy, "quiet/test-model"),
-      collect(proxy, "combo/duo"), collect(proxy, "gpt-6.2-sol", true),
+    // Bun.serve before 1.5 holds an answer's head back until its first byte, so there this upstream never answers at all.
+    const headersFirst = Bun.semver.satisfies(Bun.version, ">=1.5.0");
+    const results = await Promise.all([
+      collect(proxy, "mock/test-model"), collect(proxy, "combo/duo"), collect(proxy, "gpt-6.2-sol", true),
+      ...(headersFirst ? [collect(proxy, "quiet/test-model")] : []),
     ]);
     expect(codexSends).toBe(1);
-    for (const result of [keyedResult, headersOnly, combo, codex]) expectKeptAliveUntilStall(result);
+    for (const result of results) expectKeptAliveUntilStall(result);
   } finally { upstream.stop(true); }
 }, 45_000);
 

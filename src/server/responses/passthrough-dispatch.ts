@@ -808,8 +808,7 @@ export async function preparePassthroughExchange(
       beginDaybreakObservation(logCtx, sent.outboundDaybreakBlue === true && isCanonicalOpenAiForwardProvider(route.provider));
     };
     const recordPhysicalSend = (next?: () => void) => replayGuard.sendHandler(() => {
-      next?.(); observePhysicalSend(request);
-      if (admissionState.authCtx.kind === "pool") noteAgentRadarAccountDispatch(logCtx, admissionState.authCtx.accountId);
+      next?.(); observePhysicalSend(request); if (admissionState.authCtx.kind === "pool") noteAgentRadarAccountDispatch(logCtx, admissionState.authCtx.accountId);
     });
     const onWireSend = createPacingDispatchObserver(config, route, admissionState, parsed, () => request);
     const dispatchGuard = () => isCanonicalOpenAiForwardProvider(route.provider)

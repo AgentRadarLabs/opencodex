@@ -676,11 +676,12 @@ describe("retained usage aggregate cache", () => {
         controller.abort(new Error("disconnected"));
         expect((await cancelled).map(result => result.status === "rejected" && result.reason))
           .toEqual([controller.signal.reason, controller.signal.reason]);
-        const expired = expect(queued[0]).rejects.toThrow(busy);
+        // Bun before 1.5 waits inside `.rejects` until the promise settles, so it must not stand before `expire()`.
+        const expired = queued[0]!.then(() => undefined, (error: Error) => error.message);
         const expire: unknown = waits[0]![0];
         if (typeof expire !== "function") throw new Error("missing slot expiry");
         expire();
-        await expired;
+        expect(await expired).toContain(busy);
 
         trackHomeUsageFilterIndexWork(null, Promise.resolve());
         const preCancelled = passive("already-gone", controller.signal);
