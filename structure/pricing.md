@@ -27,6 +27,10 @@ After recursive reconciliation under the config mutation lock, it reapplies that
 deletion) and validates the final candidate before publication. This prevents concurrent mode
 changes from mixing Custom fields into Flat/Automatic policies, and honors replacement even
 when the submitted base rates equal the old baseline. Unrelated saves still adopt disk edits.
+Both [Batch access settings](config.md) form one policy. OAuth adopts committed changes
+immediately. A live save stages them on the candidate and advances the live policy and
+baseline together after persistence. Pending edits win. Failed pricing PUTs and whole-config
+rollbacks must preserve a later change to retrieval-only access.
 `src/cli/models-runtime.ts` reads the complete policy in `cost` and projects only base rates in
 `effectiveCost`. `set-price` reads the current row first and carries that model's policy into
 the replacement row, so a base-rate edit never silently drops a Flat or Custom policy; its receipt
@@ -39,6 +43,16 @@ Messages endpoint. Request and attempt estimates use that marker with confirmed 
 the existing Anthropic multiplier, including after a configuration rename or change.
 The destination fallback leaves user price overrides intact. Standard, assumed Fast, and
 third-party routes retain their previous rates.
+
+## Claude 5.6
+
+`src/usage/expected-prices.ts` records the published Claude Opus 5.6 and Sonnet 5.6 rates at
+4 / 20 / 0.20 / 5 and 2 / 10 / 0.10 / 2.50 per million input, output, cache-read and 5-minute
+cache-write tokens. Both cache-read rates are 0.05x input. Anthropic and Cursor rows are verified;
+Devin and Devin CLI rows are verified-derived estimates because Devin's live catalog and
+`modelCostData` table do not list either 5.6 id yet. Venice uses the numbers in its own 5.6 model
+catalog. Cursor Fast pricing applies only to Opus 5.6 at 2x; the Anthropic Messages priority rule
+does not gain an Opus 5.6 entry because that endpoint has no Fast mode for this model.
 
 ## OpenAI Flex
 
@@ -151,14 +165,15 @@ Renamed Anthropic API-key providers inherit Fast opt-in for the official HTTPS o
 ## Automatic prices and sources
 
 Price resolution in `src/usage/cost.ts` runs in a fixed order and `MatchedPrice.source` records the
-winner: `user` (`providers.<name>.modelCosts`, shown as manual) > `expected` or `jawcode` (verified
+winner: `user` (`providers.<name>.modelCosts`, shown as manual) > explicit user price reference (`providers.<name>.modelPriceReferences`, evaluated before catalog and model-level fallback; resolves only the named compiled vendor row with `status: "verified-derived"` and leaves invalid/unknown references unpriced) > `expected` or `jawcode` (verified
 official override, bundled jawcode bundle, expected overlay, jawcode model-level vendor price,
 optional provider reference, shown as official) > `models-dev` > `openrouter` > unknown. The online
 tiers run only where the model-level fallback would otherwise return null, and only when the caller leaves
 `allowModelLevelFallback` on. A catalog price has `status: "verified-derived"`, so `estimated` is
 true; `sourceRef` is the feed URL and `verifiedAt` the fetch time. A user price, including explicit
 all-zero rates, is never replaced or scaled. Routing traces can identify an online price source,
-but treat its amount as unknown for cost caps and scoring.
+but treat its amount as unknown for cost caps and scoring. Persisted usage rows capture any active
+`modelPriceReferences` outcome at ingestion (`src/usage/price-reference-snapshot.ts`, `PersistedPriceReferenceSnapshot`) so historical totals keep their original estimate and previously unpriced rows are not retroactively repriced (`tests/usage/model-price-references.test.ts`).
 
 ### Provider pricing registrations
 
@@ -208,7 +223,9 @@ means no catalog, and a source or row timestamp `Date` cannot represent is dropp
 never throws) and never touches the network.
 `src/usage/price-catalog-version.ts` holds the version counter that
 `userCostOverlayVersion()` folds in, so the estimate memo and the usage caches rebuild when a
-snapshot changes.
+snapshot changes. The unfiltered usage totals are the
+exception: when the counter moves they compare the operator's price configuration and the answers their rows
+used, and stay if none changed (`src/usage/price-answers.ts`, see [saved totals](usage-client-attribution.md#saved-totals)).
 
 Refresh rules, all in the background and never on a request path:
 

@@ -1,4 +1,4 @@
-import { changedModelCapabilityProbeAxes, modelCapabilityProbesConfigError, nonBlankStringArrayConfigError, normalizeNonBlankStringArray, pruneModelCapabilityProbes } from "../../config/provider-validation";
+import { changedModelCapabilityProbeAxes, modelCapabilityProbesConfigError, nonBlankStringArrayConfigError, normalizeNonBlankStringArray, pruneModelCapabilityProbes, userReasoningEffortModelsConfigError } from "../../config/provider-validation";
 import {
   retryOn429PolicyConfigError,
   retryOnResetPolicyConfigError,
@@ -9,7 +9,7 @@ import type { OcxProviderConfig } from "../../types";
 import { providerModelDiscoveryConfigError } from "../../providers/model-discovery-config";
 import { isConcreteCodexDaybreakModelId } from "../../providers/model-discovery-limits";
 
-const TIMEOUT_OVERRIDE_FIELDS = ["connectTimeoutMs", "stallTimeoutSec"] as const;
+const TIMEOUT_OVERRIDE_FIELDS = ["connectTimeoutMs", "stallTimeoutSec", "turnTimeoutMs"] as const;
 
 /**
  * The retry policies. They are the one carried group the PATCH field mask did not know, and they
@@ -258,6 +258,8 @@ export function providerCompatFieldConfigError(provider: Record<string, unknown>
   if (provider.forwardAdvisorTool !== undefined && typeof provider.forwardAdvisorTool !== "boolean") return "forwardAdvisorTool must be a boolean";
   const probesError = modelCapabilityProbesConfigError(provider.modelCapabilityProbes);
   if (probesError) return probesError;
+  const userReasoningError = userReasoningEffortModelsConfigError(provider.userReasoningEffortModels);
+  if (userReasoningError) return userReasoningError;
   const wire = provider.reasoningWireFormat;
   if (wire !== undefined && !PROVIDER_REASONING_WIRE_FORMATS.includes(wire as never)) {
     return `reasoningWireFormat must be one of: ${PROVIDER_REASONING_WIRE_FORMATS.join(", ")}`;

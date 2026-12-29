@@ -12,6 +12,8 @@ import { join } from "node:path";
 import * as z from "zod/v4";
 import { autoSpeedSchema } from "./schema/auto-speed";
 import { compactionRecoveryConfigError } from "./schema/compaction-recovery";
+import { compactionProtectionConfigError } from "./schema/compaction-protection";
+import { codexModelVisibilityConfigError } from "./client-model-visibility";
 import { nativeReasoningRetentionConfigError } from "./schema/native-reasoning-retention";
 import { WORKFLOW_BUDGET_SHAPE_HINT, workflowBudgetConfigError } from "./schema/workflow-budget";
 import { ROUTED_CATALOG_DEFAULTS_SHAPE_HINT, routedCatalogDefaultsConfigError } from "./schema/routed-catalog-defaults";
@@ -38,6 +40,7 @@ import {
   sanitizeModelPinsForLoad,
   sanitizeAgyAcpForLoad,
   sanitizeRetryOn429ForLoad,
+  sanitizeBatchAccessForLoad,
   sanitizeCapabilityDeclarationsForLoad,
   sanitizeModelCostsForLoad,
   sanitizeCreditPriceForLoad,
@@ -211,6 +214,9 @@ function validFileConfigDiagnostics(config: OcxConfig, rawParsed: unknown, repai
   if (rawPoolAliasesError(rawParsed)) {
     warnings.push("spendPoolAliases invalid: configured pool admission is refused until the mapping is corrected");
   }
+  if (responseStatePersistenceError(rawParsed)) {
+    warnings.push('responseStatePersistence ignored: must be "disk" or "memory-only"; defaulting to "disk"');
+  }
   const plaintextWarning = malformedPlaintextV2AgentMessagesWarning(rawParsed);
   if (plaintextWarning) warnings.push(plaintextWarning);
   const modelModeWarning = malformedMultiAgentModeByModelWarning(rawParsed);
@@ -241,6 +247,8 @@ export function mergeConfigDefaults(parsed: unknown): unknown {
     ...defaults,
     ...raw,
     subagentModelsVersion: raw.subagentModelsVersion,
+    providerDefaultModelsVersion: raw.providerDefaultModelsVersion,
+    helperModelDefaultsVersion: raw.helperModelDefaultsVersion,
     multiAgentMode: raw.multiAgentMode,
     multiAgentSurfaceAdvisoryVersion: raw.multiAgentSurfaceAdvisoryVersion,
   };
@@ -343,6 +351,14 @@ function upstreamHistorySlimConfigError(value: unknown): string | null {
   const mode = raw.upstreamHistorySlim;
   if (mode === undefined || mode === "off" || mode === "codex") return null;
   return "schema_invalid: upstreamHistorySlim: must be \"off\" or \"codex\"";
+}
+
+function responseStatePersistenceError(value: unknown): string | null {
+  const raw = rawConfigRecord(value);
+  if (!raw || !Object.hasOwn(raw, "responseStatePersistence")) return null;
+  const mode = raw.responseStatePersistence;
+  if (mode === undefined || mode === "disk" || mode === "memory-only") return null;
+  return 'schema_invalid: responseStatePersistence: must be "disk" or "memory-only"';
 }
 
 function plaintextV2AgentMessagesError(value: unknown): string | null {
@@ -784,6 +800,10 @@ export function metricsExportConfigError(value: unknown): string | null {
 /** Load degrades a malformed Batch CLI opt-in to off; live writes reject the same shape. */
 export function openaiBatchConfigError(value: unknown): string | null {
   const raw = rawConfigRecord(value);
+  if (raw && Object.hasOwn(raw, "openaiBatchAccess") && raw.openaiBatchAccess !== undefined) {
+    if (raw.openaiBatch !== undefined) return "schema_invalid: openaiBatch: choose either openaiBatch or openaiBatchAccess";
+    if (raw.openaiBatchAccess !== "read-only") return "schema_invalid: openaiBatchAccess: expected read-only";
+  }
   if (!raw || !Object.hasOwn(raw, "openaiBatch") || raw.openaiBatch === undefined) return null;
   const openaiBatch = rawConfigRecord(raw.openaiBatch);
   if (!openaiBatch) return "schema_invalid: openaiBatch: must be an object or omitted";
@@ -892,7 +912,7 @@ export function validateConfigCandidate(value: unknown): { ok: true; config: Ocx
     ?? workflowBudgetConfigError(value)
     ?? routedCatalogDefaultsConfigError(value)
     ?? mainAccountHardLockFallbackError(value)
-    ?? compactionRecoveryConfigError(value) ?? desktopCompatibilityConfigError(value) ?? configReasoningPinsConfigError(value)
+    ?? compactionRecoveryConfigError(value) ?? compactionProtectionConfigError(value) ?? codexModelVisibilityConfigError(value) ?? desktopCompatibilityConfigError(value) ?? configReasoningPinsConfigError(value)
     ?? blankHostnameError(value)
     ?? (rawSubagentModelForce(value) !== undefined && !isSubagentModelEntry(rawSubagentModelForce(value)) ? "schema_invalid: claudeCode.subagentModelForce: expected a safe roster-style model id" : null)
     ?? claudeSubagentEffortError(value)
@@ -902,6 +922,7 @@ export function validateConfigCandidate(value: unknown): { ok: true; config: Ocx
     ?? upstreamRequestCompressionError(value)
     ?? anthropicRequestCompressionError(value)
     ?? upstreamHistorySlimConfigError(value)
+    ?? responseStatePersistenceError(value)
     ?? plaintextV2AgentMessagesError(value)
     ?? multiAgentModeByModelError(value)
     ?? agentTaskRecoveryError(value)
@@ -981,6 +1002,7 @@ function configDiagnosticsFromText(raw: string, file?: { path: string; bytes: Ui
       repairs.push(message);
       (warn ?? console.warn)(message);
     });
+    sanitizeBatchAccessForLoad(parsed, warn);
     sanitizeCapabilityDeclarationsForLoad(parsed, warn);
     const result = configSchema.safeParse(parsed);
     if (result.success) {

@@ -1,5 +1,6 @@
+import { PROVIDER_DEFAULT_MODELS_VERSION } from "../../src/config/default-model-versions";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -7,7 +8,7 @@ import {
   projectModelRenames,
   type ModelRename,
 } from "../../src/providers/model-rename-migration";
-import { runModelRenameStartupMigration } from "../../src/providers/model-rename-startup";
+import { projectStartupConfigRepairs, runModelRenameStartupMigration } from "../../src/providers/model-rename-startup";
 import { PROVIDER_REGISTRY } from "../../src/providers/registry";
 import { providerConfigSeed } from "../../src/providers/derive";
 import { reconcileOAuthProviders } from "../../src/oauth";
@@ -19,6 +20,7 @@ import { getConfigPath, loadConfig, saveConfig, setPersistedConfigMutationBefore
 import type { OcxConfig } from "../../src/types";
 import { routeModel } from "../../src/router";
 import { requestPacingIntervalMs } from "../../src/providers/request-pacing";
+import { budgetCoversDestination } from "../../src/server/api-key-budgets/policy";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
 const INTL_BASE_URL = "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1";
@@ -90,6 +92,135 @@ describe("registry model rename migration (#1610)", () => {
     const { config } = projectModelRenames(staleConfig(), [RENAME]);
     // Carrying the toggle across would hide the model the rename exists to expose.
     expect(config.disabledModels).toEqual(["other/model"]);
+  });
+
+  test("moves API-key budgets on the retired id onto the supported id, on this provider only", () => {
+    const stale = staleConfig();
+    const budget = (id: string, scope: { provider?: string; model: string }) => ({
+      id, metric: "requests" as const, limit: 1, period: "day" as const, ...scope,
+    });
+    stale.apiKeys = [{ id: "key", key: "ocx_data_renamebudget", name: "friend", createdAt: "", budgets: [
+      budget("bare", { model: "qwen3.8-max-preview" }),
+      budget("pinned", { provider: RENAME.provider, model: "qwen3.8-max-preview" }),
+      budget("qualified", { model: "Alibaba-Token-Plan-Intl/qwen3.8-max-preview" }),
+      budget("elsewhere", { provider: "other", model: "qwen3.8-max-preview" }),
+      budget("foreign", { model: "other/qwen3.8-max-preview" }),
+    ] }];
+    const { config } = projectModelRenames(stale, [RENAME]);
+    expect(config.apiKeys![0]!.budgets!.map(entry => entry.model)).toEqual([
+      "qwen3.8-max",
+      "qwen3.8-max",
+      "Alibaba-Token-Plan-Intl/qwen3.8-max",
+      "qwen3.8-max-preview",
+      "other/qwen3.8-max-preview",
+    ]);
+  });
+
+  test.each(["qwen3.8-max-preview", "QWEN3.8-MAX-PREVIEW"])("a bare budget stays on the retired id while another configured provider still serves it as %s", servedId => {
+    const stale = staleConfig();
+    stale.providers.gw = { adapter: "openai-chat", baseUrl: "https://gw.example.test/v1", models: [servedId] };
+    stale.apiKeys = [{ id: "key", key: "ocx_data_renamebudget", name: "friend", createdAt: "", budgets: [
+      { id: "bare", metric: "requests", limit: 1, period: "total", model: "qwen3.8-max-preview" },
+      { id: "pinned", metric: "requests", limit: 1, period: "total", model: "alibaba-token-plan-intl/qwen3.8-max-preview" },
+    ] }];
+    const { config, warnings } = projectModelRenames(stale, [RENAME]);
+    const [bare, pinned] = config.apiKeys![0]!.budgets!;
+    expect(bare!.model).toBe("qwen3.8-max-preview");
+    expect(budgetCoversDestination(bare!, "gw", servedId)).toBe(true);
+    expect(pinned!.model).toBe("alibaba-token-plan-intl/qwen3.8-max");
+    expect(warnings.filter(warning => warning.includes('API key "friend" budget "bare"'))).toHaveLength(1);
+  });
+
+  test("a start after the rename keeps the bare budget on the retired id without warning again", () => {
+    const stale = staleConfig();
+    stale.providers.gw = { adapter: "openai-chat", baseUrl: "https://gw.example.test/v1", models: ["qwen3.8-max-preview"] };
+    stale.apiKeys = [{ id: "key", key: "ocx_data_renamebudget", name: "friend", createdAt: "", budgets: [
+      { id: "bare", metric: "requests", limit: 1, period: "total", model: "qwen3.8-max-preview" },
+    ] }];
+    const first = projectModelRenames(stale, [RENAME]);
+    expect(first.warnings.some(warning => warning.includes("API key"))).toBe(true);
+    // Only the gateway serves the retired id now, and it does not rename it.
+    const { config, warnings } = projectModelRenames(first.config, [RENAME]);
+    expect(config.apiKeys![0]!.budgets![0]!.model).toBe("qwen3.8-max-preview");
+    expect(warnings.some(warning => warning.includes("API key"))).toBe(false);
+  });
+
+  test("a bare budget follows the only provider still serving the retired id, and stays silently once none does", () => {
+    const config = (kimiModel: string) => ({ providers: {
+      kimi: { adapter: "openai-chat", baseUrl: "https://api.kimi.com/coding/v1", authMode: "key", defaultModel: kimiModel, models: [kimiModel] },
+      moonshot: { adapter: "openai-chat", baseUrl: "https://api.moonshot.ai/v1", defaultModel: "kimi-k3.1-pro", models: ["kimi-k3.1-pro"] },
+    }, apiKeys: [{ id: "key", key: "ocx_data_renamebudget", name: "friend", createdAt: "", budgets: [
+      { id: "bare", metric: "usd", limit: 5, period: "month", model: "kimi-k2.5" },
+    ] }] }) as unknown as OcxConfig;
+    const followed = projectModelRenames(config("kimi-k2.5"));
+    expect(followed.config.apiKeys![0]!.budgets![0]!.model).toBe("kimi-for-coding");
+    expect(followed.warnings.some(warning => warning.includes("API key"))).toBe(false);
+    // Neither provider serves the retired id, and their renames disagree.
+    const kept = projectModelRenames(config("kimi-for-coding"));
+    expect(kept.config.apiKeys![0]!.budgets![0]!.model).toBe("kimi-k2.5");
+    expect(kept.warnings.some(warning => warning.includes("API key"))).toBe(false);
+  });
+
+  test("a bare budget stays on the retired id while a provider serves it only through live discovery", () => {
+    const stale = staleConfig();
+    stale.providers.gw = { adapter: "openai-chat", baseUrl: "https://gw.example.test/v1" };
+    stale.modelDiscovery = { knownModels: { gw: { ids: ["qwen3.8-max-preview"], removed: [], updatedAt: "2026-12-01T00:00:00.000Z" } } };
+    stale.apiKeys = [{ id: "key", key: "ocx_data_renamebudget", name: "friend", createdAt: "", budgets: [
+      { id: "bare", metric: "requests", limit: 1, period: "total", model: "qwen3.8-max-preview" },
+    ] }];
+    const { config, warnings } = projectModelRenames(stale, [RENAME]);
+    expect(config.apiKeys![0]!.budgets![0]!.model).toBe("qwen3.8-max-preview");
+    expect(warnings.filter(warning => warning.includes('API key "friend" budget "bare"'))).toHaveLength(1);
+  });
+
+  test("a bare budget stays on the retired id when two providers rename it to different ids", () => {
+    const stale = { providers: {
+      kimi: { adapter: "openai-chat", baseUrl: "https://api.kimi.com/coding/v1", authMode: "key", defaultModel: "kimi-k2.5", models: ["kimi-k2.5"] },
+      moonshot: { adapter: "openai-chat", baseUrl: "https://api.moonshot.ai/v1", defaultModel: "kimi-k2.5", models: ["kimi-k2.5"] },
+    }, apiKeys: [{ id: "key", key: "ocx_data_renamebudget", name: "friend", createdAt: "", budgets: [
+      { id: "bare", metric: "usd", limit: 5, period: "month", model: "kimi-k2.5" },
+      { id: "pinned", metric: "usd", limit: 5, period: "month", provider: "moonshot", model: "kimi-k2.5" },
+    ] }] } as unknown as OcxConfig;
+    const { config, warnings } = projectModelRenames(stale);
+    expect(config.providers.kimi!.defaultModel).toBe("kimi-for-coding");
+    expect(config.providers.moonshot!.defaultModel).toBe("kimi-k3.1-pro");
+    expect(config.apiKeys![0]!.budgets!.map(budget => budget.model)).toEqual(["kimi-k2.5", "kimi-k3.1-pro"]);
+    expect(warnings.filter(warning => warning.includes('API key "friend" budget "bare"'))).toHaveLength(1);
+  });
+
+  test("a bare budget moves when every provider serving the retired id renames it to the same id", () => {
+    const stale = staleConfig();
+    stale.providers["alibaba-token-plan"] = {
+      ...providerConfigSeed(PROVIDER_REGISTRY.find(entry => entry.id === "alibaba-token-plan")!),
+      models: ["qwen3.8-max-preview"],
+    };
+    stale.apiKeys = [{ id: "key", key: "ocx_data_renamebudget", name: "friend", createdAt: "", budgets: [
+      { id: "bare", metric: "requests", limit: 1, period: "total", model: "qwen3.8-max-preview" },
+    ] }];
+    const renames = MODEL_RENAMES.filter(rename => rename.from === "qwen3.8-max-preview");
+    const { config, warnings } = projectModelRenames(stale, renames);
+    expect(config.providers["alibaba-token-plan"]!.models).toEqual(["qwen3.8-max"]);
+    expect(config.apiKeys![0]!.budgets![0]!.model).toBe("qwen3.8-max");
+    expect(warnings.some(warning => warning.includes("API key"))).toBe(false);
+  });
+
+  test("a budget on the retired id alone is enough to migrate", () => {
+    const clean = staleConfig();
+    const prov = clean.providers["alibaba-token-plan-intl"]!;
+    prov.models = ["qwen3.8-max", "qwen3.7-max"];
+    for (const field of ["modelContextWindows", "modelInputModalities", "modelReasoningEfforts", "modelDefaultReasoningEfforts"] as const) {
+      prov[field] = {};
+    }
+    for (const field of ["preserveReasoningContentModels", "thinkingBudgetModels", "inlineThinkTagModels", "retainModels"] as const) {
+      prov[field] = [];
+    }
+    clean.disabledModels = [];
+    clean.apiKeys = [{ id: "key", key: "ocx_data_renamebudget", name: "friend", createdAt: "", budgets: [
+      { id: "b1", metric: "usd", limit: 5, period: "month", model: "qwen3.8-max-preview" },
+    ] }];
+    const { config, changed } = projectModelRenames(clean, [RENAME]);
+    expect(changed).toBe(true);
+    expect(config.apiKeys![0]!.budgets![0]!.model).toBe("qwen3.8-max");
   });
 
   test("promotes a defaultModel that names the retired id", () => {
@@ -228,6 +359,30 @@ describe("registry model rename migration (#1610)", () => {
       // A rename whose source id is still seeded would fight the registry.
       expect(entry?.models).not.toContain(rename.from);
     }
+  });
+
+  test("migrates a saved Google AI Studio Argon selection to Carbon", () => {
+    const stale = {
+      providers: { google: {
+        adapter: "google",
+        baseUrl: "https://generativelanguage.googleapis.com",
+        defaultModel: "gemini-4-argon",
+        models: ["gemini-4-argon"],
+        modelContextWindows: { "gemini-4-argon": 1_048_576 },
+        modelInputModalities: { "gemini-4-argon": ["text", "image"] },
+        modelReasoningEfforts: { "gemini-4-argon": ["low", "medium", "high"] },
+        modelReasoningEffortMap: { "gemini-4-argon": { low: "low", medium: "medium", high: "high" } },
+      } } } as unknown as OcxConfig;
+
+    const { config, changed } = projectModelRenames(stale);
+    const row = config.providers.google!;
+    expect(changed).toBe(true);
+    expect(row.defaultModel).toBe("gemini-4-carbon");
+    expect(row.models).toEqual(["gemini-4-carbon"]);
+    expect(row.modelContextWindows).toEqual({ "gemini-4-carbon": 1_048_576 });
+    expect(row.modelInputModalities?.["gemini-4-carbon"]).toEqual(["text", "image"]);
+    expect(row.modelReasoningEfforts?.["gemini-4-carbon"]).toEqual(["low", "medium", "high"]);
+    expect(projectModelRenames(structuredClone(config)).changed).toBe(false);
   });
 
   test.each(["https://api.moonshot.ai/v1", "https://api.moonshot.cn/v1/"])("migrates Moonshot K2.5 with API metadata on %s", baseUrl => {
@@ -483,6 +638,13 @@ describe("registry model rename migration (#1610)", () => {
   });
 });
 
+test("model renames carry the user's reasoning choice mark", () => {
+  const config = staleConfig();
+  config.providers[RENAME.provider]!.userReasoningEffortModels = [RENAME.from];
+  const result = projectModelRenames(config, [RENAME]);
+  expect(result.config.providers[RENAME.provider]!.userReasoningEffortModels).toEqual([RENAME.to]);
+});
+
 describe("model rename startup persistence", () => {
   const homes: string[] = [];
   const originalHome = process.env.OPENCODEX_HOME;
@@ -497,6 +659,111 @@ describe("model rename startup persistence", () => {
   function persistableStale(): OcxConfig {
     return { port: 10100, defaultProvider: "alibaba-token-plan-intl", ...staleConfig() } as OcxConfig;
   }
+
+  test("reasoning repair rebases a concurrent edit, logs once and does not write on a second start", () => {
+    isolate("ocx-reasoning-repair-");
+    const model = "deepseek-v4-pro";
+    const live = { port: 10100, defaultProvider: "deepseek", providers: { deepseek: {
+      adapter: "openai-chat", baseUrl: "https://api.deepseek.com", apiKey: "fixture",
+      modelReasoningEfforts: { [model]: ["high", "xhigh", "max"] },
+      modelReasoningEffortMap: { [model]: { low: "high", medium: "high", high: "high", xhigh: "max", max: "max" } },
+      unknownProviderKey: "kept",
+    } }, unknownTopLevelKey: "kept" } as unknown as OcxConfig;
+    saveConfig(live);
+    setPersistedConfigMutationBeforeCommitForTests(() => {
+      const raw = JSON.parse(readFileSync(getConfigPath(), "utf8"));
+      raw.providers.deepseek.concurrent = "kept";
+      writeFileSync(getConfigPath(), JSON.stringify(raw));
+    });
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      runModelRenameStartupMigration(live);
+      const saved = JSON.parse(readFileSync(getConfigPath(), "utf8"));
+      expect(saved.unknownTopLevelKey).toBe("kept");
+      expect(saved.providers.deepseek.unknownProviderKey).toBe("kept");
+      expect(saved.providers.deepseek.concurrent).toBe("kept");
+      expect(saved.providers.deepseek.modelReasoningEfforts[model]).toEqual(providerConfigSeed(PROVIDER_REGISTRY.find(e => e.id === "deepseek")!).modelReasoningEfforts![model]);
+      expect(warn.mock.calls).toHaveLength(1);
+      expect(warn.mock.calls[0]).toEqual(["[model-rename-migration] corrected saved reasoning metadata for 1 model(s)."]);
+      const first = readFileSync(getConfigPath(), "utf8");
+      const fileBefore = statSync(getConfigPath(), { bigint: true });
+      warn.mockClear();
+      runModelRenameStartupMigration(live);
+      expect(readFileSync(getConfigPath(), "utf8")).toBe(first);
+      const fileAfter = statSync(getConfigPath(), { bigint: true });
+      expect(fileAfter.ino).toBe(fileBefore.ino);
+      expect(fileAfter.mtimeNs).toBe(fileBefore.mtimeNs);
+      expect(warn.mock.calls).toHaveLength(0);
+    } finally { warn.mockRestore(); }
+  });
+
+  test("reasoning repair rechecks a concurrent manual choice under the write lock", () => {
+    isolate("ocx-reasoning-choice-race-");
+    const model = "deepseek-v4-pro";
+    const live = { port: 10100, defaultProvider: "deepseek", providers: { deepseek: {
+      adapter: "openai-chat", baseUrl: "https://api.deepseek.com", apiKey: "fixture",
+      modelReasoningEfforts: { [model]: ["high", "xhigh", "max"] },
+      modelReasoningEffortMap: { [model]: { low: "high", medium: "high", high: "high", xhigh: "max", max: "max" } },
+    } } } as unknown as OcxConfig;
+    saveConfig(live);
+    setPersistedConfigMutationBeforeCommitForTests(() => {
+      const raw = JSON.parse(readFileSync(getConfigPath(), "utf8"));
+      raw.providers.deepseek.userReasoningEffortModels = [model];
+      writeFileSync(getConfigPath(), JSON.stringify(raw));
+    });
+    runModelRenameStartupMigration(live);
+    const saved = JSON.parse(readFileSync(getConfigPath(), "utf8"));
+    expect(saved.providers.deepseek.userReasoningEffortModels).toEqual([model]);
+    expect(saved.providers.deepseek.modelReasoningEfforts[model]).toEqual(["high", "xhigh", "max"]);
+  });
+
+  test("reasoning repair stays active in memory if the config cannot be saved", () => {
+    isolate("ocx-reasoning-unsaved-");
+    const model = "deepseek-v4-pro";
+    const live = { port: 10100, defaultProvider: "deepseek", providers: { deepseek: {
+      adapter: "openai-chat", baseUrl: "https://api.deepseek.com", apiKey: "fixture",
+      modelReasoningEfforts: { [model]: ["high", "xhigh", "max"] },
+      modelReasoningEffortMap: { [model]: { low: "high", medium: "high", high: "high", xhigh: "max", max: "max" } },
+    } } } as unknown as OcxConfig;
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(() => runModelRenameStartupMigration(live)).not.toThrow();
+      expect(live.providers.deepseek!.modelReasoningEfforts![model]).toEqual(providerConfigSeed(PROVIDER_REGISTRY.find(e => e.id === "deepseek")!).modelReasoningEfforts![model]);
+      expect(warn.mock.calls.some(([line]) => typeof line === "string" && line.includes("persistence unavailable"))).toBe(true);
+    } finally { warn.mockRestore(); }
+  });
+
+  test.each([
+    ["orcarouter", "https://api.orcarouter.ai/v1", "openai/gpt-5.5", ["openai/gpt-5.5", "anthropic/claude-opus-4.8", "google/gemini-3.5-flash", "orcarouter/auto"]],
+    ["orcarouter-oauth", "https://api.orcarouter.ai/v1", "openai/gpt-5.5", ["openai/gpt-5.5", "anthropic/claude-opus-4.8", "google/gemini-3.5-flash", "orcarouter/auto"]],
+    ["aimlapi", "https://api.aimlapi.com/v1", "openai/gpt-5.6-terra", ["openai/gpt-5.6-terra", "openai/gpt-6.1-terra", "anthropic/claude-sonnet-5-5", "google/gemini-3.5-flash", "deepseek/deepseek-v4-flash", "z-ai/glm-5.3-flash", "moonshot/kimi-k3"]],
+    ["bizrouter", "https://api.bizrouter.ai/v1", "openai/gpt-5.6-sol", ["openai/gpt-5.6-sol", "openai/gpt-6-sol", "openai/gpt-6-luna", "anthropic/claude-sonnet-5", "google/gemini-3.5-flash"]],
+  ])("persists the %s roster and default upgrade", (provider, baseUrl, oldDefault, models) => {
+    isolate("ocx-gpt-roster-");
+    const live = { port: 10100, defaultProvider: provider, providers: { [provider]: {
+      adapter: "openai-chat", baseUrl, apiKey: "fixture-key", defaultModel: oldDefault, models: [...models],
+    } } } as unknown as OcxConfig;
+    saveConfig(live);
+    runModelRenameStartupMigration(live);
+    const saved = loadConfig().providers[provider]!;
+    expect(saved.defaultModel).toBe("openai/gpt-6.2-sol");
+    expect(saved.models).toContain("openai/gpt-6.2-sol");
+    expect(runModelRenameStartupMigration(live).providers[provider]!.defaultModel).toBe("openai/gpt-6.2-sol");
+  });
+
+  test.each([
+    ["openai-apikey", "openai-responses", "https://api.openai.com/v1", "gpt-5.5"],
+    ["tokenlab", "openai-chat", "https://api.tokenlab.sh/v1", "gpt-5.6-terra"],
+  ])("persists the %s default upgrade", (provider, adapter, baseUrl, oldDefault) => {
+    isolate("ocx-verified-default-");
+    const live = { port: 10100, defaultProvider: provider, providers: { [provider]: {
+      adapter, baseUrl, apiKey: "fixture-key", defaultModel: oldDefault, models: [oldDefault, "gpt-6.2-sol"],
+    } } } as unknown as OcxConfig;
+    saveConfig(live);
+    runModelRenameStartupMigration(live);
+    expect(loadConfig().providers[provider]!.defaultModel).toBe("gpt-6.2-sol");
+    expect(runModelRenameStartupMigration(live).providers[provider]!.defaultModel).toBe("gpt-6.2-sol");
+  });
 
   afterEach(() => {
     setPersistedConfigMutationBeforeCommitForTests(null);
@@ -609,7 +876,8 @@ describe("model rename startup persistence", () => {
 
   test("a fresh install with nothing to rename neither writes nor warns about persistence", () => {
     isolate("ocx-model-rename-fresh-");
-    const clean = projectModelRenames(persistableStale()).config;
+    // As getDefaultConfig writes it: a new config starts past the one-time default moves.
+    const clean = { ...projectStartupConfigRepairs(persistableStale()).config, providerDefaultModelsVersion: PROVIDER_DEFAULT_MODELS_VERSION };
     const warn = spyOn(console, "warn").mockImplementation(() => {});
     try {
       expect(runModelRenameStartupMigration(clean)).toBe(clean);

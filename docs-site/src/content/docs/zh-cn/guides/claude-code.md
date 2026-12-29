@@ -49,7 +49,7 @@ ocx claude
 | `CLAUDE_CODE_AUTO_COMPACT_WINDOW` | 自动上下文压缩阈值（默认 `829800`）；仅在启用自动上下文时注入 |
 | `ANTHROPIC_MODEL` | `claudeCode.model`（可选） |
 | `ANTHROPIC_DEFAULT_HAIKU_MODEL` | `claudeCode.tierModels.haiku ?? claudeCode.smallFastModel`（可选，也包括旧版 `ANTHROPIC_SMALL_FAST_MODEL`） |
-| `ANTHROPIC_DEFAULT_{OPUS,SONNET,FABLE}_MODEL` | `claudeCode.tierModels.*`。使用订阅在本地启动时，如果启用了 `nativePassthrough`，且上下文计量模式为 1M（默认），符合自动标记条件的未设置槽位会填入原生 `claude-opus-5-5[1m]` / `claude-sonnet-5-5[1m]`。Fable 在 Claude Code 2.1.290 或更高版本中使用 `claude-fable-5-2[1m]`，版本较低或未知时使用 `claude-fable-5-1[1m]`。将 `claudeCode.contextAccounting` 设置为 `200k` 会禁用自动添加 `[1m]` 标记，未设置的槽位保持为空。 仪表板中的手动启动命令仅在配置了 Fable 槽位时才导出该变量。槽位为空时，由粘贴命令的终端中运行的 Claude Code 选择 Fable 模型。 |
+| `ANTHROPIC_DEFAULT_{OPUS,SONNET,FABLE}_MODEL` | `claudeCode.tierModels.*`。使用订阅在本地启动时，如果启用了 `nativePassthrough`，且上下文计量模式为 1M（默认），符合自动标记条件的未设置槽位会填入原生模型：Claude Code 2.1.354 或更高版本使用 `claude-opus-5-6[1m]` / `claude-sonnet-5-6[1m]`，版本较低或未知时使用 `claude-opus-5-5[1m]` / `claude-sonnet-5-5[1m]`。Fable 在 Claude Code 2.1.290 或更高版本中使用 `claude-fable-5-2[1m]`，版本较低或未知时使用 `claude-fable-5-1[1m]`。将 `claudeCode.contextAccounting` 设置为 `200k` 会禁用自动添加 `[1m]` 标记，未设置的槽位保持为空。 仪表板中的手动启动命令仅在配置了 Fable 槽位时才导出该变量。槽位为空时，由粘贴命令的终端中运行的 Claude Code 选择 Fable 模型。 |
 | `ANTHROPIC_DEFAULT_{OPUS,SONNET,FABLE,HAIKU}_MODEL_NAME` | OpenCodex 将层级槽位设为路由别名时对应的 `/model` 标签（例如 `ocx-claude-native--gpt-6.1-sol` → `gpt-6.1-sol (native)`）。launchd 系统环境和 shell 钩子中也成对写入。模型 ID 仍为别名。您自己设置的槽位或标签不会被修改 |
 | `CLAUDE_CODE_ALWAYS_ENABLE_EFFORT` | 启用 `alwaysEnableEffort` 时设为 `1`（条件注入） |
 | `ENABLE_TOOL_SEARCH` | 设置了 `claudeCode.toolSearch` 时注入（条件注入；默认不注入，沿用 Claude Code 自身的默认值） |
@@ -91,6 +91,10 @@ shell 不受影响，必须重新打开。
 source hook，以自动加载该文件，但仅限 `PATH` 中存在可执行的 Claude Code CLI。Claude Code
 不存在或系统环境集成未启用时，启动过程和 `ocx ensure` 会移除 OpenCodex 自己写入的 hook。
 Claude Desktop 使用独立 profile，不会触发 shell hook 安装。
+
+未设置 Opus 和 Sonnet 槽位时，共享值跟随代理找到的 Claude Code 版本。如果新 shell 自己的 `claude` 早于 2.1.354，`claude-env.sh` 会把该 shell 切换为 `claude-opus-5-5[1m]` 和 `claude-sonnet-5-5[1m]`。它根据加载该文件时的 `PATH`，从已安装的文件中读取版本，不会启动 Claude Code。如果无法确定版本，则保留共享值。只从 `launchctl` 获取环境的应用始终使用共享值。如果这类应用运行较旧的 Claude Code，请在 OpenCodex 中设置这两个槽位。您在 shell 中导出的值，或在 opencodex 注入该键之前用 `launchctl` 设置的值，仍然优先，因此请先修改或删除它。
+
+每个槽位单独处理。只有当槽位未在 OpenCodex 中设置、且其值与自动值完全一致时，`claude-env.sh` 才会切换它。您自己导出的值会保留，除非它与自动值相同。
 
 可以在配置中设置 `claudeCode.systemEnv: false`，或使用 GUI 开关来禁用。此功能仅适用于
 macOS；在其他平台上，请使用 `ocx claude`。
@@ -612,9 +616,7 @@ OAuth 活动账户未标记 `needsReauth`。显式选择 Anthropic 却没有可�
 导出，请取消设置。`ocx claude` 会注入 `ANTHROPIC_BASE_URL`、发现相关变量、自动上下文和已配置的模型槽位，但绝不会注入 `ANTHROPIC_API_KEY`。
 
 **模型未显示在 /model 选择器中**——确认已设置
-`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`（使用 `ocx claude` 时会自动设置）。运行
-`ocx claude` 以刷新 `~/.claude/cache/gateway-models.json` 中的网关模型缓存。检查
-`claudeCode.enabled` 不为 `false`。
+`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`（使用 `ocx claude` 时会自动设置）。如果需要使用网关，先在 API 页面打开 Messages（`apiSurfaces.messages.enabled`），并确认 Claude 路由已启用（`claudeCode.enabled` 不为 `false`）。对于模型列表，Messages 的显式设置优先。未设置时沿用旧规则：除非 `claudeCode.enabled` 为 `false`，否则启用列表。`claudeCode.enabled` 独立控制路由。然后运行 `ocx claude` 以刷新 `~/.claude/cache/gateway-models.json` 中的网关模型缓存。
 
 **端口更改后环境变量过时**——如果代理端口发生变化，旧 shell 中的
 `ANTHROPIC_BASE_URL` 可能已经过时。请打开一个新终端，或重新运行 `ocx claude`。

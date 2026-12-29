@@ -45,7 +45,7 @@ import { attachExportAliasSelectors } from "../../clients/config-export/alias-se
 import { attachNestedSelectors } from "../../clients/config-export/nested-selectors";
 import { resolveExportReasoningAxes } from "../../clients/config-export/reasoning-metadata";
 import { providerContextCap } from "../../providers/context-cap";
-import { isVisionReasoningEffort, modelRecordValue, sanitizeCodexReasoningEfforts } from "../../reasoning-effort";
+import { isVisionReasoningEffort, keepReasoningLevels, modelRecordValue } from "../../reasoning-effort";
 import { routedSlug, slugEquals } from "../../providers/slug-codec";
 import type { OcxConfig } from "../../types";
 import { enrichProviderFromRegistry } from "../../providers/derive";
@@ -84,6 +84,10 @@ export async function refreshProviderDiscovery(config: OcxConfig, name: string) 
     return getProviderDiscoveryStatus(name);
   }
   return withProviderDiscoveryInFlight(name, async () => {
+    if (name === "kiro" && provider.adapter === "kiro" && provider.liveModels === true) {
+      const { refreshKiroRoster } = await import("../../providers/kiro-model-catalog");
+      await refreshKiroRoster(provider, true);
+    }
     const baseline = captureModelDiscoveryBaseline(config);
     const initial = initialModelSelectionPending(provider) ? captureInitialSelectionBaseline(config) : null;
     const outcomes: NonNullable<GatherRoutedModelsOptions["providerModelOutcomes"]> = [];
@@ -254,7 +258,7 @@ export function effectiveModelReasoningEfforts(config: OcxConfig, providerName: 
     const raw = modelRecordValue(enriched.modelReasoningEfforts, modelId) ?? enriched.reasoningEfforts;
     // Mirrors `configuredReasoningEfforts`, the reader the wire actually uses: a stored array is a
     // declaration even when it sanitizes down to nothing, and only a missing entry inherits.
-    if (Array.isArray(raw)) return sanitizeCodexReasoningEfforts(raw) ?? [];
+    if (Array.isArray(raw)) return keepReasoningLevels(raw) ?? [];
   }
   // A provider reselling a native OpenAI id inherits that model's pinned ladder.
   if (SUPPORTED_NATIVE_OPENAI_SLUGS.has(modelId)) {

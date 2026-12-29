@@ -338,6 +338,9 @@ with no structured-output request keeps its existing `responseModalities` behavi
 
 ## Google tool-schema loss reporting
 
+A `$ref` is inlined when it is a local pointer into the declared parameters: `$defs`, `definitions`, or any
+other path such as `#/properties/from`. Recursive, remote and unresolvable references are widened.
+
 `src/adapters/google-tool-schema.ts` compiles tool declarations against an explicit `ai-studio`,
 `vertex`, or `cloud-code-assist` endpoint profile. All three profiles currently use the same
 conservative documented subset. Compilation returns the compatible parameters plus a versioned
@@ -501,7 +504,7 @@ Codex does not retry and a combo does not fail over. It names only the reason en
 
 ## Google request media, tool errors and Vertex hosts
 
-`messagesToGeminiFormat` in `src/adapters/google.ts` sends WAV and MP3 audio parts as `inline_data` (`audio/wav`,
+`messagesToGeminiFormat` in `src/adapters/google-messages.ts` sends WAV and MP3 audio parts as `inline_data` (`audio/wav`,
 `audio/mp3`) on every Google mode except Claude models on Cloud Code Assist, which Antigravity translates into an
 Anthropic message with no audio block; those keep the part's text marker. `geminiToolResultParts` writes an
 `isError` tool result as `functionResponse.response.error` (Google's documented key for a failed call, and CPA's

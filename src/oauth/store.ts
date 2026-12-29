@@ -1,4 +1,74 @@
 import { publishCredentialSync } from "../local-credentials/generation";
+import { generationAlreadyReconciled, generationWriterIsStale } from "../lib/generation-fence";
+import { notifyAuthStoreLoaded } from "../lib/decision-quota-sink";
+import { isPassiveRead } from "../lib/passive-read";
+import {
+  accountPauseDetailsSchema,
+  accountPauseEvidenceSchema,
+} from "../config/schema/account-auto-pause";
+import {
+  mergeOAuthOrganizationName,
+  normalizeOAuthOrganizationName,
+  normalizeOAuthPlan,
+  mergeOAuthPlan,
+  withMergedOAuthLabels,
+} from "./plan";
+import {
+  anthropicOrganization,
+  anthropicOrganizationsConflict,
+  normalizeAnthropicIdentity,
+  normalizeAnthropicOrganizationScope,
+  mergeAnthropicIdentity,
+} from "./anthropic-identity";
+import {
+  findAnthropicImportSlot,
+  findAnthropicLoginSlot,
+  observeAnthropicLoginContinuity,
+  observeAnthropicSlotOrganizations,
+} from "./anthropic-login-slot";
+import { normalizeWorkBuddyMetadata } from "../providers/workbuddy";
+import { normalizeM365WebSession } from "../providers/m365-copilot-discovery";
+import {
+  findKiroAccountForLogin,
+  withRetainedKiroUser,
+} from "./kiro-account-identity";
+import {
+  isAnthropicInstanceId,
+  type AnthropicInstanceId,
+} from "../providers/anthropic-instance-id";
+import {
+  assertNoCrossAnthropicRegistration,
+  assertAnthropicCredentialSource,
+  assertAnthropicInstanceLoginConfig,
+} from "./store-anthropic-instance";
+
+import {
+  errorCode,
+  createOAuthFileLock,
+} from "./refresh-intent";
+export {
+  getAuthRefreshIntentLockPath,
+  getAuthRefreshIntentPath,
+  readOAuthRefreshIntent,
+  peekOAuthRefreshIntent,
+  writeOAuthRefreshIntent,
+  markOAuthRefreshIntentCleanupPending,
+  clearOAuthRefreshIntentIfMatch,
+  markOAuthRefreshIntentStaleOwner,
+  clearOAuthRefreshIntent,
+  createOAuthFileLock,
+  OAUTH_REFRESH_LOCK_WAIT_MS,
+  createOAuthRefreshIntentLock,
+  OAuthFileLockError,
+  OAuthRefreshIntentIOError,
+} from "./refresh-intent";
+export type {
+  OAuthRefreshIntentCleanupPending,
+  OAuthRefreshIntent,
+  OAuthRefreshIntentMutationHooks,
+  OAuthFileLockOptions,
+  OAuthFileLockGuard,
+} from "./refresh-intent";
 /**
  * OAuth token store at ~/.opencodex/auth.json, keyed by provider name.
  *
@@ -20,35 +90,22 @@ import { publishCredentialSync } from "../local-credentials/generation";
  *   distinct one. Kimi extracts JWT `user_id`/`sub` as accountId; Cursor extracts JWT `sub` —
  *   both append distinct identified accounts under multiauth.
  */
-import { notifyAuthStoreLoaded } from "../lib/decision-quota-sink";
-import { isPassiveRead } from "../lib/passive-read";
-import { accountPauseDetailsSchema, accountPauseEvidenceSchema } from "../config/schema/account-auto-pause";
-import { mergeOAuthOrganizationName, normalizeOAuthOrganizationName, normalizeOAuthPlan, mergeOAuthPlan, withMergedOAuthLabels } from "./plan";
-import { anthropicOrganization, anthropicOrganizationsConflict, normalizeAnthropicIdentity, normalizeAnthropicOrganizationScope,
-  mergeAnthropicIdentity } from "./anthropic-identity";
-import { findAnthropicImportSlot, findAnthropicLoginSlot, observeAnthropicLoginContinuity, observeAnthropicSlotOrganizations } from "./anthropic-login-slot";
-import { normalizeWorkBuddyMetadata } from "../providers/workbuddy";
-import { normalizeM365WebSession } from "../providers/m365-copilot-discovery";
-import { findKiroAccountForLogin, withRetainedKiroUser } from "./kiro-account-identity";
-import { isAnthropicInstanceId, type AnthropicInstanceId } from "../providers/anthropic-instance-id";
-import { assertNoCrossAnthropicRegistration, assertAnthropicCredentialSource, assertAnthropicInstanceLoginConfig } from "./store-anthropic-instance";
 // A sibling row (Kimi (Responses)) addresses its owner's slot in every account-set API below.
 import { oauthCredentialSiblingsOf, oauthCredentialSlot } from "./credential-siblings";
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, closeSync, constants as fsConstants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, constants as fsConstants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { getConfigDir, atomicWriteFile, backupInvalidConfig, hardenConfigDir, hardenExistingSecret, withConfigMutationLockSync, loadConfig } from "../config";
 import { atomicWriteFileNoFollowUnclaimed } from "../config/atomic-write";
 import { assertNotRealHomeUnderTest } from "../lib/test-home-guard";
 import { recordOwnedConfigPath, registerOwnedConfigPath, type OwnedPathRegistration } from "../lib/config-ownership";
-import { statTimeMs } from "../lib/file-identity";
 import { MAX_PENDING_OAUTH_MUTATIONS } from "../lib/translator-budget";
 import { publishAccountSelection, publishOAuthAccountPauseChange, publishOAuthAccountRoutingPolicyChange } from "../lib/account-selection-events";
 import {
   captureConfigGeneration,
   type GenerationContext,
 } from "../lib/state-store-sweeper";
-import { validateCopilotApiBaseUrl } from "./github-copilot";
+import { normalizeGithubCopilotHost, validateCopilotApiBaseUrl } from "./github-copilot-host";
 import { validateDevinApiBaseUrl } from "./devin/api-base";
 import { REFRESH_SKEW_MS } from "./refresh-policy";
 import { parseAnthropicAccountThreshold } from "./anthropic-account-threshold";
@@ -71,7 +128,7 @@ function oauthAccountKey(provider: string, accountId: string): string {
 }
 
 export function reconcileOAuthReauthState(context: GenerationContext): number {
-  if (context.generation <= lastReconciledGeneration) return 0;
+  if (generationAlreadyReconciled(context.generation, lastReconciledGeneration)) return 0;
   liveOAuthAccountKeys = new Set(context.oauthAccountKeys);
   lastReconciledGeneration = context.generation;
   return 0;
@@ -90,281 +147,8 @@ export function getAuthStorePath(): string {
   return join(getConfigDir(), "auth.json");
 }
 export function getAuthStoreLockPath(): string { return join(getConfigDir(), "auth.store.lock"); }
-export function getAuthRefreshIntentLockPath(provider: string, accountId: string): string {
-  const safeProvider = provider.replace(/[^a-zA-Z0-9_-]/g, "_");
-  const accountHash = createHash("sha256").update(accountId).digest("hex").slice(0, 24);
-  return join(getConfigDir(), `auth.refresh.${safeProvider}.${accountHash}.lock`);
-}
-export function getAuthRefreshIntentPath(provider: string, accountId: string): string {
-  return `${getAuthRefreshIntentLockPath(provider, accountId)}.json`;
-}
-export type OAuthRefreshIntentCleanupPending = "pre-dispatch" | "definitive-rejection";
-export interface OAuthRefreshIntent {
-  version: 1;
-  provider: string;
-  accountId: string;
-  generation: string;
-  createdAt: number;
-  attemptId?: string;
-  flightId?: string;
-  staleOwner?: true;
-  uncertain?: true;
-  cleanupPending?: OAuthRefreshIntentCleanupPending;
-}
-
-export class OAuthRefreshIntentIOError extends Error {
-  readonly code = "OAUTH_REFRESH_INTENT_IO";
-  constructor(
-    readonly operation: "write-intent" | "mark-cleanup-pending" | "clear-cleanup-pending" | "resume-cleanup",
-    cause?: unknown,
-    readonly refreshError?: unknown,
-  ) {
-    super(`OAuth refresh intent ${operation} failed`, cause ? { cause } : undefined);
-    this.name = "OAuthRefreshIntentIOError";
-  }
-}
-
-// Both compare-and-swap sites in this file — the OAuth file lock and the refresh-intent
-// file — must agree on what "the same file" means, so they share one snapshot shape and
-// one identity check (`snapshot`/`sameSnapshot` below) rather than two copies that can drift.
-type OAuthRefreshIntentFileSnapshot = LockSnapshot;
-
-export interface OAuthRefreshIntentMutationHooks {
-  beforeMarkCommit?: () => void;
-  beforeClearRecheck?: () => void;
-}
-
-class OAuthRefreshIntentChangedError extends Error {}
-
-function uncertainOAuthRefreshIntent(provider: string, accountId: string): OAuthRefreshIntent {
-  return { version: 1, provider, accountId, generation: "", createdAt: 0, uncertain: true };
-}
-
-function parseOAuthRefreshIntent(
-  provider: string,
-  accountId: string,
-  raw: string,
-): OAuthRefreshIntent {
-  const parsed: unknown = JSON.parse(raw);
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return uncertainOAuthRefreshIntent(provider, accountId);
-  }
-  const value = parsed as Partial<OAuthRefreshIntent>;
-  if (
-    value.version !== 1
-    || value.provider !== provider
-    || value.accountId !== accountId
-    || typeof value.generation !== "string"
-    || !/^[0-9a-f]{64}$/.test(value.generation)
-    || typeof value.createdAt !== "number"
-    || !Number.isFinite(value.createdAt)
-    || !Number.isInteger(value.createdAt)
-    || value.createdAt < 0
-    || (
-      value.attemptId !== undefined
-      && (typeof value.attemptId !== "string" || value.attemptId.length === 0 || value.attemptId.length > 128)
-    )
-    || (
-      value.flightId !== undefined
-      && (typeof value.flightId !== "string" || value.flightId.length === 0 || value.flightId.length > 128)
-    )
-    || (value.staleOwner !== undefined && value.staleOwner !== true)
-    || (value.uncertain !== undefined && value.uncertain !== true)
-    || (
-      value.cleanupPending !== undefined
-      && value.cleanupPending !== "pre-dispatch"
-      && value.cleanupPending !== "definitive-rejection"
-    )
-    || (
-      value.cleanupPending !== undefined
-      && (
-        value.attemptId === undefined
-        || value.uncertain === true
-        || value.staleOwner === true
-      )
-    )
-  ) {
-    return uncertainOAuthRefreshIntent(provider, accountId);
-  }
-  return value as OAuthRefreshIntent;
-}
-
-export function readOAuthRefreshIntent(provider: string, accountId: string): OAuthRefreshIntent | undefined {
-  const path = getAuthRefreshIntentPath(provider, accountId);
-  try {
-    hardenConfigDir();
-    hardenExistingSecret(path);
-    return parseOAuthRefreshIntent(provider, accountId, readFileSync(path, "utf8"));
-  } catch (error) {
-    if (errorCode(error) === "ENOENT") return undefined;
-    return uncertainOAuthRefreshIntent(provider, accountId);
-  }
-}
-
-/** Observe-only intent read for diagnostics: no chmod/ACL hardening. */
-export function peekOAuthRefreshIntent(provider: string, accountId: string): OAuthRefreshIntent | undefined {
-  const path = getAuthRefreshIntentPath(provider, accountId);
-  try {
-    return parseOAuthRefreshIntent(provider, accountId, readFileSync(path, "utf8"));
-  } catch (error) {
-    if (errorCode(error) === "ENOENT") return undefined;
-    return uncertainOAuthRefreshIntent(provider, accountId);
-  }
-}
-export function writeOAuthRefreshIntent(provider: string, accountId: string, generation: string, createdAt = Date.now(), flightId?: string): OAuthRefreshIntent {
-  const dir = getConfigDir();
-  assertNotRealHomeUnderTest(dir);
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
-  hardenConfigDir();
-  const intent: OAuthRefreshIntent = {
-    version: 1,
-    provider,
-    accountId,
-    generation,
-    createdAt,
-    attemptId: randomUUID(),
-    ...(flightId ? { flightId } : {}),
-  };
-  return withConfigMutationLockSync(() => {
-    if (readOAuthRefreshIntent(provider, accountId) !== undefined) {
-      throw new OAuthRefreshIntentIOError(
-        "write-intent",
-        new Error("An OAuth refresh intent already exists; refusing to overwrite its replay guard"),
-      );
-    }
-    atomicWriteFile(getAuthRefreshIntentPath(provider, accountId), `${JSON.stringify(intent)}\n`);
-    return intent;
-  });
-}
-
-function sameOAuthRefreshIntentAttempt(current: OAuthRefreshIntent, expected: OAuthRefreshIntent): boolean {
-  return current.provider === expected.provider
-    && current.accountId === expected.accountId
-    && current.generation === expected.generation
-    && current.createdAt === expected.createdAt
-    && current.attemptId === expected.attemptId
-    && current.flightId === expected.flightId;
-}
-
-function exactOAuthRefreshIntentFile(
-  provider: string,
-  accountId: string,
-): { intent: OAuthRefreshIntent; snapshot: OAuthRefreshIntentFileSnapshot } | undefined {
-  const path = getAuthRefreshIntentPath(provider, accountId);
-  try {
-    hardenConfigDir();
-    hardenExistingSecret(path);
-    const file = snapshot(path);
-    let intent: OAuthRefreshIntent;
-    try { intent = parseOAuthRefreshIntent(provider, accountId, file.bytes); }
-    catch { intent = uncertainOAuthRefreshIntent(provider, accountId); }
-    return { intent, snapshot: file };
-  } catch (error) {
-    if (errorCode(error) === "ENOENT") return undefined;
-    throw error;
-  }
-}
-
-export function markOAuthRefreshIntentCleanupPending(
-  provider: string,
-  accountId: string,
-  expected: OAuthRefreshIntent,
-  cleanupPending: OAuthRefreshIntentCleanupPending,
-  hooks: OAuthRefreshIntentMutationHooks = {},
-): OAuthRefreshIntent | undefined {
-  return withConfigMutationLockSync(() => {
-    const path = getAuthRefreshIntentPath(provider, accountId);
-    const observed = exactOAuthRefreshIntentFile(provider, accountId);
-    const current = observed?.intent;
-    if (
-      !observed
-      || !current
-      || expected.attemptId === undefined
-      || current.uncertain
-      || current.staleOwner
-      || !sameOAuthRefreshIntentAttempt(current, expected)
-      || (current.cleanupPending !== undefined && current.cleanupPending !== cleanupPending)
-    ) return undefined;
-    const marked: OAuthRefreshIntent = { ...current, cleanupPending };
-    try {
-      atomicWriteFile(path, `${JSON.stringify(marked)}\n`, undefined, {
-        beforeRename: hooks.beforeMarkCommit,
-        validateBeforeRename: targetPath => {
-          let latest: OAuthRefreshIntentFileSnapshot;
-          try { latest = snapshot(targetPath); }
-          catch (error) {
-            throw new OAuthRefreshIntentChangedError("OAuth refresh intent changed before marker commit", { cause: error });
-          }
-          if (!sameSnapshot(observed.snapshot, latest)) {
-            throw new OAuthRefreshIntentChangedError("OAuth refresh intent changed before marker commit");
-          }
-        },
-      });
-    } catch (error) {
-      if (error instanceof OAuthRefreshIntentChangedError) return undefined;
-      throw error;
-    }
-    return marked;
-  });
-}
-
-export function clearOAuthRefreshIntentIfMatch(
-  provider: string,
-  accountId: string,
-  expected: OAuthRefreshIntent,
-  hooks: OAuthRefreshIntentMutationHooks = {},
-): boolean {
-  return withConfigMutationLockSync(() => {
-    const path = getAuthRefreshIntentPath(provider, accountId);
-    const observed = exactOAuthRefreshIntentFile(provider, accountId);
-    if (!observed) return true;
-    const current = observed.intent;
-    if (
-      current.uncertain
-      || expected.uncertain
-      || current.attemptId === undefined
-      || expected.attemptId === undefined
-      || current.uncertain !== expected.uncertain
-      || current.staleOwner !== expected.staleOwner
-      || current.cleanupPending !== expected.cleanupPending
-      || !sameOAuthRefreshIntentAttempt(current, expected)
-    ) return false;
-    hooks.beforeClearRecheck?.();
-    let latest: OAuthRefreshIntentFileSnapshot;
-    try { latest = snapshot(path); }
-    catch (error) {
-      if (errorCode(error) === "ENOENT") return true;
-      throw error;
-    }
-    if (!sameSnapshot(observed.snapshot, latest)) return false;
-    try { unlinkSync(path); return true; }
-    catch (error) { if (errorCode(error) === "ENOENT") return true; throw error; }
-  });
-}
-
-export function markOAuthRefreshIntentStaleOwner(provider: string, accountId: string, generation: string, flightId: string): boolean {
-  return withConfigMutationLockSync(() => {
-    const current = readOAuthRefreshIntent(provider, accountId);
-    if (
-      current?.uncertain
-      || current?.cleanupPending
-      || current?.generation !== generation
-      || current.flightId !== flightId
-    ) return false;
-    atomicWriteFile(getAuthRefreshIntentPath(provider, accountId), `${JSON.stringify({ ...current, staleOwner: true })}\n`);
-    return true;
-  });
-}
-export function clearOAuthRefreshIntent(provider: string, accountId: string, generation: string): boolean {
-  return withConfigMutationLockSync(() => {
-    const current = readOAuthRefreshIntent(provider, accountId);
-    if (!current || current.generation !== generation) return false;
-    try { unlinkSync(getAuthRefreshIntentPath(provider, accountId)); return true; }
-    catch (error) { if (errorCode(error) === "ENOENT") return false; throw error; }
-  });
-}
 export function credentialGeneration(cred: OAuthCredentials): string {
-  return createHash("sha256").update(JSON.stringify([cred.refresh, cred.access, cred.expires, ...(cred.workbuddy ? [cred.workbuddy] : []), ...(cred.m365 ? [cred.m365] : [])])).digest("hex");
+  return createHash("sha256").update(JSON.stringify([cred.refresh, cred.access, cred.expires, ...(cred.workbuddy ? [cred.workbuddy] : []), ...(cred.m365 ? [cred.m365] : []), ...(cred.githubCopilotHost ? [cred.githubCopilotHost] : [])])).digest("hex");
 }
 
 function anthropicCredentialFingerprint(account: ProviderAccount): string {
@@ -380,15 +164,21 @@ export function anthropicCredentialEvidenceKey(account: ProviderAccount): string
 }
 
 /** Load and normalize the OAuth auth store with hardened permissions, and hand the result to the opt-in decision-quota slot (a no-op unless JEV quota signals are active). */
-function loadAuthStoreInternal(): { store: AuthStore; hadLegacy: boolean } {
+function loadAuthStoreInternal(forWrite = false): { store: AuthStore; hadLegacy: boolean } {
   const path = getAuthStorePath();
   hardenConfigDir();
   hardenExistingSecret(path);
-  if (!existsSync(path)) { notifyAuthStoreLoaded({}); return { store: {}, hadLegacy: false }; }
   let result: { store: AuthStore; hadLegacy: boolean };
   try {
     result = normalizeAuthStore(JSON.parse(readFileSync(path, "utf-8")));
-  } catch {
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") {
+      notifyAuthStoreLoaded({});
+      return { store: {}, hadLegacy: false };
+    }
+    // A system error code means the file was not read, so a writer must not save the empty fallback.
+    if (forWrite && code) throw error;
     backupInvalidConfig(path);
     notifyAuthStoreLoaded({});
     return { store: {}, hadLegacy: false };
@@ -452,32 +242,6 @@ function persist(store: AuthStore): void {
   hardenConfigDir();
   publishCredentialSync(() => atomicWriteFile(getAuthStorePath(), JSON.stringify(store, null, 2) + "\n"));
   notifyAuthStoreLoaded(store);
-}
-
-export class OAuthFileLockError extends Error { readonly code = "OAUTH_FILE_LOCK_UNAVAILABLE"; constructor(message: string, options?: { cause?: unknown }) { super(message, options); this.name = "OAuthFileLockError"; } }
-interface LockSnapshot { bytes: string; dev: bigint; ino: bigint; mtimeMs: number; mtimeNs: bigint; size: bigint }
-export interface OAuthFileLockOptions { path: string; waitTimeoutMs?: number; staleAfterMs?: number; pollMinMs?: number; pollMaxMs?: number; sleep?: (ms: number) => Promise<void>; now?: () => number; random?: () => number; beforeStaleUnlink?: () => void; beforeReleaseUnlink?: () => void; beforeFailedCreateUnlink?: () => void; writeMetadata?: (fd: number, bytes: string) => void }
-export interface OAuthFileLockGuard { readonly ownerId: string; release(): void }
-function errorCode(error: unknown): string | undefined { return error && typeof error === "object" && "code" in error ? String((error as { code?: unknown }).code) : undefined; }
-function snapshot(path: string): LockSnapshot { const bytes = readFileSync(path, "utf8"); const s = statSync(path, { bigint: true }); return { bytes, dev:s.dev, ino:s.ino, mtimeMs:statTimeMs(s.mtimeNs), mtimeNs:s.mtimeNs, size:s.size }; }
-function sameSnapshot(a: LockSnapshot,b: LockSnapshot): boolean { return a.bytes===b.bytes&&a.dev===b.dev&&a.ino===b.ino&&a.mtimeNs===b.mtimeNs&&a.size===b.size; }
-function sameFd(a: LockSnapshot,b: import("node:fs").BigIntStats): boolean { return a.dev===b.dev&&a.ino===b.ino&&a.mtimeNs===b.mtimeNs&&a.size===b.size; }
-export function createOAuthFileLock(options: OAuthFileLockOptions): { acquire(): Promise<OAuthFileLockGuard> } {
- const wait=options.waitTimeoutMs??5000, stale=options.staleAfterMs??120000, min=options.pollMinMs??25,max=options.pollMaxMs??100,sleep=options.sleep??(ms=>Bun.sleep(ms)),now=options.now??Date.now,random=options.random??Math.random,write=options.writeMetadata??((fd,b)=>writeFileSync(fd,b,"utf8"));
- if(wait<0||stale<=0||min<0||max<min) throw new OAuthFileLockError("Invalid OAuth file-lock timing options");
- return { async acquire() { hardenConfigDir(); recordOwnedConfigPath(getConfigDir(),options.path); if(!existsSync(getConfigDir())) mkdirSync(getConfigDir(),{recursive:true,mode:0o700}); const ownerId=randomUUID(),started=now(); for(;;){ let fd:number|undefined; try { fd=openSync(options.path,"wx",0o600); const bytes=`${JSON.stringify({version:1,ownerId,pid:process.pid,createdAt:now()})}\n`; write(fd,bytes); const fs=fstatSync(fd,{bigint:true}); closeSync(fd); fd=undefined; const owned=snapshot(options.path); if(owned.bytes!==bytes||!sameFd(owned,fs)) throw new OAuthFileLockError("OAuth lock changed during creation"); let released=false; return {ownerId,release(){if(released)return;released=true;try{const a=snapshot(options.path);if(!sameSnapshot(owned,a))return;options.beforeReleaseUnlink?.();const b=snapshot(options.path);if(sameSnapshot(owned,b))unlinkSync(options.path);}catch(e){if(errorCode(e)!=="ENOENT")console.warn(`[oauth] lock release failed: ${e instanceof Error?e.message:String(e)}`);}}}; } catch(e) { if(fd!==undefined){let fs;try{fs=fstatSync(fd,{bigint:true});}catch{/* best effort: no identity, no cleanup */}try{closeSync(fd);}catch{/* best effort */}if(fs)try{const a=snapshot(options.path);if(sameFd(a,fs)){options.beforeFailedCreateUnlink?.();const b=snapshot(options.path);if(sameSnapshot(a,b)&&sameFd(b,fs))unlinkSync(options.path);}}catch{/* best-effort cleanup of our own failed create */}} if(errorCode(e)!=="EEXIST")throw e instanceof OAuthFileLockError?e:new OAuthFileLockError("Could not create OAuth file lock",{cause:e}); }
- try{const a=snapshot(options.path);let created=a.mtimeMs;try{const p=JSON.parse(a.bytes);if(typeof p.createdAt==="number")created=Math.max(created,p.createdAt);}catch{/* unparsable metadata: fall back to mtime */}if(now()-created>stale){options.beforeStaleUnlink?.();const b=snapshot(options.path);if(sameSnapshot(a,b))unlinkSync(options.path);continue;}}catch(e){if(errorCode(e)==="ENOENT")continue;throw new OAuthFileLockError("Could not inspect OAuth file lock",{cause:e});} const elapsed=now()-started;if(elapsed>=wait)throw new OAuthFileLockError(`Timed out after ${wait}ms waiting for OAuth file lock`);await sleep(Math.min(wait-elapsed,min+Math.floor(random()*(max-min+1)))); } } };
-}
-/** Wait long enough for slow IdP refreshes (e.g. Cursor 15s × 3 attempts) before timing out. */
-export const OAUTH_REFRESH_LOCK_WAIT_MS = 60_000;
-
-export function createOAuthRefreshIntentLock(provider:string,accountId:string,overrides:Partial<OAuthFileLockOptions>={}) {
-  return createOAuthFileLock({
-    path: getAuthRefreshIntentLockPath(provider, accountId),
-    staleAfterMs: 120000,
-    waitTimeoutMs: OAUTH_REFRESH_LOCK_WAIT_MS,
-    ...overrides,
-  });
 }
 
 /**
@@ -603,13 +367,23 @@ function normalizeCredential(cred: unknown): OAuthCredentials | null {
   if (Number.isSafeInteger(candidate.loginEndsAt) && candidate.loginEndsAt! > 0) normalized.loginEndsAt = candidate.loginEndsAt;
   if (isCredentialSource(candidate.source)) normalized.source = candidate.source;
   if (typeof candidate.projectId === "string" && candidate.projectId.length > 0) normalized.projectId = candidate.projectId;
+  let copilotHost: string | undefined;
+  if (candidate.githubCopilotHost !== undefined) {
+    copilotHost = normalizeGithubCopilotHost(candidate.githubCopilotHost);
+    // Fail closed: never strip an invalid persisted host and silently downgrade to github.com.
+    if (!copilotHost) return null;
+    normalized.githubCopilotHost = copilotHost;
+  }
   if (typeof candidate.apiBaseUrl === "string" && candidate.apiBaseUrl.length > 0) {
     // Persist only allowlisted origins; drop anything else so auth.json cannot
     // become an SSRF springboard across reloads. Copilot and Devin are the two
     // providers whose host comes back from the network, and each owns its own
     // allowlist.
     const validated =
-      validateCopilotApiBaseUrl(candidate.apiBaseUrl) ?? validateDevinApiBaseUrl(candidate.apiBaseUrl);
+      (copilotHost !== undefined
+        ? validateCopilotApiBaseUrl(candidate.apiBaseUrl, copilotHost)
+        : validateCopilotApiBaseUrl(candidate.apiBaseUrl))
+      ?? validateDevinApiBaseUrl(candidate.apiBaseUrl);
     if (validated) normalized.apiBaseUrl = validated;
   }
   if (candidate.kiro && typeof candidate.kiro === "object") {
@@ -941,7 +715,7 @@ function serializeMutation<T>(work: () => Promise<T>, retainedValues: readonly u
   return result;
 }
 export function mutateStore<T>(fn:(store:AuthStore)=>T|Promise<T>, retainedValues: readonly unknown[] = [], options?: { waitMs?: number; assertBeforePersist?: () => void; scrubLegacyBackup?: (result: T) => readonly string[]; finalizeResult?: (result: T, store: AuthStore) => void; afterPersist?: (result: T) => void; withConfigLock?: boolean }):Promise<T>{return serializeMutation(async()=>{const guard=await createOAuthFileLock({path:getAuthStoreLockPath(),staleAfterMs:30000}).acquire();try{
-    const { store, hadLegacy } = loadAuthStoreInternal();
+    const { store, hadLegacy } = loadAuthStoreInternal(true);
     if (hadLegacy) backupLegacyOnce();
     const selections = new Map(Object.entries(store).map(([provider, set]) => [provider, {
       set,
@@ -1512,6 +1286,27 @@ export function captureOAuthAccountSelection(provider: string): OAuthAccountSele
 }
 
 /**
+ * Revisions this process created by moving the active account automatically, each with the revision
+ * its line of automatic moves started from. A manual choice, a pause, a policy edit, a removal and
+ * another process create revisions that are not in here, so each of them starts a new line.
+ */
+const automaticSelectionLines = new Map<string, string>();
+const MAX_AUTOMATIC_SELECTION_LINES = 1024;
+const selectionLine = (provider: string, revision: string | undefined): string =>
+  revision === undefined ? `unset:${provider}` : automaticSelectionLines.get(revision) ?? revision;
+
+/**
+ * Whether only automatic rotation lies between two selections. The pool moves the active account for
+ * every conversation it places, so a request whose own account is still usable must not lose it, or
+ * its proposal, because another request was placed in the meantime.
+ */
+export function sameAutomaticSelectionLine(provider: string, left: OAuthAccountSelection, right: OAuthAccountSelection): boolean {
+  if (left.revision === right.revision) return left.accountId === right.accountId;
+  provider = oauthCredentialSlot(provider);
+  return selectionLine(provider, left.revision) === selectionLine(provider, right.revision);
+}
+
+/**
  * Shared manual/automatic selection owner. An expected snapshot marks an automatic
  * proposal: validating an unchanged selection preserves its revision. An unconditional
  * (manual) selection always advances it, even when reselecting the current account.
@@ -1521,6 +1316,8 @@ export async function commitOAuthAccountSelection(
   accountId: string,
   options: {
     expectedSelection?: OAuthAccountSelection;
+    /** Accept a selection that other requests moved automatically since `expectedSelection` was read. */
+    allowAutomaticMoves?: boolean;
     expectedCredentialGeneration?: string;
     requireUsableAccount?: boolean;
   } = {},
@@ -1528,9 +1325,10 @@ export async function commitOAuthAccountSelection(
   provider = oauthCredentialSlot(provider);
   // Snapshot caller-owned options before waiting for the serialized writer.
   const expected = options.expectedSelection ? { ...options.expectedSelection } : undefined;
-  const { expectedCredentialGeneration, requireUsableAccount } = options;
+  const { expectedCredentialGeneration, requireUsableAccount, allowAutomaticMoves } = options;
   const valid = (set: ProviderAccountSet): boolean => {
-    if (expected && (set.activeAccountId !== expected.accountId || set.selectionRevision !== expected.revision)) return false;
+    if (expected && (set.activeAccountId !== expected.accountId || set.selectionRevision !== expected.revision)
+      && !(allowAutomaticMoves && sameAutomaticSelectionLine(provider, expected, accountSelection(set)))) return false;
     const account = set.accounts.find(account => account.id === accountId);
     if (!account || account.paused === true || (requireUsableAccount && account.needsReauth === true)) return false;
     return expectedCredentialGeneration === undefined || credentialGeneration(account.credential) === expectedCredentialGeneration;
@@ -1538,7 +1336,8 @@ export async function commitOAuthAccountSelection(
   // A dispatch on the active account consumes a pending manual choice once; that takes the writer.
   const pendingManual = (set: ProviderAccountSet | null | undefined) =>
     set?.manualSelectionRevision !== undefined && set.manualSelectionRevision === set.selectionRevision;
-  if (expected?.accountId === accountId && !pendingManual(getAccountSet(provider))) {
+  const unchanged = allowAutomaticMoves ? getAccountSet(provider)?.activeAccountId : expected?.accountId;
+  if (expected && unchanged === accountId && !pendingManual(getAccountSet(provider))) {
     // Ordinary admission is one synchronous read/validation, with no await, writer
     // queue, or persistence. A changed selection must still take the guarded writer.
     const set = getAccountSet(provider);
@@ -1552,8 +1351,13 @@ export async function commitOAuthAccountSelection(
       return accountSelection(set);
     }
     if (!expected || set.activeAccountId !== accountId) {
+      const line = selectionLine(provider, set.selectionRevision);
       set.activeAccountId = accountId;
       set.selectionRevision = randomUUID();
+      if (expected) {
+        automaticSelectionLines.set(set.selectionRevision, line);
+        if (automaticSelectionLines.size > MAX_AUTOMATIC_SELECTION_LINES) automaticSelectionLines.delete(automaticSelectionLines.keys().next().value!);
+      }
       delete set.priorityRevision;
       // Only an operator's choice (no expected selection) is a pending manual choice. Only the
       // Anthropic pool restores one after a restart, so other providers never carry the marker.
@@ -1858,7 +1662,7 @@ export async function markAccountNeedsReauth(
   writerGeneration = captureConfigGeneration(),
 ): Promise<void> {
   provider = oauthCredentialSlot(provider);
-  if (writerGeneration < lastReconciledGeneration && !liveOAuthAccountKeys.has(oauthAccountKey(provider, accountId))) return;
+  if (generationWriterIsStale(writerGeneration, lastReconciledGeneration, () => liveOAuthAccountKeys.has(oauthAccountKey(provider, accountId)))) return;
   await mutateStore(store => {
     const account = store[provider]?.accounts.find(a => a.id === accountId);
     if (!account) return;
@@ -1876,7 +1680,7 @@ export async function markAccountNeedsReauth(
 export async function mergeAccountCredential(provider:string,accountId:string,credential:OAuthCredentials,opts:{expectedGeneration?:string;afterPrePersistRead?:()=>void|Promise<void>;assertOwnership?: (store: AuthStore) => void;keepReauthMarkedAfterDispatch?:boolean}={}):Promise<{superseded:false}|{superseded:true;stored:OAuthCredentials}>{provider=oauthCredentialSlot(provider);const safe=normalizeCredential(credential);if(!safe)throw new Error("Refusing to persist invalid OAuth credential");if(isAnthropicInstanceId(provider))assertAnthropicCredentialSource(provider,safe);return await mutateStore(async store=>{await opts.afterPrePersistRead?.();const account=store[provider]?.accounts.find(x=>x.id===accountId);if(!account)throw new Error(`OAuth account disappeared before persist: ${provider}`);if(opts.expectedGeneration!==undefined&&credentialGeneration(account.credential)!==opts.expectedGeneration)return{superseded:true,stored:account.credential};opts.assertOwnership?.(store);account.credential=safe;delete account.refreshAttentionGeneration;if(account.needsReauthReason!=="verify_account"&&!(opts.keepReauthMarkedAfterDispatch&&account.needsReauth)){delete account.needsReauth;delete account.needsReauthReason;}return{superseded:false};},[provider,accountId,safe,opts.expectedGeneration]);}
 // A late refresh failure must not change an operator-paused account's health. Check under
 // the mutation lock, not before awaiting it, so a concurrent pause cannot be overwritten.
-export async function markAccountNeedsReauthIfGeneration(provider:string,accountId:string,generation:string,writerGeneration=captureConfigGeneration(),reason?:"verify_account"|"tos_violation",isCurrent?:(store:AuthStore)=>boolean):Promise<boolean>{provider=oauthCredentialSlot(provider);const key=oauthAccountKey(provider,accountId);if(writerGeneration<lastReconciledGeneration&&!liveOAuthAccountKeys.has(key))return false;return await mutateStore(store=>{const account=store[provider]?.accounts.find(x=>x.id===accountId);if(!account?.credential||account.paused||credentialGeneration(account.credential)!==generation)return false;if(writerGeneration<lastReconciledGeneration&&!liveOAuthAccountKeys.has(key))return false;if(isCurrent&&!isCurrent(store))return false;account.needsReauth=true;applyReauthReason(account,reason);return true;},[provider,accountId,generation]);}
+export async function markAccountNeedsReauthIfGeneration(provider:string,accountId:string,generation:string,writerGeneration=captureConfigGeneration(),reason?:"verify_account"|"tos_violation",isCurrent?:(store:AuthStore)=>boolean):Promise<boolean>{provider=oauthCredentialSlot(provider);const key=oauthAccountKey(provider,accountId);if(generationWriterIsStale(writerGeneration, lastReconciledGeneration,() => liveOAuthAccountKeys.has(key)))return false;return await mutateStore(store=>{const account=store[provider]?.accounts.find(x=>x.id===accountId);if(!account?.credential||account.paused||credentialGeneration(account.credential)!==generation)return false;if(generationWriterIsStale(writerGeneration, lastReconciledGeneration,() => liveOAuthAccountKeys.has(key)))return false;if(isCurrent&&!isCurrent(store))return false;account.needsReauth=true;applyReauthReason(account,reason);return true;},[provider,accountId,generation]);}
 
 /** Attention is projected only; refresh selection continues to use the stored terminal flag. */
 export function accountNeedsReauthForStatus(provider: string, account: ProviderAccount, now = Date.now()): boolean {
@@ -1893,7 +1697,7 @@ export async function markAccountRefreshAttentionIfGeneration(
   return await mutateStore(store => {
     const account = store[provider]?.accounts.find(a => a.id === accountId);
     if (!account || account.paused || credentialGeneration(account.credential) !== generation) return false;
-    if (writerGeneration < lastReconciledGeneration && !liveOAuthAccountKeys.has(key)) return false;
+    if (generationWriterIsStale(writerGeneration, lastReconciledGeneration, () => liveOAuthAccountKeys.has(key))) return false;
     account.refreshAttentionGeneration = generation;
     return true;
   }, [provider, accountId, generation]);

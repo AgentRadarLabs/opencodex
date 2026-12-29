@@ -6,6 +6,7 @@ import {
   existsSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   truncateSync,
@@ -19,17 +20,23 @@ import {
   appendUsageEntry,
   currentUsageLogRevision,
   normalizeUsageEntryForTest,
+  persistedUsageLogIdentityMatches,
+  reconcilePersistedUsageLogRevision,
   resetUsageReadCacheForTests,
+  setPersistedLedgerIdentityPlatformForTests,
   usageLogPath,
   type PersistedUsageAttempt,
   type PersistedUsageEntry,
 } from "../../src/usage/log";
 import {
   closeRequestHistoryIndex,
+  openRequestHistoryIndex,
+  persistedSourceIdentityMatches,
   queryRequestHistory,
   rebuildRequestHistoryIndex,
   requestHistoryDb,
   requestHistoryRowById,
+  setRequestHistoryIntegrityOptionsForTests,
   sourceIdentityMatches,
   REQUEST_HISTORY_MAX_RECORD_BYTES,
   REQUEST_HISTORY_MAX_PAGE_SIZE,
@@ -38,6 +45,8 @@ import {
 import { InvalidCursorError } from "../../src/routing/history/cursor";
 import { metaValue, recordSourceMeta, resetAndCreateSchema, setMeta } from "../../src/routing/history/ingest";
 import { HISTORY_DB_FILENAME, HISTORY_SCHEMA_VERSION } from "../../src/routing/history/schema";
+import { NAME_REF_SQL } from "../../src/routing/history/names";
+import { HISTORY_PAGE_ORDER, ROW_LOCATION_COLUMNS } from "../../src/routing/history/query-sql";
 import { getConfigDir } from "../../src/config";
 import { flushConfigDirHardeningForTests } from "../../src/config/paths";
 import { flushWindowsSecretAclReapsBeforeRemoval } from "../../src/lib/windows-secret-acl";
@@ -83,6 +92,8 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  setPersistedLedgerIdentityPlatformForTests(undefined);
+  setRequestHistoryIntegrityOptionsForTests(undefined);
   closeRequestHistoryIndex();
   // Management/config reads may still own a Windows ACL child after the query ends.
   await flushConfigDirHardeningForTests();
@@ -110,6 +121,80 @@ async function apiGet(path: string): Promise<Response> {
 }
 
 describe("request-history index (RI-02)", () => {
+  test("classifier stages filter before lookahead and page sparse equal-time rows exactly once", async () => {
+    appendUsageEntry(entry("first-stage1", 1000, "a", "m1", { classifierStage: "stage1" }));
+    for (let index = 0; index < 130; index += 1) appendUsageEntry(entry(`ordinary-${index}`, 1000));
+    appendUsageEntry(entry("stage2", 1000, "a", "m1", { classifierStage: "stage2" }));
+    appendUsageEntry(entry("last-stage1", 1000, "a", "m1", { classifierStage: "stage1" }));
+    appendUsageEntry(entry("other-provider", 1000, "b", "m1", { classifierStage: "stage1" }));
+    for (const [classifierStage, expected] of [
+      ["all", ["last-stage1", "stage2", "first-stage1"]],
+      ["stage1", ["last-stage1", "first-stage1"]],
+      ["stage2", ["stage2"]],
+    ] as const) {
+      const seen: string[] = [];
+      let cursor: string | undefined;
+      for (let pageNumber = 0; pageNumber < 5; pageNumber += 1) {
+        const page = await queryRequestHistory({ classifierStage, provider: "a", model: "m1", from: 1000, to: 1000 }, cursor, 1);
+        expect(page.rows).toHaveLength(1);
+        seen.push(page.rows[0]!.requestId);
+        expect(page.hasMore).toBe(seen.length < expected.length);
+        expect(page.nextCursor !== undefined).toBe(page.hasMore);
+        cursor = page.nextCursor;
+        if (!page.hasMore) break;
+      }
+      expect(seen).toEqual([...expected]);
+    }
+    const unfiltered = await queryRequestHistory({}, undefined, 100);
+    expect(unfiltered.rows).toHaveLength(100);
+    expect(unfiltered.hasMore).toBe(true);
+    const remainder = await queryRequestHistory({}, unfiltered.nextCursor, 100);
+    expect(remainder.rows).toHaveLength(34);
+    expect(remainder.hasMore).toBe(false);
+    expect(new Set([...unfiltered.rows, ...remainder.rows].map(row => row.requestId)).size).toBe(134);
+    expect((await queryRequestHistory({ classifierStage: "all", provider: "missing" }, undefined, 1)).rows).toEqual([]);
+    expect((await queryRequestHistory({ classifierStage: "stage2", from: 1001 }, undefined, 1)).rows).toEqual([]);
+    appendUsageEntry(entry("appended-stage2", 1001, "a", "m1", { classifierStage: "stage2" }));
+    expect((await queryRequestHistory({ classifierStage: "stage2" }, undefined, 1)).rows.map(row => row.requestId)).toEqual(["appended-stage2"]);
+  });
+
+  test("history API validates closed classifier selectors before index readiness", async () => {
+    for (const selector of ["", "unknown", "STAGE1", "stage1&classifierStage=stage2", "all&classifierStage=all"]) {
+      const response = await apiGet(`/api/request-history?classifierStage=${selector}`);
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ error: { code: "invalid_classifier_stage" } });
+      expect(existsSync(join(getConfigDir(), HISTORY_DB_FILENAME))).toBe(false);
+    }
+    appendUsageEntry(entry("ordinary", 1000));
+    appendUsageEntry(entry("marked", 1000, "a", "m1", { classifierStage: "stage1" }));
+    for (const [selector, expected] of [["all", ["marked"]], ["stage1", ["marked"]], ["stage2", []]] as const) {
+      const response = await apiGet(`/api/request-history?classifierStage=${selector}&limit=1`);
+      expect(response.status).toBe(200);
+      const body = await response.json();
+      expect(body.entries.map((row: { requestId: string }) => row.requestId)).toEqual([...expected]);
+      expect(body.classifierStage).toBe(selector);
+      const empty = await apiGet(`/api/request-history?classifierStage=${selector}&provider=missing`);
+      expect(await empty.json()).toMatchObject({ entries: [], classifierStage: selector });
+    }
+    for (const selector of ["all", "stage1", "stage2"] as const) {
+      appendUsageEntry(entry(`next-${selector}-a`, 2000, "a", "m1", { classifierStage: selector === "all" ? "stage1" : selector }));
+      appendUsageEntry(entry(`next-${selector}-b`, 2000, "a", "m1", { classifierStage: selector === "all" ? "stage2" : selector }));
+      const firstResponse = await apiGet(`/api/request-history?classifierStage=${selector}&limit=1`);
+      const page = await firstResponse.json();
+      expect(page.classifierStage).toBe(selector);
+      expect(page.hasMore).toBe(true);
+      const nextResponse = await apiGet(`/api/request-history?classifierStage=${selector}&limit=1&cursor=${encodeURIComponent(page.nextCursor)}`);
+      const nextPage = await nextResponse.json();
+      expect(nextPage.classifierStage).toBe(selector);
+      expect(nextPage.entries).toHaveLength(1);
+    }
+    const unfiltered = await apiGet("/api/request-history?limit=1");
+    const first = await unfiltered.json();
+    expect(first).not.toHaveProperty("classifierStage");
+    const next = await apiGet(`/api/request-history?limit=1&cursor=${encodeURIComponent(first.nextCursor)}`);
+    expect(await next.json()).not.toHaveProperty("classifierStage");
+  });
+
   test("SQLite source identities distinguish adjacent device and inode ids above 2^53", () => {
     appendUsageEntry(entry("exact-id", 1234, "a", "m1"));
     const revision = currentUsageLogRevision()!;
@@ -289,7 +374,7 @@ describe("request-history index (RI-02)", () => {
     closeRequestHistoryIndex();
     const { Database } = await import("bun:sqlite");
     const db = new Database(join(getConfigDir(), HISTORY_DB_FILENAME));
-    db.query("UPDATE requests SET requested_model = ? WHERE request_id = 'legacy-selector'").run(selector);
+    db.query("UPDATE history_names SET value = ? WHERE id = (SELECT requested_model_ref FROM history_rows WHERE request_id = 'legacy-selector')").run(selector);
     db.query("UPDATE schema_meta SET value = '1' WHERE key = 'schema_version'").run();
     db.close();
 
@@ -311,7 +396,8 @@ describe("request-history index (RI-02)", () => {
     const search = (query: string, cursor?: string) =>
       queryRequestHistory({ conversationId: query, provider: "one", from: 90 }, cursor, 2);
     const first = await search(link);
-    expect(first.rows.map(r => r.requestId)).toEqual(["c", "b"]);
+    // Rows sharing a timestamp come in reverse ledger order.
+    expect(first.rows.map(r => r.requestId)).toEqual(["b", "c"]);
     expect(first.hasMore).toBe(true);
     const last = await search(link, first.nextCursor);
     expect(last.rows.map(r => r.requestId)).toEqual(["a"]);
@@ -323,7 +409,7 @@ describe("request-history index (RI-02)", () => {
     const response = await apiGet(`/api/request-history?${params}`);
     expect(response.status).toBe(200);
     const body = await response.json() as { entries: Array<{ requestId: string }>; nextCursor: string };
-    expect(body.entries.map(row => row.requestId)).toEqual(["c", "b"]);
+    expect(body.entries.map(row => row.requestId)).toEqual(["b", "c"]);
     expect(body.nextCursor).toBe(first.nextCursor!);
   });
 
@@ -341,8 +427,8 @@ describe("request-history index (RI-02)", () => {
     expect(await lookup("")).toEqual([]);
   });
 
-  test("API key, conversation and profile pages read their index in order without a sort (#9103)", async () => {
-    // Equal timestamps check that request_id DESC still breaks ties across cursor pages.
+  test("every single-filter page reads its index in order without a sort (#9103)", async () => {
+    // Equal timestamps check that ledger order still breaks ties across cursor pages.
     for (const [id, timestamp, key] of [["k1", 1000, "key-a"], ["k2", 2000, "key-b"], ["k3", 3000, "key-a"], ["k4", 3000, "key-a"], ["k5", 4000, "key-a"]] as const) {
       appendUsageEntry(entry(id, timestamp, "a", "m1", { apiKeyId: key, conversationId: `conv-${key}` }));
     }
@@ -357,7 +443,7 @@ describe("request-history index (RI-02)", () => {
     try {
       byConversation = await queryRequestHistory({ conversationId: "conv-key-a" }, undefined, 10);
       conversationSql = querySpy.mock.calls.map(([sql]) => sql)
-        .find(sql => sql.includes("conversation_id = ?") && sql.includes("ORDER BY timestamp DESC"));
+        .find(sql => sql.includes("conversation_ref = ") && sql.includes("ORDER BY timestamp DESC"));
     } finally {
       querySpy.mockRestore();
     }
@@ -369,12 +455,15 @@ describe("request-history index (RI-02)", () => {
       const lookupPlan = db.query(`EXPLAIN QUERY PLAN ${conversationSql!}`).all(
         ...Array.from(conversationSql!.matchAll(/\?/g), () => 1),
       ) as Array<{ detail: string }>;
-      expect(lookupPlan.some(row => row.detail.includes("idx_requests_conversation"))).toBe(true);
+      expect(lookupPlan.some(row => row.detail.includes("idx_history_conversation"))).toBe(true);
       expect(lookupPlan.some(row => row.detail.includes("TEMP B-TREE"))).toBe(false);
-      for (const [column, index] of [["api_key_id", "idx_requests_api_key"], ["conversation_id", "idx_requests_conversation"], ["profile_id", "idx_requests_profile"]]) {
-        for (const extra of ["", " AND timestamp >= 0 AND timestamp <= 9999", " AND (timestamp < 3000 OR (timestamp = 3000 AND request_id < 'k4'))"]) {
+      for (const [column, index] of [
+        ["api_key_ref", "idx_history_api_key"], ["conversation_ref", "idx_history_conversation"], ["profile_ref", "idx_history_profile"],
+        ["provider_ref", "idx_history_provider"], ["model_ref", "idx_history_model"], ["requested_model_ref", "idx_history_requested_model"],
+      ]) {
+        for (const extra of ["", " AND timestamp >= 0 AND timestamp <= 9999", " AND (timestamp < 3000 OR (timestamp = 3000 AND byte_offset < 400))"]) {
           const plan = (db.query(
-            `EXPLAIN QUERY PLAN SELECT row_json, timestamp, request_id FROM requests WHERE ${column} = ?${extra} ORDER BY timestamp DESC, request_id DESC LIMIT ?`,
+            `EXPLAIN QUERY PLAN SELECT ${ROW_LOCATION_COLUMNS} FROM history_rows WHERE ${column} = ${NAME_REF_SQL}${extra} ${HISTORY_PAGE_ORDER} LIMIT ?`,
           ).all("x", 51) as Array<{ detail: string }>).map(row => row.detail).join("\n");
           expect(plan).toContain(`USING INDEX ${index} (${column}=?`);
           expect(plan).not.toContain("TEMP B-TREE");
@@ -382,29 +471,6 @@ describe("request-history index (RI-02)", () => {
       }
     } finally {
       db.close();
-    }
-  });
-
-  test("upgrading a version-two index rebuilds the single-column filter indexes in timestamp order", async () => {
-    appendUsageEntry(entry("v2-row", 1000, "a", "m1", { apiKeyId: "key-a" }));
-    await queryRequestHistory({}, undefined, 10);
-    closeRequestHistoryIndex();
-    const dbFile = join(getConfigDir(), HISTORY_DB_FILENAME);
-    const legacy = new Database(dbFile);
-    legacy.exec("DROP INDEX idx_requests_api_key; CREATE INDEX idx_requests_api_key ON requests(api_key_id);");
-    legacy.query("UPDATE schema_meta SET value = '2' WHERE key = 'schema_version'").run();
-    legacy.close();
-
-    const page = await queryRequestHistory({ apiKeyId: "key-a" }, undefined, 10);
-    expect(page.rows.map(row => row.requestId)).toEqual(["v2-row"]);
-    expect(page.meta.schemaVersion).toBe(HISTORY_SCHEMA_VERSION);
-    expect(page.meta.lastError).toContain("rebuilt");
-    const upgraded = new Database(dbFile, { readonly: true });
-    try {
-      const { sql } = upgraded.query("SELECT sql FROM sqlite_master WHERE name = 'idx_requests_api_key'").get() as { sql: string };
-      expect(sql).toContain("api_key_id, timestamp DESC, request_id DESC");
-    } finally {
-      upgraded.close();
     }
   });
 
@@ -530,6 +596,25 @@ describe("request-history index (RI-02)", () => {
     appendUsageEntry(entry("sel-literal", 3000, "a", "m1", { requestedModel: persistedA }));
     const aliased = await queryRequestHistory({ requestedModel: persistedA }, undefined, 10);
     expect(aliased.rows.map(row => row.requestId).sort()).toEqual(["sel-a", "sel-literal"]);
+  });
+
+  test("history keeps alpha search distinct from an unclassified request with the same model", async () => {
+    appendUsageEntry(entry("older", 1000, "a", "m1", { usageStatus: "unreported" }));
+    appendUsageEntry(entry("search", 2000, "a", "m1", { usageStatus: "unreported", requestKind: "alpha_search" }));
+    const page = await apiGet("/api/request-history?model=m1");
+    expect(page.status).toBe(200);
+    const { entries } = await page.json() as { entries: Record<string, unknown>[] };
+    expect(entries.map(row => row.requestId)).toEqual(["search", "older"]);
+    const expected = {
+      requestKind: "alpha_search", model: "m1", usageStatus: "unreported",
+      displayMetrics: { cost: { kind: "unavailable", reason: "usage_missing" } },
+    };
+    expect(entries[0]).toMatchObject(expected);
+    expect(entries[0]).not.toHaveProperty("totalTokens");
+    expect(entries[1]).not.toHaveProperty("requestKind");
+    const detail = await apiGet("/api/request-history/search");
+    expect(detail.status).toBe(200);
+    expect(await detail.json()).toMatchObject(expected);
   });
 
   test("row-by-id returns the canonical entry and unknown ids 404 through the API", async () => {
@@ -686,7 +771,7 @@ describe("request-history index (RI-02)", () => {
     const fallback = await queryRequestHistory({ fallback: true }, undefined, 10);
     expect(fallback.rows.map(row => row.requestId)).toEqual(["attempts-fallback"]);
     const counts = requestHistoryDb().query(
-      "SELECT request_id, attempt_count FROM requests ORDER BY request_id",
+      "SELECT request_id, attempt_count FROM history_rows ORDER BY request_id",
     ).all() as Array<{ request_id: string; attempt_count: number }>;
     expect(counts).toEqual([
       { request_id: "attempts-absent", attempt_count: 1 },
@@ -696,5 +781,204 @@ describe("request-history index (RI-02)", () => {
       { request_id: "attempts-invalid", attempt_count: 0 },
       { request_id: "attempts-nonphysical", attempt_count: 0 },
     ]);
+  });
+
+  test("persisted ledger identity tolerates macOS/APFS reboot device drift while staying strict elsewhere", () => {
+    appendUsageEntry(entry("apfs-id", 1234, "a", "m1"));
+    const revision = currentUsageLogRevision()!;
+    const drifted = { ...revision, dev: String(BigInt(revision.dev) + 1n) };
+
+    expect(persistedUsageLogIdentityMatches(drifted, revision, "darwin")).toBe(true);
+    expect(persistedUsageLogIdentityMatches({ ...drifted, dev: "" }, revision, "darwin")).toBe(false);
+    expect(persistedUsageLogIdentityMatches({ ...drifted, ino: String(BigInt(revision.ino) + 1n) }, revision, "darwin")).toBe(false);
+    expect(persistedUsageLogIdentityMatches({ ...drifted, ino: "0" }, { ...revision, ino: "0" }, "darwin")).toBe(false);
+    expect(persistedUsageLogIdentityMatches({ ...drifted, birthtimeMs: 0 }, { ...revision, birthtimeMs: 0 }, "darwin")).toBe(false);
+    expect(persistedUsageLogIdentityMatches({ ...revision, birthtimeMs: 0 }, { ...revision, birthtimeMs: 0 }, "darwin")).toBe(true);
+    expect(persistedUsageLogIdentityMatches({ ...drifted, birthtimeMs: revision.birthtimeMs + 1 }, revision, "darwin")).toBe(false);
+    expect(persistedUsageLogIdentityMatches({ ...drifted, path: `${revision.path}.other` }, revision, "darwin")).toBe(false);
+    expect(persistedUsageLogIdentityMatches(drifted, revision, "linux")).toBe(false);
+    expect(persistedUsageLogIdentityMatches(drifted, revision, "win32")).toBe(false);
+
+    expect(reconcilePersistedUsageLogRevision(drifted, revision, "darwin")?.dev).toBe(revision.dev);
+    expect(reconcilePersistedUsageLogRevision(drifted, revision, "linux")?.dev).toBe(drifted.dev);
+
+    const db = new Database(":memory:");
+    try {
+      resetAndCreateSchema(db);
+      recordSourceMeta(db, drifted);
+      expect(sourceIdentityMatches(db, revision)).toBe(false);
+      expect(persistedSourceIdentityMatches(db, revision, "darwin")).toBe(true);
+      expect(persistedSourceIdentityMatches(db, revision, "linux")).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("reuses and reconciles routing-history.sqlite across macOS/APFS device drift without rebuilding", async () => {
+    for (const row of seedRows(4, 1000)) appendUsageEntry(row);
+    await queryRequestHistory({}, undefined, 10);
+    closeRequestHistoryIndex();
+
+    const dbFile = join(getConfigDir(), HISTORY_DB_FILENAME);
+    const live = currentUsageLogRevision()!;
+    const driftedDev = String(BigInt(live.dev) + 7n);
+    let db = new Database(dbFile);
+    try {
+      setMeta(db, "source_dev", driftedDev);
+      setMeta(db, "reuse_marker", "preserve-apfs");
+    } finally {
+      db.close();
+    }
+
+    setPersistedLedgerIdentityPlatformForTests("darwin");
+    const page = await queryRequestHistory({}, undefined, 10);
+    expect(page.rows.map(row => row.requestId)).toEqual(["req-3", "req-2", "req-1", "req-0"]);
+    expect((await requestHistoryRowById("req-2"))?.timestamp).toBe(1002);
+    closeRequestHistoryIndex();
+
+    db = new Database(dbFile);
+    try {
+      expect(metaValue(db, "reuse_marker")).toBe("preserve-apfs");
+      expect(metaValue(db, "source_dev")).toBe(live.dev);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("tails new rows after macOS/APFS device drift without rebuilding existing rows", async () => {
+    for (const row of seedRows(3, 1000)) appendUsageEntry(row);
+    await queryRequestHistory({}, undefined, 10);
+    closeRequestHistoryIndex();
+
+    const dbFile = join(getConfigDir(), HISTORY_DB_FILENAME);
+    const live = currentUsageLogRevision()!;
+    let db = new Database(dbFile);
+    try {
+      setMeta(db, "source_dev", String(BigInt(live.dev) + 9n));
+      setMeta(db, "reuse_marker", "preserve-apfs-tail");
+    } finally {
+      db.close();
+    }
+    appendUsageEntry(entry("req-3", 1003));
+    appendUsageEntry(entry("req-4", 1004));
+
+    setPersistedLedgerIdentityPlatformForTests("darwin");
+    const page = await queryRequestHistory({}, undefined, 10);
+    expect(page.rows.map(row => row.requestId)).toEqual(["req-4", "req-3", "req-2", "req-1", "req-0"]);
+    closeRequestHistoryIndex();
+
+    db = new Database(dbFile);
+    try {
+      expect(metaValue(db, "reuse_marker")).toBe("preserve-apfs-tail");
+      expect(metaValue(db, "source_dev")).toBe(live.dev);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("rebuilds on startup when macOS/APFS device drift accompanies modified boundary row content", async () => {
+    for (const row of seedRows(3, 1000)) appendUsageEntry(row);
+    await queryRequestHistory({}, undefined, 10);
+    closeRequestHistoryIndex();
+
+    const dbFile = join(getConfigDir(), HISTORY_DB_FILENAME);
+    const live = currentUsageLogRevision()!;
+    let db = new Database(dbFile);
+    try {
+      setMeta(db, "source_dev", String(BigInt(live.dev) + 11n));
+      setMeta(db, "reuse_marker", "must-rebuild");
+    } finally {
+      db.close();
+    }
+    const rewritten = readFileSync(usageLogPath(), "utf8").replace('"provider":"a"', '"provider":"z"');
+    writeFileSync(usageLogPath(), rewritten);
+
+    setPersistedLedgerIdentityPlatformForTests("darwin");
+    const opened = await openRequestHistoryIndex();
+    expect(opened.lastError).toBe("rebuilt after identity/schema mismatch");
+    expect(metaValue(requestHistoryDb(), "reuse_marker")).toBeNull();
+    const page = await queryRequestHistory({}, undefined, 10);
+    expect(page.rows.find(row => row.requestId === "req-0")?.provider).toBe("z");
+    closeRequestHistoryIndex();
+  });
+
+  test("rebuilds if the ledger identity changes between drift validation and refresh completion", async () => {
+    for (const row of seedRows(3, 1000)) appendUsageEntry(row);
+    await queryRequestHistory({}, undefined, 10);
+    closeRequestHistoryIndex();
+
+    const dbFile = join(getConfigDir(), HISTORY_DB_FILENAME);
+    const live = currentUsageLogRevision()!;
+    const db = new Database(dbFile);
+    try {
+      setMeta(db, "source_dev", String(BigInt(live.dev) + 13n));
+      setMeta(db, "reuse_marker", "must-not-serve-stale");
+    } finally {
+      db.close();
+    }
+
+    let checks = 0;
+    let swapped = false;
+    setRequestHistoryIntegrityOptionsForTests({
+      createJob: () => ({
+        check: async () => { checks += 1; return true; },
+        dispose: async () => {},
+        afterExit: async cleanup => { cleanup(); },
+      }),
+      now: () => {
+        // After the background integrity check succeeds, swap usage.jsonl to a different file of
+        // equal or greater length right before ensureSchemaAndIdentity returns ready.
+        if (checks >= 1 && !swapped) {
+          swapped = true;
+          const replacement = [
+            entry("new-0", 2000, "b", "m9"),
+            entry("new-1", 2001, "b", "m9"),
+            entry("new-2", 2002, "b", "m9"),
+            entry("new-3", 2003, "b", "m9"),
+          ].map(row => JSON.stringify(row)).join("\n") + "\n";
+          writeFileSync(`${usageLogPath()}.next`, replacement);
+          renameSync(`${usageLogPath()}.next`, usageLogPath());
+        }
+        return 10_000;
+      },
+    });
+
+    setPersistedLedgerIdentityPlatformForTests("darwin");
+    const opened = await openRequestHistoryIndex();
+    expect(swapped).toBe(true);
+    expect(opened.lastError).toBe("rebuilt after identity/schema mismatch");
+    expect(metaValue(requestHistoryDb(), "reuse_marker")).toBeNull();
+    const page = await queryRequestHistory({}, undefined, 10);
+    expect(page.rows.map(row => row.requestId)).toEqual(["new-3", "new-2", "new-1", "new-0"]);
+  });
+
+  test("still rebuilds on persisted device drift on non-darwin platforms", async () => {
+    for (const row of seedRows(2, 1000)) appendUsageEntry(row);
+    await queryRequestHistory({}, undefined, 10);
+    closeRequestHistoryIndex();
+
+    const dbFile = join(getConfigDir(), HISTORY_DB_FILENAME);
+    const live = currentUsageLogRevision()!;
+    let db = new Database(dbFile);
+    try {
+      setMeta(db, "source_dev", String(BigInt(live.dev) + 5n));
+      setMeta(db, "reuse_marker", "linux-must-rebuild");
+    } finally {
+      db.close();
+    }
+
+    setPersistedLedgerIdentityPlatformForTests("linux");
+    const page = await queryRequestHistory({}, undefined, 10);
+    expect(page.rows.map(row => row.requestId)).toEqual(["req-1", "req-0"]);
+    expect(page.meta.lastError).toBe("rebuilt after identity/schema mismatch");
+    closeRequestHistoryIndex();
+
+    db = new Database(dbFile);
+    try {
+      expect(metaValue(db, "reuse_marker")).toBeNull();
+      expect(metaValue(db, "source_dev")).toBe(live.dev);
+    } finally {
+      db.close();
+    }
   });
 });

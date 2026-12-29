@@ -100,8 +100,9 @@ ocx agent sidecar status --json
 Run writes only for the requested change. Injection `--sync-codex-defaults on|off`
 updates `syncCodexSubagentDefaults`; omitted model/effort/prompt/guidance stay intact,
 and `-` clears model/effort/prompt. The receipt has actual normalized
-`model`, `effort`, `prompt`, `multiAgentGuidanceEnabled` and
-`syncCodexSubagentDefaults`, not a fabricated catalog result.
+`model`, `effort`, `prompt`, `multiAgentGuidanceEnabled`, `subagentAnyModel` and
+`syncCodexSubagentDefaults`, not a fabricated catalog result. `--any-model on|off` sets
+[Any model](/guides/sub-agent-surface/#any-model), alone or beside the other options.
 
 Web `--reasoning` remains supported. `--max-descriptions` and `--timeout-ms` are
 vision-only; timeout accepts integers from 1 to 2147483647 milliseconds.
@@ -295,13 +296,19 @@ decision deadline (1000–120000, default 4000); `-` clears any of the three.
 
 `ocx combo set <id> --decision-quota-signals on|off|-` controls per-Combo advisory evidence.
 `--decision-quota-tiers '{"limited":80}'` sets partial threshold overrides; `-` clears them.
-Both are JEV-only. Omitted policy survives `--targets-file` or `--targets` replacement and rename. Without
+`--decision-trust-model-profiles on|off|-` controls whether target `modelProfile` notes fill
+trusted `instructions.model_profiles` entries for TypeSafe and System One when no built-in profile
+exists; built-in profiles stay authoritative and `-` clears the switch. When enabled, Decisions uses
+the resolved profile in choice descriptions and the model backend appends it to option descriptions.
+All three are JEV-only. Omitted policy survives
+`--targets-file` or `--targets` replacement and rename. Without
 `--strategy`, replacing the targets of an existing Combo keeps its stored strategy, so a JEV Combo stays JEV with
-its decision method, quota settings and session pin; a new Combo defaults to failover. If the kept JEV
+its decision method, quota settings, model-profile trust and session pin; a new Combo defaults to failover. If the kept JEV
 policy rejects the new targets, the command fails, names that policy, and saves nothing. Off retains thresholds;
 switching away from JEV removes both settings. This adds quota data to the selected decision
 backend, not probes, new account selection or hard exclusions. See
-[quota defaults, freshness and privacy](/guides/combos/#advisory-quota-signals-for-jev).
+[quota defaults, freshness and privacy](/guides/combos/#advisory-quota-signals-for-jev) and
+[operator model profiles and cost tiers](/guides/combos/#operator-model-profiles-and-cost-tiers-for-jev).
 
 `ocx combo set <id> --session-pin <duration|->` (JEV only) keeps each client session on the target
 JEV chose for it while the session stays active, so the provider prompt cache stays warm. The
@@ -326,10 +333,11 @@ A `--targets-file` document is a nonempty ordered array, for example this shape
 with provider/model values replaced by actual configured candidates:
 
 ```json
-[{"provider":"example","model":"raw/model","weight":1,"reasoningEfforts":["high"],"modelProfile":"Reasoning tasks","lastResort":false}]
+[{"provider":"example","model":"raw/model","weight":1,"reasoningEfforts":["high"],"modelProfile":"Reasoning tasks","costTier":"low","lastResort":false}]
 ```
 
-Optional fields are `weight`, `reasoningEfforts`, `modelProfile` and `lastResort`.
+Optional fields are `weight`, `reasoningEfforts`, `modelProfile`, `costTier` and `lastResort`.
+`costTier` is `low`, `medium`, `high`, or `null` to clear a stored tier.
 Efforts are a unique nonempty list of `low`, `medium`, `high`, `xhigh`, `max`, `ultra`;
 empty/none/minimal custom-model semantics do not apply. Files or explicit piped
 `-` have a 4 MiB limit and 30-second read deadline; the serialized management body
@@ -480,8 +488,8 @@ Inspect proxy requests, usage, storage, memory, and debug data. The direct alias
 
 | Alias | Equivalent resource |
 | --- | --- |
-| `ocx logs [filters] [--follow] [--json\|--jsonl\|--events]` | `ocx observe logs` |
-| `ocx usage [--range <today\|1d\|7d\|30d\|all>] [--since <timestamp> --until <timestamp>] [--surface <all\|codex\|claude\|grok>] [--provider <name>] [--model <id>] [--api-key-id <id>] [--search <text>] [--top <1-1000>] [--json]` | `ocx observe usage` |
+| `ocx logs [filters] [--classifier-stage <all\|stage1\|stage2>] [--follow] [--json\|--jsonl\|--events]` | `ocx observe logs` |
+| `ocx usage [--range <today\|1d\|7d\|30d\|all>] [--since <timestamp> --until <timestamp>] [--surface <all\|codex\|claude\|grok>] [--provider <name>] [--model <id>] [--api-key-id <id>] [--classifier-stage <all\|stage1\|stage2>] [--search <text>] [--top <1-1000>] [--json]` | `ocx observe usage` |
 | `ocx usage compare [--range <today\|1d\|7d\|30d>] [--json]` | `ocx observe usage compare` |
 | `ocx storage [--json]` | `ocx observe storage` |
 | `ocx memory [--json]` | `ocx observe memory` |
@@ -500,7 +508,22 @@ still apply. These commands query the running proxy; they do not provide offline
 `--range today` (alias `1d`) reports the current local day. `--provider` and
 `--model` narrow the report to one upstream target — distinct from
 `--surface`, which selects the calling client (Codex, Claude Code, Grok)
-rather than the provider serving the request.
+rather than the provider serving the request. `--classifier-stage all|stage1|stage2`
+limits the aggregate to marked Claude classifier requests: `all` means both marked
+stages, while `stage1` and `stage2` select one. Omit the option for all traffic,
+including legacy or unrecognized rows without a stage marker; the proxy does not
+infer a stage for those rows. This seven-day usage example is an aggregate over
+persisted usage, not a sum of the current Logs page or live snapshot:
+
+```bash
+ocx usage --range 7d --classifier-stage all
+```
+
+The report includes request and token totals with coverage. Input includes cache
+reads. Non-read input is reported only for rows with an observed cache measurement;
+it is not calculated by subtracting known cache reads from the total across all rows,
+and may include cache writes. Average latency is based only on requests with a latency metric.
+These are usage measurements, not money spent or a billing statement. The `--classifier-stage` selector is available only against the local proxy or directly on the hub; a connected client cannot apply it to hub usage.
 
 The default view prints request, token and estimated-cost totals plus
 per-provider and per-model breakdowns. Costs are API list-price equivalents,
@@ -554,6 +577,11 @@ more pages exist, `nextCursor=…` is printed on stderr so a caller can resume
 without mixing the token into the row stream. Empty matches succeed. `get`
 returns one canonical row by request ID; `ocx logs explain` remains the
 route-decision view for that same ID.
+
+Look for `kind=alpha_search` in `ocx logs`, `ocx logs history` and `ocx logs get`
+to identify a standalone `POST /v1/alpha/search` request even when it names the
+same model as a chat turn. JSON and JSONL rows use `requestKind` with the value
+`alpha_search`. Older rows can lack this field. Unreported usage stays unknown.
 
 Use the same conversation ID, stored digest, or copied Codex chat link as in the
 recent Logs filter. Requests attributed to the parent conversation can include
@@ -761,12 +789,98 @@ ocx access key list --json
 ```
 
 Use an actual unique ID or unambiguous name. Rename sends only `{id,name}` and
-preserves provider/model scopes; it does not rotate/delete a key. The response
+preserves provider/model scopes; it does not rotate/delete a key. Its output
 contains id/name/createdAt and optional allowedProviders/allowedModels, never
-plaintext or a prefix. List remains masked. Names are control-free, trimmed,
+plaintext or a prefix. Read the key's status, expiry and budgets with
+`ocx access key get`. List remains masked. Names are control-free, trimmed,
 nonempty and at most 64 JavaScript string units. The read/rename sequence is not
 CAS; inspect the masked roster after an unknown outcome before retrying. The
 root `api-key rename` alias uses the same command.
+
+### Limit what a shared key may reach and spend
+
+```bash
+ocx access key set friend --allow-model openai/gpt-5-mini --allow-model anthropic/claude-sonnet-4-5 --json
+ocx access key set friend --budget usd:20/month --budget tokens:2000000/week@claude-sonnet-4-5 --json
+ocx access key set friend --expires 2027-01-31T00:00:00Z --json
+ocx access key set friend --disable --json
+ocx access key get friend
+```
+
+These limits apply to callers the proxy admits with the key, which happens on a
+non-loopback bind and for linked callers. A loopback bind admits most local
+callers without reading any key, so the key's scope, budgets, expiry and disabled
+state are not checked for them. Audio transcription (`POST /v1/audio/transcriptions`)
+always requires a valid key, so a disabled or expired key is refused there even on a
+loopback bind.
+
+Local client configurations the proxy writes, such as the Claude Code
+environment, the Claude Desktop profile and the OpenCode provider, present the
+first key in `apiKeys` whatever its status. On a non-loopback bind, disabling or
+expiring that key also refuses those local clients. Keep a key for your own
+machine first in the list and put limits on the keys you share. To recover,
+enable the first key again or clear its expiry (`--enable`, `--expires never`),
+or move an active key ahead of it in `config.json`; a client configuration
+keeps the key it was written with until it is written again.
+
+A budget is `<usd|tokens|requests>:<limit>/<day|week|month|total>`, optionally
+followed by `@<model>` (bare or `provider/model`) or `@provider=<name>`.
+`--budget` replaces the whole budget list; `--clear-budgets` removes it.
+Periods are UTC calendar periods and weeks start on Monday. `usd` is the
+dashboard's estimated cost, `tokens` its displayed input-plus-output total, and
+`requests` counts requests that ended below status 400.
+
+`--expires` takes an ISO 8601 instant with `Z` or an offset, such as
+`2027-01-31T00:00:00Z`. A bare date such as `2027-01-31` is refused with 400, and
+`never` clears the expiry.
+
+In `ocx access key list --json` and `ocx access key get --json`, each key has a
+`status` (`active`, `disabled` or `expired`), `disabled: true` and
+`expiresAt` when set, and `budgets` when it has any. Each budget repeats its
+`id`, `metric`, `limit`, `period`, `provider` and `model`, and adds `used`
+in its own unit, `unpricedRequests` (requests with usage but no known price,
+counted as $0), `periodStart` and `resetsAt` (ISO instants, `null` for a
+`total` budget), `exhausted`, `unavailable` (`importing` while earlier
+usage is still being counted, `storage` when budget storage cannot be read,
+`unrecovered` when usage lost in a restart is missing from the usage ledger)
+and `ambiguous` (earlier usage logged under a name that may be a Codex
+account namespace or a provider of that name, not counted in `used`).
+`ocx access key set --json` prints the updated key with the same status,
+lifecycle and budget fields. `--accept-missing-usage` accepts that the
+`unrecovered` usage of the key stays uncounted and reopens its budgets.
+
+When a budget is exhausted, requests to the destinations it covers are refused
+until it resets: HTTP 403 with `type: model_not_allowed_for_key`,
+`code: key_budget_exceeded` and `resets_at` (in epoch seconds, when the
+destination reopens: the latest reset among the exhausted budgets covering it,
+absent when one of them is a `total` budget). A combo skips the closed target
+and tries its next one. While a budget's usage is `unavailable`, the
+destinations it covers are refused the same way with
+`code: key_budget_usage_unavailable` and no `resets_at`: the refusal is
+temporary, so retry instead of raising the limit. When every target of a
+combo is closed, the combo
+answers with the refusal of the target that reopens first among those a budget
+closed, with that target's `resets_at`. A target closed by a `total` budget
+decides only when no other target reopens. A combo with no target closed by a
+budget gets a plain scope refusal, without `code` or `resets_at`.
+`/v1/models`, the Gemini model list, model lookup and
+`:countTokens`, and Ollama `/api/tags` and `/api/show` keep listing the model,
+and only generation is refused. A disabled or
+expired key is refused like an unknown key (401). `--enable` and
+`--expires never` undo those two.
+
+A budget on a model also covers requests that name no model, such as a search
+request without `model` or a join to a live or Realtime session, because they
+cannot be shown to use another model. Once a budget with a model and no
+provider runs out, those requests are refused on every provider until it
+resets. A budget that also names a provider closes them on that provider only.
+
+The holder of a key can read its own policy with `GET /v1/key/info` (dedicated
+header or bearer): name, status, expiry, allowed providers and models, and each
+budget with its consumption and reset date. The response never contains the key
+id or secret. The same settings are editable in the dashboard under
+**Route → API Keys**, where each key also shows its consumption by model; see
+[Web Dashboard](/guides/web-dashboard/#remote-hub-sessions-keys-and-usage).
 
 ### Explicit-key model and audio checks
 
@@ -859,7 +973,7 @@ Inspect and set how requests travel between the client APIs and provider wires. 
 | `ocx api protocols [--provider <name>] [--json]` | `GET /api/protocols` | No |
 | `ocx api explain --model <id> --inbound <responses\|chat\|messages> [--feature <key>]... [--json]` | `POST /api/protocols/plan` | No |
 | `ocx api policy [--json]` | `GET /api/protocols` | No |
-| `ocx api policy [--messages <on\|off>] [--unrepresentable <legacy\|reject>] [--rollout <switch>=<on\|off>]... [--json]` | `PATCH /api/protocols/settings` | Yes |
+| `ocx api policy [--messages <on\|off>] [--unrepresentable <legacy\|reject>] [--forced-tool-choice <default\|refuse\|auto>] [--rollout <switch>=<on\|off>]... [--json]` | `PATCH /api/protocols/settings` | Yes |
 
 - `protocols` prints the contract version, whether each client API is served and why, the
   unrepresentable policy, every rollout switch, and the policy revision. `--provider` adds the
@@ -974,7 +1088,7 @@ ocx claude desktop import <path> [--apply]         Validate and import JSON
 ```
 
 The families are `opus`, `fable`, `sonnet`, and `haiku`; new routes start in `opus`. `none` is valid
-only when that family is empty. Legacy apply flags `--static`, `--hybrid`, and `--discovery-only`
+only when that family is empty. Imported files may start with a UTF-8 BOM. Legacy apply flags `--static`, `--hybrid`, and `--discovery-only`
 remain supported. Use `ocx claude config <status|set> ...` for Claude Code settings.
 
 #### Read or save the selected runtime's Desktop profile
@@ -1295,7 +1409,19 @@ persisted. It refuses downgrades, already-current versions, active Codex session
 process observation. Supported Windows metadata queries use the observed Node/npm under matching
 held handles. Windows x64 can be applicable only for a bounded npm prefix with verified
 write authority; other observed prefixes retain `windows_apply_disabled`. Active/unknown sessions still refuse earlier. Unsupported
-Windows layouts return `windows_inspection_deferred` before registry/process queries.
+Windows layouts return `windows_inspection_deferred` before registry/process queries. When Windows takes too long
+to check the permissions, plan and apply report `permission_check_timeout`: try again when the computer is less busy.
+On Windows the Node.js that npm uses must be 22.15, 23.5 or newer. With an older one, plan and apply report
+`node_unsupported`. The rest of OpenCodex works with older versions. They report `node_not_trusted`, without starting
+that Node.js, when another account may change its files or a folder above them, or when a link leads to them. Use a Node.js in a
+folder that only you and administrators can change, then check again. In both cases the plan names the Node.js.
+`target_unresolved` means that the latest version could not be read: try again, and check network and proxy.
+With `node_unsupported` and `target_unresolved` the plan also shows the npm command to update Codex yourself. Make sure that no update is running, and close Codex first.
+It updates the Codex of the npm in your terminal. If you have several, `npm prefix -g` shows the folder that it updates.
+The command selects `https://registry.npmjs.org` for both the default registry and the `@openai` scope for this invocation.
+If your organization requires a mirror, check with your administrator before running it.
+While an earlier update is open or its record cannot be read, no plan shows a command. `ocx doctor` then says what to do.
+`target_unverified` means that the registry entry has no valid checksum or official address. Do not install that version by hand.
 A refusal exits 0: inspect `applicable` and `refusal`. The printed install argv is indicative; this
 command installs nothing, changes no application state and never signals a session.
 A plan ID alone is not installation authorization: apply requires separate explicit confirmation.
@@ -1316,7 +1442,9 @@ Windows supports shared prefixes with verified ACLs and no reparse paths. Observ
 unrelated packages and shims, capped at 4,096 entries, 512 MiB total and 384 MiB per file. Their
 bytes and identities must be preserved. Larger or unsafe prefixes, ARM64, shim repair, native apps
 and other installation managers remain unsupported. Unknown child lifetime or incomplete handle cleanup retains staging and
-the installation lease; do not retry by deleting its lock. Readback includes auxiliary files,
+the installation lease. Do not delete its lock while a process of that update can still be running: when a later
+update or a Codex setting is refused, `ocx doctor` names what is left and gives the steps to clear it. If the update used an explicit `CODEX_CLI_PATH`, set the
+same value for `ocx doctor`, so that it looks at the same installation. Readback includes auxiliary files,
 new/absent backing roots and npm's hidden lockfile. `not_applied` means scoped installation state
 was observed unchanged, not that npm performed no I/O anywhere.
 Installation directories and staging require trusted POSIX ownership and permissions throughout their
@@ -1347,10 +1475,13 @@ Apply exits 0 only for an `applied` job; `not_applied`, `refused`, `ambiguous` a
 exit 1, including with `--json`. Status reads the
 same private job record without a running proxy or GUI token. Reuse the same optional request ID after
 a lost response: the same key and plan return the original job; a changed plan with that key refuses.
-The private ledger retains up to 64 jobs, including finished jobs, without automatic pruning. At that
-limit, new request IDs are refused with `store_full`; existing matching retries still return their
-original job. Capacity and operator recovery remain a separate follow-up that must preserve this
-deduplication contract. A busy admission ledger reports `job_store_busy` (HTTP 503 with `Retry-After: 1`);
+A repeated request gets its old job back for at least 24 hours. After that it may count as new.
+The private list holds up to 64 jobs. When it is full, the next update removes the oldest jobs that ended more than
+24 hours ago with a clear result, until 32 are left. Jobs that are running, unclear or left something behind stay, and
+all jobs stay while an update has an open recovery record. If another update opens its record at the very same moment, old
+finished jobs can still go. If no job can go, the update is refused with `store_full`.
+`ocx doctor` then says when there is room again and, if no update is open, names the check that shows the npm command for an update by hand.
+The recovery records of finished updates are removed shortly after OpenCodex starts, except for the newest 5. A busy admission ledger reports `job_store_busy` (HTTP 503 with `Retry-After: 1`);
 permanent admission failures have no retry-delay header. Missing or unreadable CLI
 status returns `job_unavailable` and a nonzero exit. Completion persistence failures do not rerun the
 installer or turn an uncertain job into a confirmed success.

@@ -121,7 +121,7 @@ export type CostResult =
   | { kind: "partial"; subtotalUsd: number; unpricedAttempts: number }
   | { kind: "unavailable"; reason: MetricUnavailableReason };
 
-export type MetricSource = Pick<RequestLogEntry, "provider" | "model" | "durationMs" | "firstOutputMs" | "genStartMs" | "lastOutputMs" | "protocolTrace" | "usageStatus" | "usage" | "totalTokens" | "requestedServiceTier" | "configuredServiceTier" | "responseServiceTier" | "tierOutcome" | "routeDecision" | "cacheProvenance"> & {
+export type MetricSource = Pick<RequestLogEntry, "provider" | "model" | "durationMs" | "firstOutputMs" | "genStartMs" | "lastOutputMs" | "protocolTrace" | "usageStatus" | "usage" | "totalTokens" | "requestedServiceTier" | "configuredServiceTier" | "responseServiceTier" | "tierOutcome" | "routeDecision" | "cacheProvenance" | "droppedAttempts" | "priceReferenceSnapshot"> & Pick<PersistedUsageAttempt, "merged"> & {
   /** Request time; selects dated tier prices such as the Ultrafast schedule. */
   timestamp?: number;
   attempts?: readonly PersistedUsageAttempt[];
@@ -234,6 +234,7 @@ export function unavailableCostReason(entry: MetricSource): MetricUnavailableRea
       ? "pricing_inputs_missing" : "usage_missing";
   }
   if (entry.usageStatus === "unsupported") return "usage_unsupported";
+  if (entry.merged) return "combo_attempt_unavailable";
   if (isCreditCostUnrepresentable(entry)) return "credit_cost_unrepresentable";
   const tokens = normalizeCostTokens(entry.usage);
   if (!tokens) {
@@ -255,12 +256,23 @@ export function costResult(entry: MetricSource): CostResult {
   const attempts = entry.attempts?.map(attempt => ({
     ...attempt,
     ...usageModelPriceOptions(entry, attempt),
+    allowUserPriceReferences: false,
     cacheProvenance: attempt.cacheProvenance ?? entry.cacheProvenance,
   }));
+  // Dropped attempts have no price of their own, and one such attempt makes the whole list unpriced.
   // An empty physical roster stays a Combo: it must not fall back to the parent's synthesized usage.
-  const estimate = attempts !== undefined
+  const estimate = entry.droppedAttempts?.length || entry.merged ? null : attempts !== undefined
     ? estimateComboCost(attempts, undefined, tier)
-    : estimateRequestCost({ provider: entry.provider, model: entry.model, usage: entry.usage, usageStatus: entry.usageStatus, serviceTier: tier, ...usageModelPriceOptions(entry, entry) });
+    : estimateRequestCost({
+      provider: entry.provider,
+      model: entry.model,
+      usage: entry.usage,
+      usageStatus: entry.usageStatus,
+      serviceTier: tier,
+      allowUserPriceReferences: false,
+      ...(entry.priceReferenceSnapshot ? { priceReferenceSnapshot: entry.priceReferenceSnapshot } : {}),
+      ...usageModelPriceOptions(entry, entry),
+    });
   if (!estimate) {
     // Keep the shared request-total contract. Native Gemini credential replays can show a
     // separate subtotal from the attempts for which we do have a price.
@@ -377,9 +389,9 @@ export function requestLogDto(
           ...publicLogUsage(attempt.usage),
           ...resendVerdict(attempt),
           displayMetrics: {
-            tokPerSecond: tokPerSecondResult(attempt),
+            tokPerSecond: tokPerSecondResult({ ...attempt, durationMs: attempt.durationMs + (attempt.merged?.durationMs ?? 0) }),
             // Each attempt measures its own attempt-relative TTFT.
-            ...(includeDecodeRate ? { decodeTokPerSecond: decodeTokPerSecondResult(attempt) } : {}),
+            ...(includeDecodeRate ? { decodeTokPerSecond: decodeTokPerSecondResult(attempt.merged ? { ...attempt, usage: undefined } : attempt) } : {}),
             // Attempts carry no time of their own; dated tier prices follow the request's.
             // An attempt without its own tier record gets the tier the request total gives it (estimateComboCost):
             // the request's derived context, never a raw parent scalar that may describe an earlier response.
@@ -414,6 +426,10 @@ export async function fetchAllModels(
     allowSuperseded?: boolean;
     /** Filled with the providers that have a credential but could not be asked for their models (AGE-8509). */
     unaskedProviders?: Set<string>;
+    /** Optional owner fence for callers whose discovery may outlive their publication turn. */
+    isCurrent?: () => boolean;
+    /** Keep an unmanaged provider refresh from starting the optional Codex bundled probe. */
+    skipCodexRuntimeProbe?: boolean;
   } = {},
 ): Promise<CatalogModel[]> {
   // A Remote Link read: no upstream, no initial selection, no write (#6959).
@@ -422,10 +438,12 @@ export async function fetchAllModels(
   const baseline = captureInitialSelectionBaseline(config);
   const discoveryBaseline = captureModelDiscoveryBaseline(config);
   const revisions = options.providerContentRevisions ?? new Map<string, string>();
+  const isCurrent = options.isCurrent ?? (() => true);
   const outcomes: Array<{ provider: string; state: "authoritative" | "degraded" }> = [];
   const models = await gatherRoutedModels(config, {
     providerModelOutcomes: outcomes,
     providerContentRevisions: revisions,
+    skipCodexRuntimeProbe: options.skipCodexRuntimeProbe,
   });
   const authoritative = new Set(outcomes.filter(outcome => outcome.state === "authoritative").map(outcome => outcome.provider));
   for (const { provider, state } of outcomes) {
@@ -433,6 +451,7 @@ export async function fetchAllModels(
   }
   const superseded = [...revisions].filter(([provider, revision]) => observeModelCacheRevision(provider) !== revision);
   if (superseded.length > 0) {
+    if (!isCurrent()) return models;
     const { allowSuperseded, publishProjection } = options;
     if (!allowSuperseded || !publishProjection) throw new CatalogGatherBusyError();
     for (const [provider, revision] of superseded) {
@@ -445,13 +464,16 @@ export async function fetchAllModels(
     const projection = projectSupersededModelDiscovery(config, discoveryBaseline, models,
       [...authoritative]);
     if (!projection) throw new CatalogGatherBusyError();
+    if (!isCurrent()) return models;
     publishProjection(projection);
     return models;
   }
-  finalizeInitialModelSelection(config, baseline, uniqueCatalogModelsForPublicList(models), [...authoritative]);
+  if (!isCurrent()) return models;
+  finalizeInitialModelSelection(config, baseline, uniqueCatalogModelsForPublicList(models), [...authoritative], isCurrent);
+  if (!isCurrent()) return models;
   let publicationConfig = config;
   if (!finalizeModelDiscovery(config, discoveryBaseline, models, [...authoritative], revisions,
-    projection => { publicationConfig = projection; options.publishProjection?.(projection); })) {
+    projection => { publicationConfig = projection; options.publishProjection?.(projection); }, isCurrent)) {
     throw new CatalogGatherBusyError();
   }
   if (publicationConfig !== config && !options.publishProjection) {

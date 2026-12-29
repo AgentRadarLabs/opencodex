@@ -11,6 +11,7 @@ import { CODE_MODE_EXEC_TOOL_NAME, createToolChoiceResolver, namespacedToolName,
 import type { AdvisorTrigger } from "./activity";
 import type { AdvisorRepairEvidence } from "./evidence";
 import type { AdvisorContextMode } from "./settings";
+import { cutHead, cutTail } from "./text-cut";
 import { clipAdvisorQuestion } from "../server/responses/advisor-question";
 import { removeAdvisorWorkerSystemNotice } from "../server/responses/advisor-slot";
 import { messagesCarryThinkingReplay } from "../responses/reasoning-envelope";
@@ -55,7 +56,8 @@ export interface AdvisorContextInput {
 function clip(value: string, max: number): string {
   const text = value.trim();
   if (text.length <= max) return text;
-  return `${text.slice(0, max)}… [truncated ${text.length - max} chars]`;
+  const head = cutHead(text, max);
+  return `${head}… [truncated ${text.length - head.length} chars]`;
 }
 
 function textFromContent(content: string | readonly { type: string; text?: string }[] | undefined): string {
@@ -100,8 +102,8 @@ export function advisorTranscript(parsed: OcxParsedRequest, contextMode: Advisor
   let transcript = lines.join("\n\n");
   if (transcript.length > maxTranscriptChars) {
     // Keep the head (task) and the tail (most recent activity); drop the middle.
-    const head = transcript.slice(0, maxTranscriptChars / 2);
-    const tail = transcript.slice(transcript.length - maxTranscriptChars / 2);
+    const head = cutHead(transcript, maxTranscriptChars / 2);
+    const tail = cutTail(transcript, maxTranscriptChars / 2);
     transcript = `${head}\n\n[… middle of the conversation omitted …]\n\n${tail}`;
   }
   return transcript;
@@ -771,14 +773,16 @@ export function neutralizeAdvisorMarkers(text: string): string {
  */
 export const ADVISOR_BACKOFF_NOTICE = "Advisor is unavailable. Continue the task independently. Skip repeat Advisor calls and failure updates for this task until the retry window expires, the settings change, or the operator requests a retry.";
 
-export function formatAdvisorUnavailable(kind: "preflight" | "manual" | "limit" | "budget" | "consent", error: string, backoff = false): string {
+export function formatAdvisorUnavailable(kind: "preflight" | "manual" | "limit" | "budget" | "consent" | "setup", error: string, backoff = false): string {
   const lead = kind === "limit"
     ? "Advisor consultation limit reached for this request; no further advice is available."
     : kind === "budget"
       ? "Advisor task consultation budget is exhausted or unavailable, so this consultation was not sent."
       : kind === "consent"
       ? "Advisor context-sharing consent is not current, so this consultation did not run and no task content was sent to an Advisor provider."
-      : "The advisor was consulted but is currently unavailable, so this consultation produced no advice.";
+      : kind === "setup"
+        ? "Advisor setup did not complete, so no consultation request was sent to the proxy."
+        : "The advisor was consulted but is currently unavailable, so this consultation produced no advice.";
   return [
     "<opencodex_advisor_unavailable>",
     lead,

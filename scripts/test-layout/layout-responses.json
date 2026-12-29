@@ -1,6 +1,11 @@
 {
+  "compaction-history-budget.test.ts": "responses",
+  "compaction-loop-guard.test.ts": "responses",
+  "compaction-protection.test.ts": "responses",
   "advisor-web-search.test.ts": "advisor",
+  "canonical-forward-sampling.test.ts": "responses",
   "chat-inbound-tool-strict-defaults.test.ts": "responses",
+  "chat-data-only-sse.test.ts": "responses",
   "chat-video-input-refusal.test.ts": "responses",
   "codex-eager-tool-catalog.test.ts": "responses",
   "compaction-overflow-shrink.test.ts": "responses",
@@ -13,6 +18,8 @@
   "passthrough-headers.test.ts": "responses",
   "passthrough-media-type.test.ts": "responses",
   "passthrough-override.test.ts": "responses",
+  "persistent-mode-input.test.ts": "responses",
+  "responses-new-reasoning-level.test.ts": "responses",
   "persistent-request-path.test.ts": "responses",
   "pool-retry-client-metadata.test.ts": "responses",
   "provider-upstream-deadlines.test.ts": "responses",
@@ -38,6 +45,7 @@
   "responses-effort-history-state.test.ts": "responses",
   "responses-estimated-usage.test.ts": "responses",
   "responses-forward-client-headers-live.test.ts": "responses",
+  "responses-large-compact-replay.test.ts": "responses",
   "responses-native-compact-ocx-envelope.test.ts": "responses",
   "responses-native-output-identity.test.ts": "responses",
   "responses-native-sse-stall.test.ts": "responses",
@@ -57,6 +65,11 @@
   "search-terminal-continuation.test.ts": "responses",
   "shadow-follow-conversation.test.ts": "responses",
   "stalled-reader-memory.test.ts": "responses",
+  "structured-output-not-conforming-contract.test.ts": "responses",
   "ws-native-continuation-send-budget.test.ts": "responses",
-  "responses-video-understanding.test.ts": "responses"
+  "ws-rejection-diagnostics.test.ts": "responses",
+  "ws-upstream-cooldown.test.ts": "responses",
+  "responses-video-understanding.test.ts": "responses",
+  "codex-stream-usage-limit-and-rescue-binding.test.ts": "responses",
+  "codex-burst-account-moves.test.ts": "responses"
 }

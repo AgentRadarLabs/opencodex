@@ -84,7 +84,7 @@ Shipped v1 configs migrate automatically to marker 2 and one option-aware row. T
 
 ## Claude Opus 5.5 progress updates
 
-When the `anthropic` adapter sends Claude Opus 5.5 to `api.anthropic.com` (OAuth or API key),
+When the `anthropic` adapter sends Claude Opus 5.5 or 5.6 to `api.anthropic.com` (OAuth or API key),
 OpenCodex defaults to Anthropic's [progress-update display mode](https://platform.claude.com/docs/en/build-with-claude/thinking#progress-updates).
 Progress updates and mid-turn acknowledgements appear as visible assistant commentary in Codex,
 even when thinking summaries are hidden. Reasoning summaries are omitted in this mode because
@@ -179,6 +179,8 @@ existing request-wide send allowance. Explicit `retryOn429` settings, including
 keys by default; `promptCacheKey: false` disables forwarding. Cache affinity improves the
 chance of reuse, but does not guarantee a cache hit or remove token-throughput limits.
 
+When a replay is refused after an observed connection reset or response-header timeout, Logs shows the observed cause and, for a timeout, the wait duration. Compact and managed native Messages record these as transport failures. Older rows and refusals without an observed cause remain unknown. This detail does not change retry behavior.
+
 A no-retry directive or recognized replay-refusal code stops automatic recovery. The search and image sidecars also stop when a bounded error-body inspection cannot rule out a refusal; a large or slow ordinary error can therefore end that attempt without a same-key retry or account switch.
 
 On native Chat Completions and managed native Messages, an inconclusive upstream 429 body inspection stops same-key retry and credential rotation. The proxy returns HTTP 429 with `x-should-retry: false` and omits `Retry-After`.
@@ -214,6 +216,7 @@ model's list omits it, and requests clamp those to the highest listed rung:
 |---|---|
 | `zai-glm-5-3`, `zai-glm-5-3-flash`, `zai-glm-5-4` | `low`, `high`, `max` |
 | `mistral-large-4`, `mistral-large-4-0` | `low`, `medium`, `high` |
+| `mistral-5-flash`, `mistral-5-0-flash`, `mistral-5-nano`, `mistral-5-0-nano` | `low`, `medium`, `high` |
 | `deepseek-v4-1-flash-1017` | `low`, `high`, `xhigh`, `max` |
 
 The GLM and Large 4 rows follow [Mistral's reasoning guide](https://docs.mistral.ai/capabilities/reasoning).
@@ -323,15 +326,15 @@ The Antigravity Accounts tab shows an observed membership tier as a badge beside
 label, using the upstream tier ID (for example `free-tier` or `gemini-pro`). No badge appears
 when the plan is unknown; it does not affect routing or quota.
 
-Gemini 4 Argon (`gemini-4-argon`) is listed on the `google` preset with low, medium (the
-default), and high thinking levels. Google offers it on the paid Gemini API tier only, not the free
-tier. On `google-antigravity`, Argon is listed with the same three levels, which map to the
+Gemini 4 Argon (`gemini-4-argon`) is deprecated on the `google` AI Studio preset. From
+December 15, 2026, existing projects route Argon requests to Gemini 4 Carbon, and new projects
+cannot call Argon. Saved `google` selections and defaults migrate to Carbon. On `google-antigravity`, Argon is listed with the same three levels, which map to the
 `gemini-4-argon-low`, `-medium`, and `-high` wire models. Google limits it there to AI Ultra and
 eligible Enterprise accounts. Cloud Code Assist serves Argon only to the Antigravity CLI client, so
 OpenCodex sends every Gemini 4 model request and model discovery with the CLI User-Agent
 (`antigravity/cli/1.3.4`) and keeps the IDE User-Agent for every other model. Gemini 4 Hydrogen (low, medium, high by default, and xhigh) appears on `google-antigravity` only when your account's model list includes it, each level mapping to its `gemini-4-hydrogen-*` wire model; requesting `max` or `ultra` also selects xhigh.
 
-The `google` preset lists Gemini 4 Neon, Hydrogen, Carbon and Argon, Gemini 3.8 Flash, Gemini 3.6
+The `google` preset lists Gemini 4 Neon, Hydrogen and Carbon, Gemini 3.8 Flash, Gemini 3.6
 Flash, Gemini 3.5 Flash-Lite and Gemini 3.1 Pro Preview, and defaults to `gemini-3.6-flash`.
 Google no longer offers `gemini-3.5-flash` or `gemini-3.7-flash` in AI Studio and routes their
 endpoints to `gemini-3.6-flash` and `gemini-3.8-flash`
@@ -455,7 +458,20 @@ ocx logout <provider>
 | `orcarouter-oauth` | `openai-chat` | `https://api.orcarouter.ai/v1` | Browser consent and key exchange use `https://www.orcarouter.ai` with S256 PKCE. The returned user-owned `sk-orca-…` API key is stored in the existing credential store and reused until revoked. |
 | `devin` | `devin` | `https://server.codeium.com` | Experimental unofficial Cognition/Devin bridge. Login first imports the credential the installed Devin CLI already holds (`devin auth login` writes a `devin-session-token` to its own `credentials.toml`); when none is present it opens Auth0 browser sign-in and exchanges the pasted token via Cognition's `RegisterUser` for a long-lived API key. `ocx login devin-cli` remains as a deprecated alias. Models are discovered per account with `GetCascadeModelConfigs`. Account quota comes from `GetUserStatus` under one eight-second request and body deadline: dated daily and weekly windows, plus the monthly prompt and flex credit pool for a credit-billed plan or an unknown strategy with both reset dates absent when a balance field is present. Negative used credits omit the monthly window; valid zero available credits mark it exhausted. A timed-out probe keeps the last good quota. Not shown in the dashboard preset by default. Chat and usage reporting are verified against a live account across three models. |
 | `dsh-account` | `dsh-account` | `https://api.deepseek.com/anthropic` | Experimental import-first account provider reusing an installed and signed-in DeepSeek Harness (DSH) Desktop account. Reads credentials strictly read-only from `~/.dsh/.credentials.yaml` upon explicit import. Independent from DeepSeek API key billing. |
-| `github-copilot` | `openai-chat` | `https://api.githubcopilot.com` | Experimental. GitHub device flow + `copilot_internal` exchange (VS Code OAuth client). Requires an active Copilot subscription; not an official third-party API. |
+| `github-copilot` | `openai-chat` | `https://api.githubcopilot.com` | Experimental. GitHub device flow + `copilot_internal` exchange (VS Code OAuth client). Requires an active Copilot subscription; not an official third-party API. Supports GitHub Enterprise Cloud data-residency tenants through `githubCopilotHost`. |
+
+### GitHub Copilot on GitHub Enterprise Cloud with data residency
+
+The default `github.com` login flow is unchanged. For a GitHub Enterprise Cloud data-residency tenant such as `octocorp.ghe.com`, configure its bare hostname on the `github-copilot` provider before logging in:
+
+```sh
+ocx provider add github-copilot --github-copilot-host octocorp.ghe.com
+# Or, against a running proxy with an existing row:
+ocx provider edit github-copilot --github-copilot-host octocorp.ghe.com
+ocx login github-copilot
+```
+
+Accepted values are `github.com`, omitted, or one `<tenant>.ghe.com` hostname label; GitHub Enterprise Server and arbitrary hosts are rejected. Sign-in and token refresh use `https://<tenant>.ghe.com`, account and token exchange use `https://api.<tenant>.ghe.com`, and model discovery and inference use only the tenant's `copilot-api.<tenant>.ghe.com` (or `copilot-proxy.<tenant>.ghe.com`) origin returned by GitHub. An endpoint outside the configured tenant is rejected instead of silently falling back to the public Copilot endpoint, and each stored credential keeps the host it was issued for. `--github-copilot-host -` clears the setting. Changing the provider host applies to new logins; log out old accounts if you want to remove their stored credentials.
 
 Google Antigravity groups a model's complete `low` / `medium` / `high` variants into one entry with an effort selector. This includes Claude Opus and Sonnet 5.5 and future versions discovered during automatic refresh. Partial sets remain separate. Existing enabled/disabled choices carry into the grouped entry; genuinely new models still follow your New model policy. Saved suffix IDs continue to request their original tier. Grouped effort routing survives a proxy restart when model discovery is temporarily unavailable. A running Codex session may need to reload its model list after catalog refresh. Usage groups known Claude Sonnet and Opus 5.5 tier IDs under their base model, including historical tier records. Their displayed costs are derived Anthropic reference estimates, not Antigravity subscription charges.
 
@@ -874,6 +890,21 @@ OpenAI Chat Completions, OpenAI Responses and Anthropic Messages, varying by mod
 saved with the earlier `https://runapi.co/v1` base URL keeps that endpoint; change its base URL
 to `https://runapi.host/v1` to follow the preset.
 
+### CometAPI
+
+[CometAPI](https://www.cometapi.com/quickstart/?utm_source=github&utm_medium=oss_sponsor&utm_campaign=opencodex&utm_content=sponsor_main)
+is a Standard sponsor; the link keeps its campaign parameters. Select **CometAPI** in
+**Add provider** or `ocx init`, or run `ocx provider add cometapi` and enter a CometAPI API key
+(or `${COMETAPI_API_KEY}`). The preset targets `https://api.cometapi.com/v1` with `gpt-6.2-sol`
+as the default model. Live `/v1/models` discovery validates the key (`401` on missing or invalid
+keys) and lists chat models available to your key while filtering out image, video, speech,
+embedding and rerank entries. Verified GPT models (`gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.2-astra`,
+`gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-sol`, `gpt-6-astra`, `gpt-6-luna`, `gpt-5.6-sol`,
+`gpt-5.6-terra`, `gpt-5.4`) default to OpenAI Responses for Codex and tool-calling compatibility;
+other models use OpenAI Chat Completions, and explicit per-model `modelAdapters` overrides still
+take precedence. CometAPI is a pay-as-you-go multi-model gateway to 480+ models including GPT,
+Claude, Gemini, Grok and DeepSeek.
+
 ## 4. Local providers
 
 Point opencodex at a local OpenAI-compatible server — usually with a blank key:
@@ -885,6 +916,14 @@ Point opencodex at a local OpenAI-compatible server — usually with a blank key
 | LM Studio | `http://localhost:1234/v1` |
 | oMLX | `http://localhost:8000/v1` (Responses API, the preset turns on message phase inference) |
 | Rapid-MLX | `http://localhost:8000/v1` |
+
+The built-in `vllm` ID uses Chat Completions by default even if you save `adapter: "openai-responses"`.
+The dashboard asks for confirmation when you set this combination and explains it in provider settings.
+For one model, add `"modelAdapters": { "org/model": "openai-responses" }` to `providers.vllm`.
+Replace `org/model` with the exact ID in the upstream server’s model list (usually `/v1/models`).
+For a Responses default across models, use a custom ID such as `vllm-res` with `adapter: "openai-responses"`.
+A custom ID does not inherit the local preset’s network permissions. Set `"allowPrivateNetwork": true`
+on that provider only when connecting to a trusted local or private endpoint.
 
 ## Any OpenAI-compatible endpoint
 
@@ -983,6 +1022,8 @@ Providers with a live probe: OpenAI/Codex, Anthropic, xAI, Cursor, Kimi,
 Google Antigravity, OpenCode Go, OpenRouter, DeepSeek, ClinePass, Z.AI, MiniMax,
 Moonshot, Venice, Synthetic, DeepInfra, Neuralwatt, Command Code, and any a6api-backed,
 Abliteration, or bf16.ai custom provider.
+
+**Synthetic quotas.** Any provider alias using the canonical `https://api.synthetic.new/v2` or `https://api.synthetic.new/openai/v1` endpoint reads `GET https://api.synthetic.new/v2/quotas` with its active key as a Bearer token and does not follow redirects. OpenCodex reads both percentage payloads (rolling 5-hour and weekly token limits) and request-counter payloads (a Subscription window and the weekly plan limit, each shown only if its data is usable). The weekly plan limit refills in small steps, so it has no reset time. Inference windows contribute to quota-aware model and key selection (with a single API key, a recent reading of a used-up Subscription or weekly window makes a combo use its next target). The optional hourly search window is shown as a custom window for display only and does not affect model or key selection.
 
 **Venice balances.** Any provider alias using the canonical `https://api.venice.ai/api/v1` endpoint can show separate DIEM and USD balance windows. The DIEM window also shows epoch usage when available. The probe reads `/billing/balance` first and falls back to `/api_keys/rate_limits` if billing fails or does not return a usable balance.
 

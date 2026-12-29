@@ -2,6 +2,8 @@ import { isSubagentModelEntry, rawSubagentModelForce } from "./subagent-models";
 import { chmodSync, existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { compactionRecoveryConfigError } from "./schema/compaction-recovery";
+import { compactionProtectionConfigError } from "./schema/compaction-protection";
+import { codexModelVisibilityConfigError } from "./client-model-visibility";
 import { nativeReasoningRetentionConfigError } from "./schema/native-reasoning-retention";
 import { workflowBudgetConfigError } from "./schema/workflow-budget";
 import { routedCatalogDefaultsConfigError } from "./schema/routed-catalog-defaults";
@@ -24,6 +26,8 @@ import {
   autoReviewModelTargetConfigError,
   modelCapabilitiesConfigError,
   modelCapabilityProbesConfigError,
+  userReasoningEffortModelsConfigError,
+  validUserReasoningEffortModels,
   providerInputModalitiesConfigError,
   sanitizeModelCapabilitiesForLoad,
   modelDisplayNamesConfigError,
@@ -60,6 +64,7 @@ import {
   codexAccountAutoSwitchThresholdsSchema,
   priceMultiplierConfigError,
   providerModelCostsConfigError,
+  providerModelPriceReferencesConfigError,
   credentialGroupsSchema,
   hubConfigSchema,
   quotaResetNotifySchema,
@@ -176,6 +181,8 @@ export function warnDegradedTopLevelOptIns(rawParsed: unknown, validated: OcxCon
   const retentionWarning = degradedReasoningRetentionWarning(rawParsed, validated);
   if (retentionWarning) console.warn(retentionWarning);
   if (compactionRecoveryConfigError(rawParsed)) console.warn("⚠️  invalid compactionRecovery disabled; the original compaction failure is preserved");
+  if (compactionProtectionConfigError(rawParsed)) console.warn("⚠️  invalid compactionProtection disabled; existing history and compaction behavior is preserved");
+  if (codexModelVisibilityConfigError(rawParsed)) console.warn("⚠️  invalid codexModelVisibility ignored; all globally visible routed models stay listed in Codex");
   if (desktopCompatibilityConfigError(rawParsed)) console.warn("Invalid desktopCompatibility startup preference ignored; no desktop compatibility service will start automatically.");
   if (blockedModelRedirectsError(rawParsed)) console.warn("⚠️  invalid blockedModelRedirects ignored; provider routing remains available");
   if (deniedModelsError(rawParsed)) console.warn("⚠️  invalid deniedModels ignored; routing is unrestricted by the denylist");
@@ -186,6 +193,9 @@ export function warnDegradedTopLevelOptIns(rawParsed: unknown, validated: OcxCon
   const chatgptDesktop = chatgptDesktopConfigIssue(rawParsed);
   if (chatgptDesktop) console.warn(`⚠️  config.json ${chatgptDesktop} — the whole chatgptDesktop block is ignored, so the ChatGPT desktop integration reads as off`);
   warnDegradedStreamMode(rawParsed, validated);
+  if (rawConfigRecord(rawParsed)?.responseStatePersistence !== undefined && validated.responseStatePersistence === undefined) {
+    console.warn('⚠️  config.json responseStatePersistence is invalid (expected "disk" or "memory-only") — falling back to "disk"');
+  }
   warnDegradedCompactionRouting(rawParsed, validated);
   if (rawConfigRecord(rawParsed)?.compactionAdditionalInstructions !== undefined && validated.compactionAdditionalInstructions === undefined) {
     console.warn("⚠️  invalid compactionAdditionalInstructions ignored; using only the built-in compaction prompt");
@@ -469,6 +479,15 @@ function strictPolicyConfigError(
   return `${field}.${String(first.path[first.path.length - 1])} is invalid (${first.message})`;
 }
 
+// Remove both before either field's schema catch can turn a conflict into a valid opt-in.
+export function sanitizeBatchAccessForLoad(parsed: unknown, warn: (message: string) => void = console.warn): void {
+  const raw = rawConfigRecord(parsed);
+  if (raw?.openaiBatch === undefined || raw.openaiBatchAccess === undefined) return;
+  delete raw.openaiBatch;
+  delete raw.openaiBatchAccess;
+  warn("config.json contains both openaiBatch and openaiBatchAccess. Batch is disabled.");
+}
+
 export function sanitizeCapabilityDeclarationsForLoad(parsed: unknown, warn: (message: string) => void = console.warn): void {
   if (!parsed || typeof parsed !== "object") return;
   const providers = (parsed as Record<string, unknown>).providers;
@@ -484,6 +503,12 @@ export function sanitizeCapabilityDeclarationsForLoad(parsed: unknown, warn: (me
     if (modelCapabilityProbesConfigError(provider.modelCapabilityProbes) !== null) {
       warn(`config.json provider ${JSON.stringify(redactSecretString(name))} has malformed modelCapabilityProbes; dropping probe provenance`);
       delete provider.modelCapabilityProbes;
+    }
+    if (userReasoningEffortModelsConfigError(provider.userReasoningEffortModels) !== null) {
+      warn(`config.json provider ${JSON.stringify(redactSecretString(name))} has malformed userReasoningEffortModels; dropping the invalid entries`);
+      const valid = validUserReasoningEffortModels(provider.userReasoningEffortModels);
+      if (valid.length) provider.userReasoningEffortModels = valid;
+      else delete provider.userReasoningEffortModels;
     }
     if (provider.modelCapabilities === undefined) continue;
     if (modelCapabilitiesConfigError(provider.modelCapabilities) !== null) {
@@ -527,6 +552,29 @@ export function sanitizeModelCostsForLoad(parsed: unknown, warn: (message: strin
     if (priceMultiplierConfigError(p.priceMultiplier) !== null) {
       delete p.priceMultiplier;
       warn(`⚠️  config.json providers.${safeProviderName}.priceMultiplier is invalid — ignoring the multiplier`);
+    }
+    const refs = p.modelPriceReferences;
+    if (refs !== undefined) {
+      if (!refs || typeof refs !== "object" || Array.isArray(refs)) {
+        delete p.modelPriceReferences;
+        warn(`⚠️  config.json providers.${safeProviderName}.modelPriceReferences (${typeof refs}) is invalid — ignoring references`);
+      } else {
+        const refsRecord = refs as Record<string, unknown>;
+        const hadRefEntries = Object.keys(refsRecord).length > 0;
+        let keptRefs = 0;
+        for (const [modelId, entry] of Object.entries(refsRecord)) {
+          if (providerModelPriceReferencesConfigError({ [modelId]: entry }) === null) {
+            keptRefs++;
+            continue;
+          }
+          delete refsRecord[modelId];
+          warn(`⚠️  config.json providers.${safeProviderName}.modelPriceReferences.${JSON.stringify(redactSecretString(modelId))} is invalid — ignoring the row`);
+        }
+        if (hadRefEntries && keptRefs === 0) {
+          delete p.modelPriceReferences;
+          warn(`⚠️  config.json providers.${safeProviderName}.modelPriceReferences has no valid rows left — removing references`);
+        }
+      }
     }
     const costs = p.modelCosts;
     if (costs === undefined) continue;
@@ -802,7 +850,7 @@ export function warnDegradedApiKeys(rawParsed: unknown, validated: OcxConfig): v
   }
 }
 
-export const CLAUDE_SUBAGENT_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
+export const CLAUDE_SUBAGENT_EFFORTS = ["low", "medium", "high", "xhigh", "max", "persistent"] as const;
 
 export function isClaudeSubagentEffort(value: unknown): value is NonNullable<OcxClaudeCodeConfig["subagentEffort"]> {
   return typeof value === "string" && CLAUDE_SUBAGENT_EFFORTS.includes(value as typeof CLAUDE_SUBAGENT_EFFORTS[number]);

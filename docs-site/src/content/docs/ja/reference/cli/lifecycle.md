@@ -178,9 +178,9 @@ Windows で復元に失敗し、後処理が未完了という記録が残った
 
 ### `ocx doctor`
 
-読み取り専用環境と接続の診断を実行します: 状態パスとファイル システム タイプ、WSL デュアル インストール、プロキシ環境/構成、ChatGPT の到達可能性、Codex プラグインとプロジェクト設定の警告、保留中の履歴の移行。 Codex のアプリとホームのターゲット設定セクションでは、Windows Orca ランタイムとホームの狭い不一致も検出し、該当する場合はサービスの移行について説明します。この診断によって表示されるパスでは、OS ユーザー名が編集されます。医師は修復ヒントを出力しますが、適用しません。
+読み取り専用環境と接続の診断を実行します: 状態パスとファイル システム タイプ、WSL デュアル インストール、プロキシ環境/構成、ChatGPT の到達可能性、Codex プラグインとプロジェクト設定の警告、保留中の履歴の移行。 Codex のアプリとホームのターゲット設定セクションでは、Windows Orca ランタイムとホームの狭い不一致も検出し、該当する場合はサービスの移行について説明します。この診断によって表示されるパスでは、OS ユーザー名が編集されます。doctor は修復のヒントを表示しますが、適用はしません。ただし Windows では例外が 1 つあります。**Private files** セクションは、OpenCodex が書き込んだファイルを Windows が開かせない場合に、そのファイルのアクセス許可を復元します。内容は変更しません。詳しくは [Windows File Permissions](/troubleshooting/windows-acl-timeouts/#a-private-file-cannot-be-opened)(英語)を参照してください。
 
-**OAuth の信頼性** セクションでは、資格情報ストレージが書き込み可能かどうか、リフレッシュ シングルフライト/ロック ファイルが `OPENCODEX_HOME` で作成できるかどうか、回復 `Action:` を持つ正常でない OAuth または Codex プール アカウント (編集された ID)、および Codex 転送パスが公式クライアント メタデータを作成しない静的 OK が報告されます。 Doctor は資格情報を変更したり、修復を適用したりすることはありません。
+**OAuth の信頼性** セクションでは、資格情報ストレージが書き込み可能かどうか、リフレッシュ シングルフライト/ロック ファイルが `OPENCODEX_HOME` で作成できるかどうか、回復 `Action:` を持つ正常でない OAuth または Codex プール アカウント (編集された ID)、および Codex 転送パスが公式クライアント メタデータを作成しない静的 OK が報告されます。 doctor が資格情報の内容を変更することはありません。上記の Windows のファイルのアクセス許可を除き、修復も適用しません。
 
 ## カタログの同期
 
@@ -375,3 +375,7 @@ ocx update --tag preview
 ## Remote Hub クライアントのライフサイクル
 
 `ocx connect <url> --pairing-code-stdin`、`ocx connect status`、`ocx sync`、`ocx connect rotate --pairing-code-stdin` を使います。`ocx disconnect` はオフラインでローカル状態を復元しますが hub のキーは失効させません。接続中は `ocx connect revoke --admin-token-stdin` が保存済み `apiKeyId` を失効させ、切断後は hub の **接続 → API キー** を使います。秘密値は stdin だけで渡し、argv には入れません。
+
+## Claude Code コマンドシム（Linux と macOS）
+
+以前にシムをインストールした場合は、プロセス ID と端末を Claude に直接引き継ぐ新しい方式を使うために、`ocx claude-shim uninstall` を実行してから `ocx claude-shim install` を実行してください。[シムの詳細（英語）](/reference/cli/lifecycle/#claude-code-command-shim-linux-and-macos)を参照してください。

@@ -1,6 +1,6 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -22,7 +22,16 @@ import {
   resetSessionInspectorForTests,
   updateSessionInspectorSettings,
 } from "../../src/session-inspector";
-import { setSessionInspectorDirHardenerForTests, setSessionInspectorLoadLimitsForTests } from "../../src/session-inspector/store";
+import {
+  getSessionInspectorMemoryUsageForTests,
+  setSessionInspectorDirHardenerForTests,
+  setSessionInspectorLoadLimitsForTests,
+  setSessionInspectorMemoryLimitsForTests,
+  setSessionInspectorRetentionHookForTests,
+} from "../../src/session-inspector/store";
+import * as pathAttributes from "../../src/lib/private-sqlite-path";
+import * as removal from "../../src/session-inspector/snapshot-removal";
+import { withWindowsSnapshotRemoval } from "../../src/session-inspector/snapshot-removal-windows";
 import {
   recordSessionInspectorPayload,
   rememberSessionInspectorIngress,
@@ -782,7 +791,7 @@ describe("Session Inspector store, persistence, redaction, and management API", 
     expect(detail?.selectedTurn?.divergence.reason).toBe("system-changed");
 
     // Legacy persisted Claude Code delta session auto-repair on reload
-    clearCapturedSessions();
+    expect(deleteCapturedSession(list[0]!.id)).toBe(true);
     const sessDir = join(tempHome, "session-inspector", "sessions");
     mkdirSync(sessDir, { recursive: true });
     const t1Parsed = parsePromptPayload({
@@ -1250,6 +1259,302 @@ describe("Session Inspector lineage", () => {
     expect(getCapturedSessionDetail("large")?.selectedTurn?.responseBlocks).toHaveLength(32);
   });
 
+  test("bounds expanded request, session, store, and response capture memory", () => {
+    setSessionInspectorMemoryLimitsForTests({ maxTurnBytes: 24_000, maxSessionBytes: 48_000, maxTotalBytes: 72_000 });
+
+    captureSessionTurn({ ...base, requestId: "normal", conversationId: "normal", body: { input: "ordinary prompt" } });
+    expect(getCapturedSessionDetail("normal")?.selectedTurn?.blocks[0]?.text).toBe("ordinary prompt");
+
+    captureSessionTurn({ ...base, requestId: "attack", conversationId: "attack", body: {
+      input: Array.from({ length: 40 }, (_, index) => ({
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text: `${index}:` + "A".repeat(1_000) }],
+      })),
+    } });
+    expect(getCapturedSessionDetail("attack")).toBeNull();
+
+    const record = (requestId: string, conversationId: string, input: string) => {
+      captureSessionTurn({ ...base, requestId, conversationId, body: { input } });
+      finalizeSessionTurn({ requestId, status: 200, durationMs: 1 });
+    };
+    for (let i = 0; i < 10; i++) record(`bounded-${i}`, "bounded", `${i}:` + "B".repeat(2_500));
+    const bounded = getCapturedSessionDetail("bounded");
+    expect(bounded?.summary.turnCount).toBeLessThan(10);
+    expect(bounded?.selectedTurn?.id).toBe("bounded-9");
+
+    for (let i = 0; i < 10; i++) record(`session-${i}`, `session-${i}`, "C".repeat(2_500));
+    const usage = getSessionInspectorMemoryUsageForTests();
+    expect(usage.totalBytes).toBeLessThanOrEqual(72_000);
+    expect(Object.values(usage.sessionBytes).every(bytes => bytes <= 48_000)).toBe(true);
+
+    captureSessionTurn({ ...base, requestId: "response", conversationId: "response", body: { input: "small" } });
+    reply("response", "D".repeat(20_000), "resp-bounded");
+    const responseTurn = getCapturedSessionDetail("response")?.selectedTurn;
+    expect(responseTurn?.responseBlocks).toBeUndefined();
+    expect(responseTurn?.responseCaptureOmitted).toBe(true);
+    expect(responseTurn?.upstreamResponseId).toBe("resp-bounded");
+  });
+
+  test("memory-only eviction leaves an existing saved diagnostic intact", () => {
+    updateSessionInspectorSettings({ persistToDisk: true });
+    captureSessionTurn({ ...base, requestId: "saved", conversationId: "saved", body: { input: "saved prompt" } });
+    finalizeSessionTurn({ requestId: "saved", status: 200, durationMs: 1 });
+    const savedPath = join(tempHome, "session-inspector", "sessions", "saved.json.gz");
+    const savedBytes = readFileSync(savedPath);
+    const retained = getSessionInspectorMemoryUsageForTests().sessionBytes.saved!;
+    setSessionInspectorMemoryLimitsForTests({ maxTurnBytes: retained, maxSessionBytes: retained + 1_024, maxTotalBytes: retained + 1_024 });
+
+    captureSessionTurn({ ...base, requestId: "new", conversationId: "new", body: { input: "new prompt" } });
+
+    expect(getCapturedSessionDetail("new")?.selectedTurn?.blocks[0]?.text).toBe("new prompt");
+    finalizeSessionTurn({ requestId: "new", status: 200, durationMs: 1 });
+    expect(getCapturedSessionTurn("new", "new")?.status).toBe(200);
+    expect(getCapturedSessionDetail("saved")).toBeNull();
+    expect(readFileSync(savedPath)).toEqual(savedBytes);
+
+    captureSessionTurn({ ...base, requestId: "saved-again", conversationId: "saved", body: { input: "later prompt" } });
+    finalizeSessionTurn({ requestId: "saved-again", status: 200, durationMs: 1 });
+    expect(getCapturedSessionDetail("saved")?.selectedTurn?.blocks[0]?.text).toBe("later prompt");
+    expect(readFileSync(savedPath)).toEqual(savedBytes);
+  });
+
+  test("clear releases memory-only eviction state and the same conversation can save again", () => {
+    const item = { ...base, conversationId: "returning" };
+    captureSessionTurn({ ...item, requestId: "before", body: { input: "before" } });
+    finalizeSessionTurn({ requestId: "before", status: 200, durationMs: 1 });
+    const retained = getSessionInspectorMemoryUsageForTests().sessionBytes.returning!;
+    const file = join(tempHome, "session-inspector", "sessions", "returning.json.gz");
+    setSessionInspectorMemoryLimitsForTests({ maxTurnBytes: retained, maxSessionBytes: retained + 1024, maxTotalBytes: retained + 1024 });
+    captureSessionTurn({ ...base, requestId: "other", conversationId: "other", body: { input: "another" } });
+    expect(getCapturedSessionDetail("returning")).toBeNull();
+    expect(existsSync(file)).toBe(true);
+    expect(clearCapturedSessions()).toBe(2);
+    expect(existsSync(file)).toBe(false);
+    setSessionInspectorMemoryLimitsForTests(null);
+    captureSessionTurn({ ...item, requestId: "after", body: { input: "after" } });
+    finalizeSessionTurn({ requestId: "after", status: 200, durationMs: 1 });
+    resetSessionInspectorForTests();
+    expect(getCapturedSessionDetail("returning")?.selectedTurn?.id).toBe("after");
+  });
+
+  test("a new capture cannot crowd out the only in-flight diagnostic", () => {
+    updateSessionInspectorSettings({ persistToDisk: false });
+    captureSessionTurn({ ...base, conversationId: "first", requestId: "first", body: { input: "first" } });
+    const retained = getSessionInspectorMemoryUsageForTests().sessionBytes.first!;
+    setSessionInspectorMemoryLimitsForTests({ maxTurnBytes: retained + 1024, maxSessionBytes: retained + 1024, maxTotalBytes: retained + 1024 });
+    captureSessionTurn({ ...base, conversationId: "second", requestId: "second", body: { input: "second" } });
+    expect(getCapturedSessionDetail("second")).toBeNull();
+    finalizeSessionTurn({ requestId: "first", status: 200, durationMs: 1 });
+    expect(getCapturedSessionTurn("first", "first")?.status).toBe(200);
+  });
+
+  test("an ID-only attachment preserves captured output across reload", () => {
+    captureSessionTurn({ ...base, conversationId: "late", requestId: "late", body: { input: "question" } });
+    reply("late", "answer", "initial");
+    attachSessionTurnResponse("late", [], "final");
+    resetSessionInspectorForTests();
+    const stored = getCapturedSessionTurn("late", "late")!;
+    expect(stored.upstreamResponseId).toBe("final");
+    expect(stored.responseBlocks?.map(block => block.text)).toEqual(["answer"]);
+  });
+
+  test("an over-budget ID-only update keeps the previous response and ID across reload", () => {
+    captureSessionTurn({ ...base, conversationId: "late", requestId: "late", body: { input: "question" } });
+    const answer = "answer".repeat(1_000);
+    reply("late", answer, "initial");
+    const retained = getSessionInspectorMemoryUsageForTests().sessionBytes.late!;
+    setSessionInspectorMemoryLimitsForTests({ maxTurnBytes: retained });
+    attachSessionTurnResponse("late", [], "x".repeat(2_000));
+    expect(getCapturedSessionTurn("late", "late")?.upstreamResponseId).toBe("initial");
+    resetSessionInspectorForTests();
+    const stored = getCapturedSessionTurn("late", "late")!;
+    expect(stored.upstreamResponseId).toBe("initial");
+    expect(stored.responseBlocks?.map(block => block.text)).toEqual([answer]);
+    expect(stored.responseCaptureOmitted).toBeUndefined();
+  });
+
+  test("partial disk retention counts the surviving snapshot and keeps it protected", () => {
+    updateSessionInspectorSettings({ persistToDisk: true, maxDiskMb: 8 });
+    const dir = join(tempHome, "session-inspector", "sessions");
+    mkdirSync(dir, { recursive: true });
+    const first = join(dir, "first.json.gz");
+    const legacy = join(dir, "first.json");
+    const second = join(dir, "second.json.gz");
+    const cap = 4 * 1024 * 1024;
+    // Saved copies outside the loaded view. Removing only the legacy file is insufficient.
+    writeFileSync(first, Buffer.alloc(cap, 1));
+    writeFileSync(legacy, "{}");
+    writeFileSync(second, Buffer.alloc(512, 2));
+    utimesSync(first, 1_600_000_000, 1_600_000_000);
+    for (const id of ["first", "second"]) {
+      captureSessionTurn({ ...base, conversationId: id, requestId: id, body: { input: id } });
+    }
+    setSessionInspectorRetentionHookForTests(path => {
+      if (path === first) throw new Error("busy");
+    });
+    const state = updateSessionInspectorSettings({ maxDiskMb: 4 });
+    expect(existsSync(legacy)).toBe(false);
+    expect(existsSync(second)).toBe(false);
+    expect(state.storageBytes).toBe(cap);
+    setSessionInspectorRetentionHookForTests();
+    updateSessionInspectorSettings({ maxDiskMb: 8 });
+    finalizeSessionTurn({ requestId: "first", status: 200, durationMs: 1 });
+    expect(getCapturedSessionTurn("first", "first")?.status).toBe(200);
+    expect(statSync(first).size).toBe(cap);
+  });
+
+  test.each([false, true])("a delayed move respects independent memory divergence (%s)", divergent => {
+    captureSessionTurn({ ...base, conversationId: "source", requestId: "keep", body: { input: "keep" } });
+    finalizeSessionTurn({ requestId: "keep", status: 200, durationMs: 1 });
+    captureSessionTurn({ ...base, conversationId: "source", requestId: "moving", payloadSource: "inbound-fallback", body: { input: "earlier" } });
+    const file = join(tempHome, "session-inspector", "sessions", "source.json.gz");
+    const earlier = readFileSync(file);
+    if (divergent) {
+      setSessionInspectorMemoryLimitsForTests({ maxTotalBytes: getSessionInspectorMemoryUsageForTests().totalBytes - 1 });
+    }
+    updateSessionInspectorSettings({ persistToDisk: false });
+    setSessionInspectorMemoryLimitsForTests(null);
+    captureSessionTurn({ ...base, conversationId: "destination", requestId: "moving", body: { input: "later" } });
+    expect(getCapturedSessionTurn("destination", "moving")?.blocks[0]?.text).toBe("later");
+    expect(existsSync(file)).toBe(true);
+    expect(readFileSync(file)).toEqual(earlier);
+    updateSessionInspectorSettings({ persistToDisk: true });
+    captureSessionTurn({ ...base, conversationId: "source", requestId: "new", body: { input: "new" } });
+    finalizeSessionTurn({ requestId: "moving", status: 200, durationMs: 1 });
+    captureSessionTurn({ ...base, conversationId: "source", requestId: "after", body: { input: "after" } });
+    resetSessionInspectorForTests();
+    expect(!!getCapturedSessionTurn("source", "after")).toBe(!divergent);
+    expect(!!getCapturedSessionTurn("source", "keep")?.rawBodyJson).toBe(true);
+    expect(getCapturedSessionTurn("source", "keep")?.id).toBe("keep");
+    expect(getCapturedSessionTurn("source", "new")?.id).toBe("new");
+    expect(getCapturedSessionTurn("source", "moving")).toBeNull();
+    expect(getCapturedSessionTurn("destination", "moving")?.status).toBe(200);
+  });
+
+  test("drops duplicate raw data before declining structured input or output", () => {
+    const capture = (id: string, length: number) => captureSessionTurn({
+      ...base, conversationId: id, requestId: id, body: { input: "i".repeat(length) },
+    });
+    capture("a", 8_000);
+    const size = getSessionInspectorMemoryUsageForTests().sessionBytes.a!;
+    setSessionInspectorMemoryLimitsForTests({ maxTurnBytes: size - 4_000 });
+    reply("a", "reply", "response");
+    expect(getCapturedSessionTurn("a", "a")?.responseBlocks?.[0]?.text).toBe("reply");
+    expect(getCapturedSessionTurn("a", "a")?.rawBodyJson).toBeUndefined();
+    capture("b", 8_000);
+    expect(getCapturedSessionTurn("b", "b")?.blocks[0]?.text?.length).toBe(8_000);
+    expect(getCapturedSessionTurn("b", "b")?.rawBodyJson).toBeUndefined();
+  });
+
+  test.each(["maxSessionBytes", "maxTotalBytes"])("retains the response ID under %s pressure", limit => {
+    captureSessionTurn({ ...base, conversationId: "id", requestId: "id", body: { input: "prompt" } });
+    setSessionInspectorMemoryLimitsForTests({ [limit]: getSessionInspectorMemoryUsageForTests().totalBytes + 512 });
+    reply("id", "x".repeat(4_000), "small");
+    expect(getCapturedSessionTurn("id", "id")).toMatchObject({ upstreamResponseId: "small", responseCaptureOmitted: true });
+  });
+
+  test.each(["maxSessionBytes", "maxTotalBytes"])("drops duplicate input before output under %s pressure", limit => {
+    captureSessionTurn({ ...base, conversationId: "raw", requestId: "raw", body: { input: "a".repeat(8_000) } });
+    reply("raw", "short", "first");
+    expect(getCapturedSessionTurn("raw", "raw")?.rawBodyJson).toBeDefined();
+    setSessionInspectorMemoryLimitsForTests({ [limit]: getSessionInspectorMemoryUsageForTests().totalBytes + 500 });
+    reply("raw", "b".repeat(2_000), "second");
+    expect(getCapturedSessionTurn("raw", "raw")?.responseBlocks?.[0]?.text).toBe("b".repeat(2_000));
+    expect(getCapturedSessionTurn("raw", "raw")?.rawBodyJson).toBeUndefined();
+  });
+
+  test.skipIf(!removal.supportsSnapshotRemoval())("combined reductions use original disk ordering", () => {
+    for (let i = 0; i < 16; i++) {
+      const conversationId = i < 11 ? "old" : "recent-" + i;
+      captureSessionTurn({ ...base, conversationId, requestId: "id-" + i, body: { input: "text-" + i } });
+    }
+    const dir = join(tempHome, "session-inspector", "sessions");
+    const old = join(dir, "old.json.gz");
+    utimesSync(old, 1_600_000_000, 1_600_000_000);
+    updateSessionInspectorSettings({ maxSessions: 5, maxTurnsPerSession: 10 });
+    expect(existsSync(old)).toBe(false);
+    expect(readdirSync(dir)).toHaveLength(5);
+  });
+
+  test.skipIf(!removal.supportsSnapshotRemoval())("protected snapshots follow explicit limits and exact disk-only deletion", () => {
+    updateSessionInspectorSettings({ maxSessions: 5 });
+    const capture = (id: string, requestId: string, finish = true) => {
+      captureSessionTurn({ ...base, conversationId: id, requestId, body: { input: requestId } });
+      if (finish) finalizeSessionTurn({ requestId, status: 200, durationMs: 1 });
+    };
+    for (let i = 0; i < 12; i++) capture("saved", "old-" + i);
+    resetSessionInspectorForTests();
+    setSessionInspectorMemoryLimitsForTests({ maxTotalBytes: 1 });
+    expect(listCapturedSessions()).toEqual([]);
+    setSessionInspectorMemoryLimitsForTests(null);
+    capture("saved", "partial");
+    for (let i = 0; i < 5; i++) capture("other-" + i, "req-" + i, false);
+    expect(getCapturedSessionDetail("saved")).toBeNull();
+    updateSessionInspectorSettings({ maxTurnsPerSession: 10 });
+    const file = join(tempHome, "session-inspector", "sessions", "saved.json.gz");
+    const saved = JSON.parse(gunzipSync(readFileSync(file)).toString("utf8")).session;
+    expect(saved.turns).toHaveLength(10);
+    expect(saved.turns[0].id).toBe("old-2");
+    const mismatch = join(tempHome, "session-inspector", "sessions", "wrong.json.gz");
+    writeFileSync(mismatch, readFileSync(file));
+    expect(deleteCapturedSession("wrong")).toBe(false);
+    expect(existsSync(mismatch)).toBe(true);
+    expect(deleteCapturedSession("saved")).toBe(true);
+    expect(existsSync(file)).toBe(false);
+    expect(deleteCapturedSession("saved")).toBe(false);
+    updateSessionInspectorSettings({ maxSessions: 6 });
+    expect(updateSessionInspectorSettings({ maxSessions: 5 }).sessionCount).toBe(5);
+    expect(readdirSync(join(tempHome, "session-inspector", "sessions"))).toHaveLength(5);
+  });
+
+  test("a full budget still allows an active capture to finish", () => {
+    updateSessionInspectorSettings({ persistToDisk: false });
+    captureSessionTurn({ ...base, requestId: "full", conversationId: "full", body: { input: "keep" } });
+    const { totalBytes } = getSessionInspectorMemoryUsageForTests();
+    setSessionInspectorMemoryLimitsForTests({ maxTotalBytes: totalBytes });
+    finalizeSessionTurn({ requestId: "full", status: 200, durationMs: 4 });
+    expect(getCapturedSessionTurn("full", "full")?.inFlight).toBe(false);
+    expect(getSessionInspectorMemoryUsageForTests().totalBytes).toBeLessThanOrEqual(totalBytes);
+    expect(getCapturedSessionTurn("full", "full")?.blocks[0]?.text).toBe("keep");
+  });
+
+  test("a rejected replacement preserves its prior turn and pending lookup", () => {
+    const input = { ...base, requestId: "replace", conversationId: "replace" };
+    captureSessionTurn({ ...input, payloadSource: "inbound-fallback", body: { input: "prior capture" } });
+    const retained = getSessionInspectorMemoryUsageForTests().sessionBytes.replace!;
+    setSessionInspectorMemoryLimitsForTests({ maxTurnBytes: 30_000, maxSessionBytes: retained + 1_024, maxTotalBytes: 40_000 });
+    captureSessionTurn({ ...input, body: { input: "X".repeat(5_000) } });
+
+    const preserved = getCapturedSessionTurn("replace", "replace")!;
+    expect(preserved.payloadSource).toBe("inbound-fallback");
+    expect(preserved.blocks[0]?.text).toBe("prior capture");
+    expect(preserved.inFlight).toBe(true);
+    finalizeSessionTurn({ requestId: "replace", status: 204, durationMs: 2 });
+    expect(getCapturedSessionTurn("replace", "replace")?.status).toBe(204);
+  });
+
+  test("delayed response repair remains within independent memory budgets", () => {
+    setSessionInspectorMemoryLimitsForTests({ maxTurnBytes: 24_000, maxSessionBytes: 48_000, maxTotalBytes: 72_000 });
+    const scoped = { ...base, conversationId: "delayed" };
+    captureSessionTurn({ ...scoped, requestId: "parent", body: { input: "start" } });
+    captureSessionTurn({
+      ...scoped,
+      requestId: "child",
+      body: { previous_response_id: "parent-response", input: "continue" },
+    });
+    expect(getCapturedSessionTurn("delayed", "child")?.continuation?.incomplete).toBe(true);
+
+    reply("parent", "answer", "parent-response");
+
+    expect(getCapturedSessionTurn("delayed", "child")?.blocks.map(block => block.text)).toEqual([
+      "start", "answer", "continue",
+    ]);
+    const usage = getSessionInspectorMemoryUsageForTests();
+    expect(usage.totalBytes).toBeLessThanOrEqual(72_000);
+    expect(usage.sessionBytes.delayed).toBeLessThanOrEqual(48_000);
+  });
+
   test("settings stop unfinished captures, and redaction keeps raw JSON parseable", () => {
     captureSessionTurn({ ...base, conversationId: "scoped", requestId: "first", body: {
       input: "test", api_key: "test-value", data: "data:image/png;base64," + "A".repeat(1200),
@@ -1263,6 +1568,7 @@ describe("Session Inspector lineage", () => {
 });
 
 describe("Session Inspector disk safety (#9681 carry review)", () => {
+  const supportsDiskClear = removal.supportsSnapshotRemoval();
   const sessionsPath = () => join(process.env.OPENCODEX_HOME!, "session-inspector", "sessions");
   const capture = (conversationId: string) => {
     captureSessionTurn({
@@ -1315,6 +1621,357 @@ describe("Session Inspector disk safety (#9681 carry review)", () => {
     setSessionInspectorLoadLimitsForTests({ maxDecompressedBytes: 1024 * 1024 });
     resetSessionInspectorForTests();
     expect(listCapturedSessions().map(session => session.id)).toEqual(["conv-small"]);
+  });
+
+  test("leaves a saved snapshot intact when expanded-memory admission rejects it", () => {
+    updateSessionInspectorSettings({ enabled: true, persistToDisk: true });
+    capture("conv-preserved");
+    const path = join(sessionsPath(), "conv-preserved.json.gz");
+    const saved = readFileSync(path);
+    resetSessionInspectorForTests();
+    setSessionInspectorMemoryLimitsForTests({ maxTurnBytes: 256, maxSessionBytes: 512, maxTotalBytes: 1_024 });
+
+    expect(listCapturedSessions()).toEqual([]);
+    expect(readFileSync(path)).toEqual(saved);
+  });
+
+  test.skipIf(!supportsDiskClear)("clear removes unloaded and legacy snapshots without clearing settings or unrelated files", async () => {
+    updateSessionInspectorSettings({ enabled: true, persistToDisk: true });
+    capture("conv-small");
+    const dir = sessionsPath();
+    const large = copySnapshot("conv-small", "conv-large", 2 * 1024 * 1024);
+    setSessionInspectorLoadLimitsForTests({ maxDecompressedBytes: 1024 * 1024 });
+    resetSessionInspectorForTests();
+    expect(listCapturedSessions().map(session => session.id)).toEqual(["conv-small"]);
+    expect(existsSync(large)).toBe(true);
+    writeFileSync(join(dir, "conv-legacy.json"), "{}");
+    writeFileSync(join(dir, "conv-small.json"), "{}");
+    writeFileSync(join(dir, "keep.txt"), "keep");
+    writeFileSync(join(dir, "session.json.gz.tmp"), "pending");
+    mkdirSync(join(dir, "keep.json"));
+    const res = await handleSessionInspectorRoutes(makeCtx("POST", "/api/session-inspector/clear"));
+    expect(res?.status).toBe(200);
+    expect(await res?.json()).toMatchObject({ ok: true, cleared: 3 });
+    expect(readdirSync(dir).sort()).toEqual(["keep.json", "keep.txt", "session.json.gz.tmp"]);
+    setSessionInspectorLoadLimitsForTests(null);
+    resetSessionInspectorForTests();
+    expect(isSessionInspectorEnabled()).toBe(true);
+    expect(listCapturedSessions()).toEqual([]);
+    expect(clearCapturedSessions()).toBe(0);
+  });
+
+  test.skipIf(!supportsDiskClear)("unmanaged copies stay on disk without reappearing after clear and restart", () => {
+    updateSessionInspectorSettings({ enabled: true, persistToDisk: true });
+    capture("conv-original");
+    const dir = sessionsPath();
+    const bytes = readFileSync(join(dir, "conv-original.json.gz"));
+    const gzipCopy = join(dir, "conv-original.backup.json.gz");
+    const legacyCopy = join(dir, "conv-original.backup.json");
+    writeFileSync(gzipCopy, bytes);
+    writeFileSync(legacyCopy, gunzipSync(bytes));
+    mkdirSync(join(dir, "keep.json"));
+
+    expect(clearCapturedSessions()).toBe(1);
+    resetSessionInspectorForTests();
+    expect(listCapturedSessions()).toEqual([]);
+    expect(getSessionInspectorSettingsState().storageBytes).toBe(0);
+    expect(readFileSync(gzipCopy)).toEqual(bytes);
+    expect(readFileSync(legacyCopy)).toEqual(gunzipSync(bytes));
+    expect(clearCapturedSessions()).toBe(0);
+  });
+
+  test("unmanaged copies cannot displace a valid snapshot or consume its disk budget", () => {
+    updateSessionInspectorSettings({ enabled: true, persistToDisk: true, maxSessions: 5 });
+    capture("conv-kept");
+    const path = join(sessionsPath(), "conv-kept.json.gz");
+    const size = statSync(path).size;
+    utimesSync(path, 1, 1);
+    for (let i = 0; i < 5; i++) copySnapshot("conv-kept", `conv-${i}.backup`);
+
+    resetSessionInspectorForTests();
+    expect(listCapturedSessions().map(session => session.id)).toEqual(["conv-kept"]);
+    expect(getSessionInspectorSettingsState().storageBytes).toBe(size);
+  });
+
+  test.skipIf(!supportsDiskClear)("a failed cold clear does not load surviving snapshots into the live store", () => {
+    updateSessionInspectorSettings({ enabled: true, persistToDisk: true });
+    capture("cold-survivor");
+    resetSessionInspectorForTests();
+
+    expect(() => clearCapturedSessions(() => { throw new Error("locked"); })).toThrow("Could not clear all snapshots");
+    expect(getCapturedSessionDetail("cold-survivor")).toBeNull();
+    expect(listCapturedSessions()).toEqual([]);
+    expect(getSessionInspectorSettingsState().hasStoredSnapshots).toBe(true);
+    expect(clearCapturedSessions()).toBe(1);
+    resetSessionInspectorForTests();
+    expect(listCapturedSessions()).toEqual([]);
+  });
+
+  test.skipIf(!supportsDiskClear)("a partial clear continues past a failed file and forgets in-flight captures", () => {
+    updateSessionInspectorSettings({ enabled: true, persistToDisk: true });
+    for (const id of ["first", "second", "third"]) {
+      captureSessionTurn({
+        requestId: id, conversationId: id, provider: "anthropic", model: "claude-sonnet-4-6",
+        wireFormatHint: "anthropic", payloadSource: "outbound",
+        body: { messages: [{ role: "user", content: "previous" }] },
+      });
+    }
+    expect(listCapturedSessions()).toHaveLength(3);
+    const attempted: string[] = [];
+    expect(() => clearCapturedSessions(path => {
+      attempted.push(path);
+      if (attempted.length === 2) throw new Error("simulated removal failure");
+    })).toThrow("Could not clear all snapshots");
+    expect(attempted).toHaveLength(3);
+    expect(attempted.map(path => existsSync(path))).toEqual([false, true, false]);
+    expect(listCapturedSessions()).toHaveLength(0);
+    for (const requestId of ["first", "second", "third"]) {
+      finalizeSessionTurn({ requestId, status: 200, durationMs: 1 });
+    }
+    expect(attempted.map(path => existsSync(path))).toEqual([false, true, false]);
+    const removed = ["first", "second", "third"].find(id => attempted[0] === join(sessionsPath(), id + ".json.gz"))!;
+    expect(removed).toBeDefined();
+    capture(removed);
+    resetSessionInspectorForTests();
+    expect(getCapturedSessionDetail(removed)?.turns).toHaveLength(1);
+    expect(clearCapturedSessions()).toBe(2);
+    expect(readdirSync(sessionsPath())).toEqual([]);
+  });
+
+  test.skipIf(!supportsDiskClear)("a zero-byte managed snapshot remains clearable with no loaded sessions", () => {
+    updateSessionInspectorSettings({ enabled: true, persistToDisk: true });
+    writeFileSync(join(sessionsPath(), "empty.json.gz"), "");
+    resetSessionInspectorForTests();
+    expect(getSessionInspectorSettingsState()).toMatchObject({
+      sessionCount: 0, storageBytes: 0, hasStoredSnapshots: true,
+    });
+    expect(clearCapturedSessions()).toBe(1);
+    expect(getSessionInspectorSettingsState().hasStoredSnapshots).toBe(false);
+  });
+
+  test("an inaccessible snapshot directory cannot prevent clearing memory-only turns", async () => {
+    updateSessionInspectorSettings({ enabled: true, persistToDisk: false });
+    capture("memory-only");
+    expect(listCapturedSessions()).toHaveLength(1);
+    const dir = sessionsPath();
+    if (existsSync(dir)) renameSync(dir, join(tempHome, "original-sessions"));
+    writeFileSync(dir, "preserve");
+    const res = await handleSessionInspectorRoutes(makeCtx("POST", "/api/session-inspector/clear"));
+    expect(res?.status).toBe(500);
+    expect(await res?.json()).toEqual({ error: "session_clear_failed" });
+    expect(listCapturedSessions()).toEqual([]);
+    expect(readFileSync(dir, "utf8")).toBe("preserve");
+  });
+
+  test("clear refuses an invalid storage directory without exposing local paths", async () => {
+    const dir = sessionsPath();
+    mkdirSync(join(tempHome, "session-inspector"), { recursive: true });
+    writeFileSync(dir, "preserve");
+    const res = await handleSessionInspectorRoutes(makeCtx("POST", "/api/session-inspector/clear"));
+    expect(res?.status).toBe(500);
+    expect(await res?.json()).toEqual({ error: "session_clear_failed" });
+    expect(readFileSync(dir, "utf8")).toBe("preserve");
+  });
+
+  test.skipIf(!supportsDiskClear).each(["session-inspector", "sessions"])("clear keeps its original %s directory and releases it for retry", level => {
+    updateSessionInspectorSettings({ enabled: true, persistToDisk: true });
+    const dir = level === "sessions" ? sessionsPath() : join(tempHome, "session-inspector");
+    const saved = join(tempHome, "saved-store");
+    const name = "demo.json";
+    const file = join(sessionsPath(), name);
+    writeFileSync(file, "original");
+    let attempted = false;
+    expect(() => clearCapturedSessions(() => {
+      attempted = true;
+      // Windows can refuse a rename while the directory is held.
+      renameSync(dir, saved);
+      mkdirSync(sessionsPath(), { recursive: true });
+      writeFileSync(file, "replacement");
+    })).toThrow();
+    expect(attempted).toBe(true);
+    if (existsSync(saved)) {
+      expect(readFileSync(file, "utf8")).toBe("replacement");
+      expect(readFileSync(join(saved, level === "sessions" ? "" : "sessions", name), "utf8")).toBe("original");
+    } else {
+      expect(process.platform).toBe("win32");
+      expect(readFileSync(file, "utf8")).toBe("original");
+      renameSync(dir, saved);
+      renameSync(saved, dir);
+    }
+    expect(clearCapturedSessions()).toBe(1);
+    expect(existsSync(file)).toBe(false);
+  });
+
+  test.skipIf(!supportsDiskClear)("clear enumerates more than one page of managed entries and leaves other types alone", () => {
+    const dir = sessionsPath();
+    mkdirSync(join(dir, "folder.json"), { recursive: true });
+    writeFileSync(join(dir, "unrelated.txt"), "preserve");
+    for (let i = 0; i < 300; i++) writeFileSync(join(dir, String(i).padStart(80, "a") + ".json"), "");
+    expect(clearCapturedSessions()).toBe(300);
+    expect(readdirSync(dir).sort()).toEqual(["folder.json", "unrelated.txt"]);
+  });
+
+  test.skipIf(process.platform !== "win32" || process.arch !== "x64")("Windows validates both pinned identities before enumeration", () => {
+    const root = join(tempHome, "session-inspector");
+    mkdirSync(sessionsPath(), { recursive: true });
+    const inspector = statSync(root, { bigint: true });
+    const sessions = statSync(sessionsPath(), { bigint: true });
+    let visited = false;
+    const visit = () => { visited = true; };
+    expect(() => withWindowsSnapshotRemoval(tempHome, { dev: inspector.dev, ino: inspector.ino + 1n }, sessions, visit)).toThrow();
+    expect(() => withWindowsSnapshotRemoval(tempHome, inspector, { dev: sessions.dev + 1n, ino: sessions.ino }, visit)).toThrow();
+    expect(visited).toBe(false);
+    withWindowsSnapshotRemoval(tempHome, inspector, sessions, visit);
+    expect(visited).toBe(true);
+  });
+
+  test.skipIf(process.platform !== "win32" || process.arch !== "x64")("native reparse attributes keep ordinary-looking directories out of all three paths", () => {
+    updateSessionInspectorSettings({ enabled: true, persistToDisk: true });
+    capture("tagged");
+    resetSessionInspectorForTests();
+    const probe = spyOn(pathAttributes, "isWindowsReparsePoint").mockImplementation(path => path === sessionsPath());
+    try {
+      expect(listCapturedSessions()).toEqual([]);
+      expect(getSessionInspectorSettingsState().hasStoredSnapshots).toBe(false);
+      expect(() => clearCapturedSessions()).toThrow("Invalid session storage directory");
+      expect(existsSync(join(sessionsPath(), "tagged.json.gz"))).toBe(true);
+    } finally { probe.mockRestore(); }
+  });
+
+  test.skipIf(process.platform !== "win32" || process.arch !== "x64")("clear and retry while another Windows reader holds a snapshot", async () => {
+    updateSessionInspectorSettings({ enabled: true, persistToDisk: true });
+    capture("reader");
+    const file = join(sessionsPath(), "reader.json.gz");
+    const fd = openSync(file, "r");
+    try {
+      const res = await handleSessionInspectorRoutes(makeCtx("POST", "/api/session-inspector/clear"));
+      expect(res?.status).toBe(200);
+      expect(readdirSync(sessionsPath())).not.toContain("reader.json.gz");
+      expect(clearCapturedSessions()).toBe(0);
+      resetSessionInspectorForTests();
+      expect(listCapturedSessions()).toEqual([]);
+      expect(getSessionInspectorSettingsState().hasStoredSnapshots).toBe(false);
+    } finally { closeSync(fd); }
+  });
+
+  test("unsupported removal clears memory when a managed-looking directory is the only entry", async () => {
+    updateSessionInspectorSettings({ enabled: true, persistToDisk: false });
+    capture("memory");
+    expect(listCapturedSessions()).toHaveLength(1);
+    const folder = join(sessionsPath(), "folder.json");
+    mkdirSync(folder, { recursive: true });
+    const support = spyOn(removal, "supportsSnapshotRemoval").mockReturnValue(false);
+    try {
+      const res = await handleSessionInspectorRoutes(makeCtx("POST", "/api/session-inspector/clear"));
+      expect(res?.status).toBe(200);
+      expect(await res?.json()).toMatchObject({ ok: true, cleared: 1 });
+      expect(listCapturedSessions()).toEqual([]);
+      expect(statSync(folder).isDirectory()).toBe(true);
+    } finally { support.mockRestore(); }
+  });
+
+  test("the unsupported removal check rejects a replacement directory during the listing", () => {
+    const dir = sessionsPath();
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "saved.json"), "{}");
+    const storage = removal.snapshotDirectory(dir)!;
+    expect(() => storage.hasRegularSnapshot(() => {
+      renameSync(dir, dir + "-original");
+      mkdirSync(dir);
+      return true;
+    })).toThrow("Session storage changed");
+    expect(readFileSync(join(dir + "-original", "saved.json"), "utf8")).toBe("{}");
+  });
+
+  test("unsupported removal returns a distinct error, clears memory and preserves files", async () => {
+    expect(removal.supportsSnapshotRemoval("win32", "arm64")).toBe(false);
+    expect(removal.supportsSnapshotRemoval("win32", "x64")).toBe(true);
+    updateSessionInspectorSettings({ enabled: true, persistToDisk: true });
+    capture("saved");
+    const file = join(sessionsPath(), "saved.json.gz");
+    const original = readFileSync(file);
+    const support = spyOn(removal, "supportsSnapshotRemoval").mockReturnValue(false);
+    try {
+      const res = await handleSessionInspectorRoutes(makeCtx("POST", "/api/session-inspector/clear"));
+      expect(res?.status).toBe(501);
+      expect(await res?.json()).toEqual({ error: "session_clear_unsupported" });
+      expect(listCapturedSessions()).toEqual([]);
+      expect(readFileSync(file)).toEqual(original);
+    } finally { support.mockRestore(); }
+  });
+
+  test.skipIf(process.platform !== "win32" || process.arch !== "x64")("native reparse files stay out of loading and disk totals", () => {
+    updateSessionInspectorSettings({ enabled: true, persistToDisk: true });
+    capture("tagged-file");
+    resetSessionInspectorForTests();
+    const file = join(sessionsPath(), "tagged-file.json.gz");
+    const probe = spyOn(pathAttributes, "isWindowsReparsePoint").mockImplementation(path => path === file);
+    try {
+      expect(listCapturedSessions()).toEqual([]);
+      expect(getSessionInspectorSettingsState()).toMatchObject({ storageBytes: 0, hasStoredSnapshots: false });
+      expect(existsSync(file)).toBe(true);
+    } finally { probe.mockRestore(); }
+  });
+
+  test("clear leaves a redirected snapshot directory untouched", async () => {
+    const target = join(tempHome, "elsewhere");
+    mkdirSync(target);
+    const keep = join(target, "sample.json.gz");
+    writeFileSync(keep, "keep");
+    mkdirSync(join(tempHome, "session-inspector"));
+    symlinkSync(target, sessionsPath(), process.platform === "win32" ? "junction" : "dir");
+    expect(getSessionInspectorSettingsState()).toMatchObject({
+      sessionCount: 0, storageBytes: 0, hasStoredSnapshots: false,
+    });
+    const res = await handleSessionInspectorRoutes(makeCtx("POST", "/api/session-inspector/clear"));
+    expect(res?.status).toBe(500);
+    expect(readFileSync(keep, "utf8")).toBe("keep");
+  });
+
+  test("a legacy split keeps the original snapshot if the child cannot be persisted", () => {
+    updateSessionInspectorSettings({ enabled: true, persistToDisk: true });
+    capture("earlier");
+    const path = join(sessionsPath(), "earlier.json.gz");
+    const envelope = JSON.parse(gunzipSync(readFileSync(path)).toString("utf8"));
+    delete envelope.session.lineageResolved;
+    envelope.session.turns[0].requestMetadata._headers = {
+      "x-codex-parent-thread-id": "earlier", "thread-id": "child",
+    };
+    const original = gzipSync(Buffer.from(JSON.stringify(envelope)));
+    writeFileSync(path, original);
+    setSessionInspectorDirHardenerForTests(() => { throw new Error("unavailable"); });
+    resetSessionInspectorForTests();
+    expect(listCapturedSessions().some(session => session.isSubagent)).toBe(true);
+    expect(readFileSync(path)).toEqual(original);
+  });
+
+  test("capturing again after a bounded load leaves the skipped snapshot intact", () => {
+    updateSessionInspectorSettings({ enabled: true, persistToDisk: true });
+    capture("source");
+    const path = copySnapshot("source", "skipped", 2 * 1024 * 1024);
+    const saved = readFileSync(path);
+    setSessionInspectorLoadLimitsForTests({ maxDecompressedBytes: 1024 * 1024 });
+    resetSessionInspectorForTests();
+    expect(getCapturedSessionDetail("skipped")).toBeNull();
+    capture("skipped");
+    expect(getCapturedSessionDetail("skipped")?.selectedTurn?.id).toBe("req-skipped");
+    expect(readFileSync(path).equals(saved)).toBe(true);
+  });
+
+  test("a redirected inspector root is excluded from snapshot counts, loading and clear", () => {
+    updateSessionInspectorSettings({ enabled: true, persistToDisk: true });
+    capture("outside");
+    const root = join(tempHome, "session-inspector");
+    const other = join(tempHome, "original-inspector");
+    renameSync(root, other);
+    symlinkSync(other, root, process.platform === "win32" ? "junction" : "dir");
+    resetSessionInspectorForTests();
+
+    expect(getSessionInspectorSettingsState()).toMatchObject({
+      sessionCount: 0, storageBytes: 0, hasStoredSnapshots: false,
+    });
+    expect(() => clearCapturedSessions()).toThrow("Invalid session storage directory");
+    expect(existsSync(join(other, "sessions", "outside.json.gz"))).toBe(true);
   });
 
   test("reads only the newest maxSessions snapshots", () => {

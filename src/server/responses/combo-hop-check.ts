@@ -1,9 +1,9 @@
 import { guardFallbackHop } from "../../routing/fallback-policy";
 import { isComboTargetInCooldown, comboCooldownRetryAfterSeconds } from "../../combos/failover";
 import { comboTargetSkipTrigger } from "../../combos/resolve";
-import { resolvedComboDestination } from "../../router";
+import { resolvedComboDestination, type RouteResult } from "../../router";
 import type { OcxConfig, OcxComboTarget } from "../../types";
-import type { FallbackAdmission } from "../../routing/fallback-policy";
+import type { FallbackAdmission, FallbackTarget } from "../../routing/fallback-policy";
 
 /**
  * The fallback-policy check for a Combo hop.
@@ -14,8 +14,9 @@ import type { FallbackAdmission } from "../../routing/fallback-policy";
  * `blockedModelRedirects`, because a hop is classified by where the request really goes and not
  * by the selector the combo names:
  *
- * 1. Before the loop: an ordered failover that starts on a later target than its first one, for
- *    any reason (cooling down, provider disabled, quota spent, ineligible for this request).
+ * 1. Before the loop, and again when a pre-dispatch skip replaces the pick: an ordered failover
+ *    that starts on a later target than its first one, for any reason (cooling down, provider
+ *    disabled, quota spent, ineligible for this request, or an unusable admitted binding).
  * 2. After a JEV decision: the decision may choose a destination, then lose it to a live reload
  *    and fall back to an eligible sibling. The pre-loop guard already ran against the original
  *    pick, so without this second check the replacement is dispatched under a refused fallback.
@@ -34,17 +35,22 @@ export function comboPrimaryHop(
   requestedModel: string,
   primary: OcxComboTarget,
   picked: OcxComboTarget,
-  options: { quotaOnlyFallback?: boolean; admission?: FallbackAdmission },
+  options: {
+    quotaOnlyFallback?: boolean;
+    admission?: FallbackAdmission;
+    resolveDestination?: (target: FallbackTarget) => FallbackTarget;
+  },
   now: number,
 ): ComboHopCheck | undefined {
   if (!primary || sameDestination(primary, picked)) return undefined;
+  const resolveDestination = options.resolveDestination ?? ((target: FallbackTarget) => resolvedComboDestination(config, target));
   const primaryCooling = isComboTargetInCooldown(comboId, primary, now);
   const hop = guardFallbackHop(config, {
     site: "combo",
     route: `combo/${comboId}`,
     aliases: [requestedModel],
-    from: resolvedComboDestination(config, primary),
-    to: resolvedComboDestination(config, picked),
+    from: resolveDestination(primary),
+    to: resolveDestination(picked),
     trigger: options.quotaOnlyFallback ? "quota_exhausted"
       : primaryCooling ? "cooldown" : comboTargetSkipTrigger(config, primary, now),
     admission: options.admission,
@@ -81,6 +87,26 @@ export function comboDecisionHop(
     admission,
   });
   return hop.ok ? { ok: true, commit: hop.commit } : { ok: false, response: hop.response };
+}
+
+/** Paid fallback admitted by JEV subscription exhaustion still obeys the operator's hop policy. */
+export function paidFallbackHop(input: {
+  config: OcxConfig;
+  comboId: string;
+  requestedModel: string;
+  admission: FallbackAdmission | undefined;
+  paidSource: RouteResult;
+  targetRoute: RouteResult;
+}): ComboHopCheck {
+  return guardFallbackHop(input.config, {
+    site: "combo",
+    route: `combo/${input.comboId}`,
+    aliases: [input.requestedModel],
+    from: { provider: input.paidSource.providerName, model: input.paidSource.modelId },
+    to: { provider: input.targetRoute.providerName, model: input.targetRoute.modelId },
+    trigger: "quota_exhausted",
+    admission: input.admission,
+  });
 }
 
 function sameDestination(a: OcxComboTarget, b: OcxComboTarget): boolean {

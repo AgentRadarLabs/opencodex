@@ -9,6 +9,7 @@
  * core-lab boundary contract.
  */
 
+import { rethrowManagementBodyTooLarge, readManagementJsonObject } from "./body";
 import { jsonResponse } from "../auth-cors";
 import { hasHumanDashboardSession } from "./consent-session";
 import type { ManagementContext } from "./context";
@@ -41,6 +42,8 @@ export interface GrokResetCouponsResponse {
     validityEnd: string;
   }>;
   remaining: number;
+  /** Whether the session that made this read may also redeem; the consume route enforces it again. */
+  sessionCanSpend: boolean;
 }
 
 export interface GrokConsumeCouponRequestBody {
@@ -116,6 +119,7 @@ export async function handleGrokCouponRoutes(ctx: ManagementContext): Promise<Re
           validityEnd: t.validityEnd,
         })),
         remaining: remainingResult.tokens.length,
+        sessionCanSpend: hasHumanDashboardSession(ctx),
       };
 
       return jsonResponse(payload, 200, req, config);
@@ -140,8 +144,9 @@ export async function handleGrokCouponRoutes(ctx: ManagementContext): Promise<Re
 
     let body: GrokConsumeCouponRequestBody;
     try {
-      body = (await req.json()) as GrokConsumeCouponRequestBody;
-    } catch {
+      body = (await readManagementJsonObject(req)) as GrokConsumeCouponRequestBody;
+    } catch (error) {
+      rethrowManagementBodyTooLarge(error);
       return jsonResponse({ error: { code: "invalid_json", message: "Invalid JSON body" } }, 400, req, config);
     }
 

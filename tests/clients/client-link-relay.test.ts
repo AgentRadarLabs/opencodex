@@ -145,6 +145,10 @@ describe("client link HTTP relay", () => {
         method, headers: { accept: `text/plain, ${USAGE_APP_ACCEPT.replace("; ", "; charset=utf-8; ")}|future-app` },
       }), `/api/usage?${query}`, ingress, "Home");
     const own = "client=codex&device=key&apiKeyId=Key-A";
+    for (const method of ["GET", "HEAD"]) {
+      expect((await call("classifierStage=all", method)).status).toBe(403);
+      expect((await call(`${own}&classifierStage=stage1`, method)).status).toBe(403);
+    }
     expect((await call("client=codex&device=all")).status).toBe(403);
     expect((await call("client=codex&device=key&apiKeyId=Key-B")).status).toBe(403);
     expect((await call(own, "HEAD")).status).toBe(405);
@@ -907,6 +911,7 @@ describe("client link relay while the tunnel reconnects", () => {
     const pending = fetch(new URL("/v1/responses", machine.url), {
       method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
     }).then(response => { settled = true; return response; });
+    for (let i = 0; i < 1_000 && gate.waits.length === 0; i++) await Bun.sleep(10);
     await Bun.sleep(50);
     expect(settled).toBe(false);
     expect(gate.waits).toEqual([LINK_RELAY_HOLD_MS]);

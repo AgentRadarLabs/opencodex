@@ -7,11 +7,21 @@ These commands configure upstream providers, authenticate accounts, manage crede
 
 ## Deferred text work with OpenAI Batch
 
-`ocx batch submit` sends independent text requests to OpenAI's asynchronous Batch API with the active key of the official `openai-apikey` provider. This spends API project credit, not your ChatGPT subscription. Batch is off by default. To turn it on, add this to `config.json`:
+Batch is off by default. For a machine that only needs to retrieve existing jobs, use this setting in `config.json`.
+
+```json
+{ "openaiBatchAccess": "read-only" }
+```
+
+This allows `list`, `status` and `results` through the local Batch CLI. Review and dry runs still work offline. Both paid commands stop before key lookup or upload. Use a [project key with only the required read permissions](https://help.openai.com/en/articles/9186755-managing-projects-in-the-api-platform). The local setting cannot restrict other software that has the key.
+
+For the operator's separate environment, choose the following setting instead. Use only one form. Combining `openaiBatchAccess` with `openaiBatch` is invalid, even with `enabled` set to `false`. Older CLIs preserve `openaiBatchAccess` on export without enabling reads. Before switching modes, update and restart any older proxy sharing this file. Otherwise, saving an unrelated setting in that proxy can overwrite the change.
 
 ```json
 { "openaiBatch": { "enabled": true } }
 ```
+
+The operator's `ocx batch submit` command uses the active key of the official `openai-apikey` provider. Independent text requests run asynchronously and spend API project credit separately from a ChatGPT subscription.
 
 Choose a native model that [supports Batch](https://platform.openai.com/docs/guides/batch). Preview first. The preview needs no configuration, key or network access:
 
@@ -19,7 +29,13 @@ Choose a native model that [supports Batch](https://platform.openai.com/docs/gui
 ocx batch submit --model gpt-4.1-mini --prompt "Summarize in three lines" --file one.txt --file two.txt --dry-run
 ```
 
-The preview reports names and count without uploading. Submitting is a paid action you run yourself: remove `--dry-run` in your own terminal and the CLI submits once and returns a `batch_…` ID. It refuses a submission started by a coding agent or a CI runner, so Codex can prepare the preview and read results but cannot spend the credit. With no files it submits one prompt. Each named UTF-8 text file becomes a separate request: its contents, a shortened basename and the shared instruction go to OpenAI. No chat history or folder is included. OpenAI handles jobs within the 24-hour processing window; jobs can expire with partial results. You can close Codex or turn off the PC after submission. Interactive tools and follow-up turns are not batched.
+To hand off the exact Batch input, add `--output FILE` to the preview command. `--output` is available only with `--dry-run`. The CLI writes the exact UTF-8 JSONL bytes to a new private file at the path you specify, refuses to overwrite an existing file, and reports the SHA-256 digest of those bytes. If you plan to use the exported file for a separate submission, review its contents, verify its digest, and confirm the intended API project independently. The `--json` preview also reports `creation` with `endpoint`, `completion_window`, and `metadata.source`. Use those values for the batch creation request so the batch can appear in `ocx batch list` for that project.
+
+Export requires hard-link support. Choose an existing output directory where only your account and system administrators can write. OpenCodex checks the directory and its ancestors before staging and verifies the same destination again before saving. If the check fails, inspect permissions up to the volume root or choose a trusted directory on another volume. On Windows, the error message says whether the directory itself or one above it was refused, if OpenCodex can determine it.
+
+For temporary files, OpenCodex tries the destination directory first, then your home directory, then the current working directory. It uses the first trusted, writable location on the destination filesystem. This fallback applies only to temporary files. To preview without saving, keep `--dry-run` and omit `--output FILE`.
+
+The preview reports names and count without uploading. For a paid submission from the original inputs, run the command in your own terminal without `--dry-run` or `--output FILE`. The CLI submits once and returns a `batch_…` ID. It refuses a submission started by a coding agent or a CI runner, so Codex can prepare the preview and read results but cannot spend the credit. With no files it submits one prompt. Each named UTF-8 text file becomes a separate request: its contents, a shortened basename and the shared instruction go to OpenAI. No chat history or folder is included. OpenAI handles jobs within the 24-hour processing window; jobs can expire with partial results. You can close Codex or turn off the PC after submission. Interactive tools and follow-up turns are not batched.
 
 For prompt text that literally starts with `--`, use the inline `--prompt=TEXT` form:
 
@@ -31,7 +47,7 @@ Without `--dry-run`, check the model, request count, byte count and SHA-256 dige
 
 Save the submission output. It names the batch ID, its status and the input file ID. Add `--json > batch-receipt.json` to keep a JSON receipt containing `job.id` and `job.input_file_id`.
 
-Each submitted item appears in the OpenCodex usage log as an `ocx-batch` request on `openai-apikey` with unreported usage. OpenAI reports token counts only when the job completes, so check the final cost on the API project's usage page.
+Only the OpenCodex installation that submits the batch writes an `ocx-batch` usage entry on `openai-apikey` for each item. Usage is initially recorded as unreported. For a batch submitted elsewhere with the preview's metadata, `ocx batch list`, `status` and `results` read the project data without adding local usage entries. Check the final cost on the API project's usage page.
 
 Batch commands that contact OpenAI connect directly to `api.openai.com`. If a provider proxy, the global `proxy`, or an `HTTPS_PROXY`/`ALL_PROXY` variable applies to that host, those commands refuse before reading the key. To allow the direct connection, set the `openai-apikey` provider's `proxy` to `"direct"` or list `api.openai.com` in `noProxy`.
 
@@ -83,8 +99,8 @@ both `--adapter` and `--base-url`.
 | Subcommand | Supported flags | Action |
 | --- | --- | --- |
 | `list` | `--json`, `--jsonl` | List configured providers and the remaining registry entries; `--jsonl` emits one configured provider object per line. |
-| `add <name>` | `--adapter <adapter>`, `--base-url <url>`, `--api-key <key>`, `--responses-path <path>`, `--auth-mode <key\|forward\|oauth\|local>`, `--default-model <model>`, `--set-default`, `--force`, `--json`, `--sync`, `--live` | Save locally by default; `--sync` attempts client sync in either output mode. `--live` writes through the running proxy and cannot combine with `--sync`. `--force` permits overwrite. |
-| `edit <name>` | provider field flags, `--headers <json>`, `--model-context-tier <model=default\|long_context>`, `--upstream-http-version <http1.1\|->`, `--fast <on\|off>`, `--context-window <N\|->`, `--json` | Edit validated live provider fields without replacing key pools. Repeat `--model-context-tier` for multiple Copilot models. `--headers` merges custom request headers; pass `{}` or `-` to clear them. |
+| `add <name>` | `--adapter <adapter>`, `--base-url <url>`, `--api-key <key>`, `--responses-path <path>`, `--auth-mode <key\|forward\|oauth\|local>`, `--default-model <model>`, `--github-copilot-host <hostname>`, `--set-default`, `--force`, `--json`, `--sync`, `--live` | Save locally by default; `--sync` attempts client sync in either output mode. `--live` writes through the running proxy and cannot combine with `--sync`. `--force` permits overwrite. |
+| `edit <name>` | provider field flags, `--headers <json>`, `--model-context-tier <model=default\|long_context>`, `--github-copilot-host <hostname\|->`, `--upstream-http-version <http1.1\|->`, `--fast <on\|off>`, `--context-window <N\|->`, `--json` | Edit validated live provider fields without replacing key pools. Repeat `--model-context-tier` for multiple Copilot models. `--headers` merges custom request headers; pass `{}` or `-` to clear them. `--github-copilot-host` selects `github.com` or one `<tenant>.ghe.com` host for `github-copilot`; `-` clears it. |
 | `test <name>` | `--model <id>`, `--yes`, `--json` | Check discovery; with `--model`, request one confirmed completion test. |
 | `show <name>` | `--json` | Show config with API keys masked. |
 | `remove <name>` | `--json`, `--live`, `--yes` | Local removal refuses the default and last provider. Live removal requires `--yes` and uses server dependency checks, default reassignment and account/custom-model cleanup. |
@@ -107,9 +123,14 @@ ocx provider add anthropic --set-default --sync
 ocx provider add local-dev --adapter openai-chat --base-url http://localhost:11434/v1
 ocx provider show anthropic --json
 ocx provider edit github-copilot --model-context-tier gpt-5.6-luna=long_context
+ocx provider add github-copilot --github-copilot-host octocorp.ghe.com
 ocx models --provider anthropic --json
 ocx models live --provider ark --json
 ```
+
+In Codex Pool mode, `ocx provider quota --json` excludes a fresh contributing seat from five-hour coverage when
+its current quota observation confirms it has no short limit. Paused seats still count as missing coverage. Unknown or unreadable five-hour
+quota still counts as missing coverage when the pool reports a five-hour window.
 
 `--jsonl` writes only configured providers, one JSON object per line, and omits the
 `registryCount` summary from `--json`. Each object has the same fields as an item in the `configured` array.
@@ -209,8 +230,11 @@ This test may incur provider charges. An interactive terminal asks for confirmat
 sends no request and exits 1. The command uses the running proxy's management API.
 
 The completion test sends the fixed prompt `Reply exactly OK.`, requests a 32-token output cap, stops after 20 seconds or 64 KiB, and never retries or fails over.
-It supports key-auth or local OpenAI Chat and Responses providers, including
-per-model wire overrides. Disabled, OAuth, forwarded-auth and unsupported adapter
+It supports key-auth providers on the OpenAI Chat, Responses and Anthropic wires, and
+local or key-optional rows on the OpenAI wires, including per-model wire overrides.
+Anthropic probes require a non-empty key and post to `/v1/messages` with the default
+`anthropic-version: 2023-06-01`; a configured `anthropic-version` header replaces it. They
+send the key as `x-api-key` or as a `Bearer` token according to `apiKeyTransport`. Disabled, OAuth, forwarded-auth and unsupported adapter
 or transport configurations return an applicability reason without sending a completion.
 TLS profiles, HTTP version pins, enabled request pacing and custom executors with
 a provider proxy override are currently unsupported.
@@ -1182,7 +1206,7 @@ Controls the `openai` Codex pool threshold, or stores a threshold for a generic 
 
 ### `ocx account auto-switch anthropic … --account <id>`
 
-For Anthropic OAuth, use `ocx account auto-switch anthropic threshold 90 --account <id>` (integer 0–100), `off --account <id>` (0), `on --account <id>` (80), `inherit --account <id>` (reset), or `status --account <id>` (read-only); append `--json` for structured output. The account card offers the same custom-threshold toggle. Missing/null inherits `anthropicAccountPool.autoSwitchThreshold` (default 80); 0 disables usage-driven switching for that account, not pause or reactive 429 recovery. Overrides survive restart and re-login and are removed with the account. With pooling enabled, quota and fill-first compare each source/candidate against its own threshold in the selected quota window. Manual/affinity precedence, identity-less round-robin/fill-first behavior, unknown-quota fallback and all-drained fallback remain unchanged. Round-robin is not usage-driven; disabled pools ignore these thresholds. Model-route allowlists still constrain every candidate.
+For Anthropic OAuth, use `ocx account auto-switch anthropic threshold 90 --account <id>` (integer 0–100), `off --account <id>` (0), `on --account <id>` (80), `inherit --account <id>` (reset), or `status --account <id>` (read-only); append `--json` for structured output. The account card offers the same custom-threshold toggle. Missing/null inherits `anthropicAccountPool.autoSwitchThreshold` (default 80); 0 disables usage-driven switching for that account, not pause or reactive 429 recovery. Overrides survive restart and re-login and are removed with the account. With pooling enabled, quota, fill-first, and unbound round-robin placements compare each candidate against its own threshold in the selected quota window (round-robin first prefers candidates passing both the weekly 5-hour and model-exhaustion filters, falls back to window-available candidates if the model filter leaves none, and widens to all eligible accounts only if the window filter also leaves none, then skips accounts at or over their effective threshold within that set while any has headroom — treating effective 0 and unknown usage as headroom — and falls back to that set when none does; in weekly mode an effective 0 also skips the 5-hour exhaustion exclusion, while model-exhaustion filtering still applies). Manual/affinity precedence, identity-less round-robin/fill-first behavior, 429 failover ring order, `reset-near-weighted` fixed cutoffs, unknown-quota fallback and all-drained fallback remain unchanged; disabled pools ignore these thresholds. Model-route allowlists still constrain every candidate.
 
 ```text
 openai: { provider, autoSwitchThreshold: number, enabled: boolean }
@@ -1534,6 +1558,10 @@ and rejects an entire catalog containing any other value, so `add`, `edit`, and 
 all refuse the bad value rather than storing something the catalog writer would have to strip later
 (#759).
 
+For `models add`, `--reasoning-efforts=` explicitly declares an empty reasoning-effort list,
+both locally and with `--live`. The `ocx models list-custom` table shows `[]` for an explicit
+empty list and `-` when the model inherits its reasoning efforts.
+
 ### Live custom models and local save outcomes
 
 Use configured provider names and raw upstream model IDs. For an authorized
@@ -1631,6 +1659,8 @@ headroom, and a credits-only response cannot clear a request cooldown. For the m
 
 `ocx account history openai <pool-account-id> [--limit 1-200] [--json]` reads stored observations without contacting the provider. The output separates actual observation time, WHAM or response-header source, window family and usage percentage. At most 200 observations per account are retained for 30 days, with global storage bounds.
 
+`ocx account history openai --pool-windows [--json]` reads a read-only pool-wide diagnostic backed by `GET /api/codex-auth/quota/pool-windows`. It includes only selectable accounts with a fresh (at most 30 minutes old) current-credential shared five-hour window whose duration is exactly 18,000 seconds and whose weekly headroom is known. Stale, missing, weekly-blocked, weekly-unverified, unsupported or ambiguous, and excluded rows are reported separately. For comparable accounts it shows the implied window start (reset minus five hours) and cyclic phase gaps, then a separately labelled hypothetical target gap of `300 / N` minutes for at least two accounts. The diagnostic treats provider activation semantics as unverified, does not propose an activation time, and never refreshes, warms up, schedules, starts or spends quota. A change to account membership or credential generation during the read fails safely so evidence from different generations is never combined.
+
 When the same pool account keeps reporting two different seven-day windows (for example 100% used
 with a reset in a few hours, then 24% used with a reset next week), the account row carries
 `weeklyQuotaConflicts` with each window's usage, reset, source and last observation time. The
@@ -1653,7 +1683,7 @@ ocx account routes anthropic --file routes.json
 ocx account routes anthropic --clear
 ```
 
-The file is limited to 64 KiB. The server validates each route and stores it under `anthropicAccountPool.routes`; writes require the running proxy. Use stored account IDs from `ocx account list anthropic --json`. Rules only affect the enabled pool and never claim that an account is entitled to a model. Request logs identify a matched rule as `route:#<n>` (1-based list position), without its operator name.
+The file is limited to 64 KiB and may start with a UTF-8 BOM. The server validates each route and stores it under `anthropicAccountPool.routes`; writes require the running proxy. Use stored account IDs from `ocx account list anthropic --json`. Rules only affect the enabled pool and never claim that an account is entitled to a model. Request logs identify a matched rule as `route:#<n>` (1-based list position), without its operator name.
 
 Vision and web-search helpers match their own model independently and can fail locally when their
 strict route has no eligible account. See [Anthropic helper account routing](/reference/configuration/providers/#anthropicaccountpool-experimental).

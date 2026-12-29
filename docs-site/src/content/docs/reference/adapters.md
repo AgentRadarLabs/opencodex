@@ -497,15 +497,22 @@ a JEV combo's `decisionProvider` (see [Combos](/guides/combos/)).
   mandatory tool choice, while the advertised catalog stays the same. When the ordinary turn
   would declare the sidecar `web_search` tool (for example Exa or the ChatGPT helper), the summary
   declares the same tool and keeps the replayed searches with their recorded results, but never
-  searches.
+  searches. Images before the last final answer are replaced with a short note in the summary
+  request. With `anthropicStableImageHistory: true` they stay for a model that reads images, because
+  replacing them would rewrite the cached prefix. If the provider refuses that summary for its size (a
+  context overflow or HTTP 413), it is sent once more with the notes, whatever the recovery settings.
   A summary that attempts a tool call fails without publishing a function call or replacing
   history. A successful summary returns exactly one compaction item. With image-context recovery off, requests
   continue to use the existing image normalization and single tighter-image retry after HTTP 413.
 - `anthropicStableImageHistory: true` keeps earlier image history byte-identical while a
   conversation grows past Anthropic's image limits, so the prompt cache is not rewritten on every
   turn. Past 100 images, the oldest are replaced with text in blocks of 20; past the image byte
-  budget, older images are shrunk until the total is at 80% of the budget. Off by default; without it
-  each new image past a limit changes one older image.
+  budget, older images are shrunk until the total is at 80% of the budget. To reach that budget later,
+  PNG and JPEG images over 256 KiB of base64 are sent as WebP (quality 90) when that saves at least a
+  quarter and fits the per-image limit, and no image is shrunk because of its age. When such an
+  image has to shrink for the budget or after HTTP 413, it is tried as WebP again at the lower size and
+  quality under the same conditions; every other image follows the ordinary normalization. Off by
+  default; without it each new image past a limit changes one older image.
 - `anthropicImageContextRecovery: true` enables one recovery after an upstream image-context HTTP 413.
   The proxy summarizes an older complete part of the conversation with tools and reasoning disabled,
   then makes one smaller resend that retains the newest image and the current turn. The billable
@@ -528,10 +535,14 @@ a JEV combo's `decisionProvider` (see [Combos](/guides/combos/)).
   maps reasoning effort to a budget (minimal 1024 … max 32000), then computes a safe `max_tokens` with
   output headroom, and **drops `temperature`/`top_p`** when thinking is enabled (Anthropic forbids
   them there).
+- **Models without a thinking off switch:** Claude Opus 5.6 and Sonnet 5.6 reject both `thinking: disabled`
+  and `between_tools`, so reasoning effort `none` is sent as `output_config.effort: "low"`. They also reject a
+  forced `tool_choice`, like Opus 5.5, Sonnet 5.5 and Fable 5.1. OpenCodex refuses such a request by default when it
+  forces a tool the client runs, except from OpenCode 1.x. See [Forced tool choice on Claude models](/guides/protocol-paths/#forced-tool-choice-on-claude-models).
 - **Adaptive thinking display:** adaptive-thinking models (Opus 4.7+, Sonnet 5, Fable) are asked
   for `thinking.display: "summarized"`, so a long think reaches Chat and Responses clients as
   reasoning deltas instead of minutes of heartbeats. A request that hides the reasoning summary
-  (`reasoning.summary: "none"`) keeps the provider default. Native Opus 5.5 on `api.anthropic.com`
+  (`reasoning.summary: "none"`) keeps the provider default. Native Opus 5.5 and later on `api.anthropic.com`
   defaults to `display: "updates"`; explicit `reasoning.summary: "concise"` or `"detailed"`
   selects `"summarized"` without the updates beta. See [Opus 5.5 progress updates](/guides/providers/#claude-opus-55-progress-updates).
   The provider or exact-model `thinkingDisplay` setting overrides that default:
@@ -1184,6 +1195,9 @@ Protocol v1 (newline-delimited JSON-RPC on stdio).
   code-mode catalog (one freeform `exec` that advertises `ALL_TOOLS`, and no separate shell tool): only `exec` (and
   `wait`) is listed for the model, which calls the other helpers inside `exec`. Any other oversized catalog fails
   with an error that names the tool count and the limit.
+- ACP has no way to force a tool call, so a forced `tool_choice` (a named tool, `"required"`, or allowed tools in
+  required mode) is refused with `invalid_request_error` before the turn starts: HTTP 400, or an error event when
+  the response is streamed. Send `"auto"` or omit it.
 - Each ACP prompt accepts at most 100 inline image parts. Retained images over the per-image (4 MiB) or total (6 MiB)
   encoded limits are re-encoded smaller before the prompt is sent, oldest first; a valid image that still cannot fit is
   replaced by a short text note instead of failing the turn. An oversized image that cannot be decoded still fails the

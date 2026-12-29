@@ -13,6 +13,7 @@ import type { CatalogModel } from "../../codex/catalog";
 import type { CodexModelEntitlementSnapshot } from "../../codex/model-entitlements";
 import { firstPartyDesired, type ClaudeFirstPartyDesired } from "../../claude/first-party-settings";
 import {
+  claudeInterceptConfigured,
   claudeInterceptEnabled,
   startClaudeIntercept,
   type ClaudeInterceptHandle,
@@ -41,7 +42,7 @@ export function buildInterceptDesiredClients(
   observed?: ClaudeDesktopModeObservation | (() => ClaudeDesktopModeObservation),
 ): () => ClaudeFirstPartyDesired {
   return () => {
-    if (!claudeInterceptEnabled(config)) return { desktop: false, cli: false };
+    if (!claudeInterceptConfigured(config)) return { desktop: false, cli: false };
     if (isClaudeDesktopMode(config.claudeCode?.desktopMode)) return firstPartyDesired(config);
     const liveObserved = typeof observed === "function"
       ? observed()
@@ -137,7 +138,7 @@ export function createClaudeInterceptLifecycle<T>(): ClaudeInterceptLifecycle<T>
       // AGE-6145: the CONNECT proxy, TLS and picker listeners are TCP on a loopback shared with other companies.
       if (unixSocketOnlyActive()) return { ok: false, reason: "unix_socket_only" };
       if (opts.config.runtimeRole === "client" && opts.config.client?.transport !== "link") return { ok: false, reason: "client_role" };
-      if (!claudeInterceptEnabled(opts.config)) return { ok: false, reason: "disabled" };
+      if (!claudeInterceptEnabled(opts.config, opts.publicPort)) return { ok: false, reason: "disabled" };
       if (opts.requestedPort === 0 && typeof opts.config.claudeCode?.intercept?.port !== "number")
         return { ok: false, reason: "ephemeral_port" };
       try {

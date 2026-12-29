@@ -1,7 +1,9 @@
 import { mutatePersistedConfig } from "../config";
+import { carryApiKeyBudgetUsage, recordApiKeyBudgetMigrationIntent } from "../server/api-key-budgets/runtime";
 import { projectModelRenames } from "./model-rename-migration";
 import { projectStaleContextWindows } from "./stale-context-window-migration";
-import { projectStaleModelRosters } from "./stale-model-roster-migration";
+import { projectStaleReasoningLists } from "./stale-reasoning-list-migration";
+import { projectProviderDefaultMoves, projectStaleModelRosters } from "./stale-model-roster-migration";
 import { projectStaleVisionClassifications } from "./stale-vision-classification-migration";
 import { projectStaleNoVisionSeeds } from "./stale-no-vision-seed-migration";
 import { projectDevinCliAuthMode } from "./devin-cli-authmode-migration";
@@ -17,15 +19,41 @@ import type { OcxConfig } from "../types";
 export function projectStartupConfigRepairs(config: OcxConfig): ReturnType<typeof projectModelRenames> {
   const renames = projectModelRenames(config);
   const windows = projectStaleContextWindows(renames.config);
-  const vision = projectStaleVisionClassifications(windows.config);
+  const reasoning = projectStaleReasoningLists(windows.config);
+  const vision = projectStaleVisionClassifications(reasoning.config);
   const noVision = projectStaleNoVisionSeeds(vision.config);
   const rosters = projectStaleModelRosters(noVision.config);
-  const devinCli = projectDevinCliAuthMode(rosters.config);
+  const defaults = projectProviderDefaultMoves(rosters.config);
+  const devinCli = projectDevinCliAuthMode(defaults.config);
   return {
     config: devinCli.config,
-    changed: renames.changed || windows.changed || vision.changed || noVision.changed || rosters.changed || devinCli.changed,
-    warnings: [...renames.warnings, ...windows.warnings, ...vision.warnings, ...noVision.warnings, ...rosters.warnings, ...devinCli.warnings],
+    changed: renames.changed || windows.changed || reasoning.changed || vision.changed || noVision.changed || rosters.changed || defaults.changed || devinCli.changed,
+    warnings: [...renames.warnings, ...windows.warnings, ...reasoning.warnings, ...vision.warnings, ...noVision.warnings, ...rosters.warnings, ...defaults.warnings, ...devinCli.warnings],
   };
+}
+
+/** Repair one config in place; an already repaired one is left unchanged. */
+export function applyStartupConfigRepairs(config: OcxConfig): boolean {
+  const next = projectStartupConfigRepairs(structuredClone(config));
+  if (next.changed) adoptConfig(config, next.config);
+  return next.changed;
+}
+
+/** A contended lock or failed write is reported like a missing file; its error text may hold private paths. */
+function persistProjection(deps: ModelRenameStartupDeps, recordIntent: (before: OcxConfig, after: OcxConfig) => boolean) {
+  try {
+    return mutatePersistedConfig(fresh => {
+      // The projection rewrites `fresh` in place; the carry needs the budgets as they were.
+      const before = structuredClone(fresh);
+      const next = deps.project(fresh);
+      // Renames whose budget aliases cannot be recorded first are not published.
+      const changed = next.changed && recordIntent(before, next.config);
+      if (changed) adoptConfig(fresh, next.config);
+      return { changed, value: { before, projection: next } };
+    });
+  } catch {
+    return { status: "unavailable" as const, reason: "write failed" };
+  }
 }
 
 export interface ModelRenameStartupDeps {
@@ -92,27 +120,40 @@ export function runModelRenameStartupMigration(
     for (const warning of projection.warnings) console.warn(`[model-rename-migration] ${warning}`);
     return config;
   }
-  if (deps.save) {
+  // Renames are never published when the aliases keeping their budgets' consumption cannot be
+  // recorded first: a stop before the carry would lose them. The run adopts them in memory instead.
+  let intentRefusal: string | undefined;
+  const recordIntent = (before: OcxConfig, after: OcxConfig): boolean => {
+    try {
+      recordApiKeyBudgetMigrationIntent(before, after);
+      intentRefusal = undefined;
+      return true;
+    } catch (error) {
+      intentRefusal = error instanceof Error ? error.message : String(error);
+      return false;
+    }
+  };
+  if (deps.save && recordIntent(config, projection.config)) {
     deps.save(projection.config);
+    carryApiKeyBudgetUsage(config, projection.config);
     adoptConfig(config, projection.config);
     for (const warning of projection.warnings) console.warn(`[model-rename-migration] ${warning}`);
     return config;
   }
-  const outcome = mutatePersistedConfig(fresh => {
-    const next = deps.project(fresh);
-    if (next.changed) adoptConfig(fresh, next.config);
-    return { changed: next.changed, value: next };
-  });
-  if (outcome.status === "unavailable") {
+  const outcome = deps.save ? undefined : persistProjection(deps, recordIntent);
+  if (outcome === undefined || outcome.status === "unavailable" || intentRefusal !== undefined) {
+    const reason = outcome?.status === "unavailable" ? outcome.reason : intentRefusal;
     console.warn(
-      `[model-rename-migration] persistence unavailable (${outcome.reason}); applying the renames `
+      `[model-rename-migration] persistence unavailable (${reason}); applying the renames `
       + "in memory for this run only.",
     );
+    carryApiKeyBudgetUsage(config, projection.config);
     adoptConfig(config, projection.config);
     for (const warning of projection.warnings) console.warn(`[model-rename-migration] ${warning}`);
     return config;
   }
-  adoptConfig(config, outcome.value.config);
-  for (const warning of outcome.value.warnings) console.warn(`[model-rename-migration] ${warning}`);
+  if (outcome.status === "committed") carryApiKeyBudgetUsage(outcome.value.before, outcome.value.projection.config);
+  adoptConfig(config, outcome.value.projection.config);
+  for (const warning of outcome.value.projection.warnings) console.warn(`[model-rename-migration] ${warning}`);
   return config;
 }

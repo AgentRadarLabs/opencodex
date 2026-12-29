@@ -23,6 +23,9 @@ import {
 import type { OcxConfig } from "../../src/types/config";
 import { resetUsageReadCacheForTests, usageLogRevisionKey, type PersistedUsageEntry, type UsageLogRevision } from "../../src/usage/log";
 import * as usageLedgerScannerModule from "../../src/usage/ledger-scanner";
+import * as usageFilterIndex from "../../src/usage/filter-index";
+import { runPassiveRead } from "../../src/lib/passive-read";
+import { trackHomeUsageFilterIndexWork } from "../../src/usage/filter-index-home-work";
 import * as usageSummaryModule from "../../src/usage/summary";
 import { getUsageSourceFacets, SourceFacetsBusyError } from "../../src/server/management/usage-source-facets";
 import { refreshUserCostOverlays } from "../../src/usage/user-cost-overlays";
@@ -83,6 +86,31 @@ afterEach(() => {
 });
 
 describe("retained usage aggregate cache", () => {
+  test("stage flights and retained appends stay isolated with indexed and streaming candidates", async () => {
+    const path = join(testDir, "usage.jsonl");
+    const marked = (id: string, classifierStage?: "stage1" | "stage2") => ({ ...entry(id), classifierStage });
+    writeFileSync(path, [marked("ordinary"), marked("one", "stage1"), marked("two", "stage2")]
+      .map(value => JSON.stringify(value)).join("\n") + "\n");
+    const filters = [{}, { classifierStage: "all" as const }, { classifierStage: "stage1" as const }, { classifierStage: "stage2" as const }];
+    const first = await Promise.all(filters.map(filter => getFilteredUsageAggregate(filter)));
+    expect(first.map(requests)).toEqual([3, 2, 1, 1]);
+    expect(first.map(result => result.accumulator.summarize("7d", NOW).summary.breakdownRequests)).toEqual([3, 2, 1, 1]);
+    expect((await getFilteredUsageAggregate({ classifierStage: "stage1" })).update).toBe("unchanged");
+    appendFileSync(path, [marked("next-ordinary"), marked("next-two", "stage2")]
+      .map(value => JSON.stringify(value)).join("\n") + "\n");
+    const appended = await Promise.all(filters.map(filter => getFilteredUsageAggregate(filter)));
+    expect(appended.map(requests)).toEqual([5, 3, 1, 2]);
+    expect(appended.every(result => result.update === "append")).toBe(true);
+    const summaries = appended.map(result => result.accumulator.summarize("7d", NOW));
+    expect(summaries.map(report => report.summary.breakdownRequests)).toEqual([5, 3, 1, 2]);
+    resetUsageAggregateCacheForTests();
+    const fallback = spyOn(usageFilterIndex, "readUsageFilterCandidates").mockResolvedValue(null);
+    try {
+      const rebuilt = await Promise.all(filters.map(filter => getFilteredUsageAggregate(filter)));
+      expect(rebuilt.map(result => result.accumulator.summarize("7d", NOW))).toEqual(summaries);
+    } finally { fallback.mockRestore(); }
+  });
+
   test("costly accumulator work yields within one indexed candidate page", async () => {
     const count = 40;
     writeFileSync(join(testDir, "usage.jsonl"), Array.from({ length: count }, (_, index) => line(`costly-${index}`)).join(""));
@@ -597,6 +625,106 @@ describe("retained usage aggregate cache", () => {
       releaseScans();
       scanSpy.mockRestore();
     }
+  });
+
+  const passive = (provider: string, signal?: AbortSignal) =>
+    runPassiveRead(() => getFilteredUsageAggregate({ provider }, undefined, signal));
+  const busy = "too many concurrent filtered usage aggregates";
+
+  async function withOccupiedFilteredSlots(check: (release: () => void) => Promise<void>) {
+    writeFileSync(join(testDir, "usage.jsonl"), [0, 1, 2, 3]
+      .map(index => JSON.stringify({ ...entry(`row-${index}`), provider: `active-${index}` }) + "\n")
+      .join(""));
+    let release!: () => void;
+    let ready!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const occupied = new Promise<void>(resolve => { ready = resolve; });
+    const originalRead = usageLedgerScannerModule.readUsageLedgerRowsAtOffsets;
+    let started = 0;
+    const scans = spyOn(usageLedgerScannerModule, "readUsageLedgerRowsAtOffsets")
+      .mockImplementation(async options => {
+        if (++started === 4) ready();
+        await blocked;
+        return originalRead(options);
+      });
+    const active = Array.from({ length: 4 }, (_, i) => getFilteredUsageAggregate({ provider: `active-${i}` }));
+    try {
+      await occupied;
+      await check(release);
+    } finally {
+      release();
+      await Promise.allSettled(active);
+      scans.mockRestore();
+    }
+  }
+
+  test("passive readers released by Home share bounded slots and reclaim expired waits", async () => {
+    await withOccupiedFilteredSlots(async release => {
+      const timers = spyOn(globalThis, "setTimeout");
+      const reads = spyOn(usageFilterIndex, "readUsageFilterCandidatesPassive");
+      try {
+        trackHomeUsageFilterIndexWork(null, Promise.resolve());
+        const queued = Array.from({ length: 29 }, (_, i) => passive(`queued-${i}`));
+        const shared = passive("queued-1");
+        const controller = new AbortController();
+        const duplicate = passive("queued-1", controller.signal);
+        const sole = passive("withdrawn", controller.signal);
+        await expect(passive("queued-1")).rejects.toThrow(busy);
+        const waits = timers.mock.calls.filter(([, delay]) => delay === 2_000);
+        expect(waits).toHaveLength(32);
+        const cancelled = Promise.allSettled([duplicate, sole]);
+        controller.abort(new Error("disconnected"));
+        expect((await cancelled).map(result => result.status === "rejected" && result.reason))
+          .toEqual([controller.signal.reason, controller.signal.reason]);
+        // Bun before 1.5 waits inside `.rejects` until the promise settles, so it must not stand before `expire()`.
+        const expired = queued[0]!.then(() => undefined, (error: Error) => error.message);
+        const expire: unknown = waits[0]![0];
+        if (typeof expire !== "function") throw new Error("missing slot expiry");
+        expire();
+        expect(await expired).toContain(busy);
+
+        trackHomeUsageFilterIndexWork(null, Promise.resolve());
+        const preCancelled = passive("already-gone", controller.signal);
+        const replacements = Array.from({ length: 3 }, (_, i) => passive(`replacement-${i}`));
+        await Promise.all([
+          expect(preCancelled).rejects.toThrow("disconnected"),
+          expect(passive("overflow")).rejects.toThrow(busy),
+        ]);
+        release();
+        const results = await Promise.all([...queued.slice(1), ...replacements, shared]);
+        expect(results.at(-1)).toBe(results[0]);
+        expect(reads).toHaveBeenCalledTimes(31);
+      } finally {
+        reads.mockRestore();
+        timers.mockRestore();
+      }
+    });
+  });
+
+  test("a slot handoff skips expired readers before their timers fire", async () => {
+    await withOccupiedFilteredSlots(async release => {
+      const clock = spyOn(performance, "now").mockReturnValue(1);
+      const reads = spyOn(usageFilterIndex, "readUsageFilterCandidatesPassive");
+      try {
+        trackHomeUsageFilterIndexWork(null, Promise.resolve());
+        const late = Promise.allSettled([passive("expired"), passive("shared")]);
+        await Bun.sleep(0);
+        clock.mockReturnValue(2_000);
+        trackHomeUsageFilterIndexWork(null, Promise.resolve());
+        const fresh = Promise.all([passive("shared"), passive("shared")]);
+        await Bun.sleep(0);
+        clock.mockReturnValue(2_001);
+        release();
+        const [first, second] = await fresh;
+        expect(first).toBe(second);
+        expect((await late).map(result => result.status === "rejected" && result.reason.message))
+          .toEqual([busy, busy]);
+        expect(reads).toHaveBeenCalledTimes(1);
+      } finally {
+        reads.mockRestore();
+        clock.mockRestore();
+      }
+    });
   });
 
   test("filtered retention invalidates when pricing inputs change", async () => {

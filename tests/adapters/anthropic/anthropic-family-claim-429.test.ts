@@ -48,7 +48,7 @@ test("Opus cools per account, Sonnet keeps the account, and an all-Opus-spent po
 
   await refuse(ids[1]!, opusWeekly(reset), "claude-opus-5");
   expect(resolveAnthropicAccountForSession("s3", config, Date.now(), null, "claude-opus-5").reason).toBe("all-cooled");
-  expect(anthropicPoolCooldownError(Date.now(), null, "claude-opus-5").usageLimit).toEqual({ resetsAt: reset * 1000 });
+  expect(anthropicPoolCooldownError(Date.now(), null, "claude-opus-5").usageLimit).toEqual({ resetsAt: reset * 1000, window: "Opus" });
   expect(resolveAnthropicAccountForSession("s4", config, Date.now(), null, "claude-sonnet-5-5").accountId).not.toBeNull();
 });
 

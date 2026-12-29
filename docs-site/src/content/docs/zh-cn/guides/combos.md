@@ -88,6 +88,26 @@ modality 和 reasoning metadata；目标显式声明的限制仍然优先，因�
 `visibility: "hide"`，从而防止 Desktop 无视隐藏标记后把它们重新显示出来。账户限定的
 `main/gpt-5.6-sol` 仍是真实 OpenAI 路由。删除 combo 后，下次同步会恢复正常原生身份。
 
+## Codex 账户命名空间目标
+
+目标的 `provider` 可以填写 `codexAccountNamespaces` 中配置的选择器，而不是物理 provider 键。OpenCodex 通过直接 `<selector>/<model>` 路由相同的账户解析所有者解析它：目标使用规范的 `openai` provider，且只使用映射的已保存 Codex 账户，并将裸原生模型 ID 发往上流。只有裸原生 OpenAI 系列模型 ID 有效，并且规范的 `openai` provider 必须已配置并启用。
+
+```json
+{
+  "combos": {
+    "two-accounts": {
+      "strategy": "failover",
+      "targets": [
+        { "provider": "team-a", "model": "gpt-5.6-sol" },
+        { "provider": "team-b", "model": "gpt-5.6-sol" }
+      ]
+    }
+  }
+}
+```
+
+两个选择器可以把同一模型指向不同账户；重复校验会区分不同绑定，而普通重复的 `provider/model` 目标仍视为重复。若映射账户缺失、已删除、已暂停、额度耗尽、冷却中、需要重新认证或不可用，该目标会被视为不可用，只会故障切换到 combo 的其他目标，绝不会回退到默认账户或同一目标内的其他账户。解析出的账户在派发期间保持固定；修改映射从下一次请求生效；从已保存配置中移除选择器会使 combo 校验失败，加载器会像处理未配置的目标 provider 一样丢弃该 combo。物理 provider 目标保持原有行为。
+
 ## 选择策略
 
 无法保留强制 `tool_choice` 的目标会在发送前跳过；如果所有目标都不兼容，则返回说明该限制的错误。判断会考虑仅支持 `auto` 选择的 Chat 模型，以及 OpenAI 虚拟模型实际发送到上游的模型策略。直接 hosted/MCP 选择、`tool_search` 和无效选择值的处理范围请参阅[英文基准说明](/guides/combos/#failover-ordered-primary-and-backups)。
@@ -144,6 +164,19 @@ ocx combo set balanced \
 `reset-window` 会将每个请求路由到合格目标中，其缓存的提供商额度快照显示下一个窗口最早重置者（五小时、每周、每月或自定义窗口）。这样会优先消耗最先刷新额度的提供商。没有最新额度数据的目标以及并列目标会保持配置顺序。`weight` 和 `stickyLimit` 不影响此策略。
 
 此排序和发送前的提供商排除，需要适用于当前单个 API 密钥全部模型推理的最新限额信息。OAuth／当前账户摘要、转发调用方凭据的路由、多密钥以及凭据或目标地址已改变的快照，在这项提前判断中仅供显示。通过 `Authorization`、`x-api-key` 或 `x-goog-api-key` 请求头覆盖凭据时也适用相同规则；仅用于搜索或 MCP 的窗口不参与判断。如果所有符合条件的目标都没有适用的重置时间，则按配置顺序选择。实际账户选择和重试仍执行正常限制。
+
+### JEV 订阅回退与额度节奏
+
+两个独立的 JEV 专用选项默认关闭：
+
+```bash
+ocx combo set jev-auto --jev-subscription-fallback on --jev-quota-pacing on --json
+```
+
+- `jevSubscriptionFallback` 会在 `combo.targets` 中每个匹配的已启用、非计量订阅目标中，所有可通过该路由到达的可用账户都确认耗尽后，才向 JEV 提供付费 API 目标。启用回退的 Anthropic 路由可以包含可到达的普通池账户，而严格路由仅限其声明的路由账户。未包含在 `combo.targets` 中的匹配订阅池（例如未列入的 `anthropic2` 目标）不会阻止回退。支持同模型的标准 `openai` Codex 池与 `openai-apikey`，以及 `anthropic` OAuth 池与 `anthropic-apikey`；`anthropic2`（Pool 2）在作为已启用、非计量目标列入时也会作为 `anthropic` 订阅对等项匹配。会检查每个匹配的订阅对等项：即使主池已耗尽，只要 `anthropic2` 仍可用，付费回退就会保持阻止状态；`anthropic2` 使用其路由拒绝证据，而不是主池快照。缺少或过期额度、临时失败、参考分数和速度预测都不会解锁付费推理；已确认耗尽的订阅目标会跳过，重置恢复额度后重新回到 JEV。现有付费同意、回退策略和目标限制仍作用于实际发送。
+- `jevQuotaPacing` 使用与自动速度相同的本地历史和默认 5% 余量，在每个适用重置前选择可维持的最快允许速度。手动速度不会覆盖它。缺少、过期或不足的证据、不支持的路线以及付费 API 回退保持 Standard，原生 Chat 与 Messages 路线同样使用 Standard。不会向决策后端发送账户标识、使用历史或预测。如果单独启用 `decisionQuotaSignals`，只会发送参考额度信息：层级、可用使用百分比、窗口和重置延迟。
+
+省略字段会在无关的 JEV 保存中保留；`false` 或 API `null` 会清除开关，切换离开 JEV 会移除两项。
 
 ## 目标失败时会发生什么
 
@@ -218,6 +251,26 @@ combo 失败分为 **跳转** 失败和 **终止** 失败。
 
 有关 v1/base/v2 模式以及完整的加密任务工作流，请参见 [子代理接口](/guides/sub-agent-surface/)。
 
+<a id="operator-model-profiles-and-cost-tiers-for-jev"></a>
+
+## JEV 的运营方模型档案与成本层级
+
+每个 JEV 目标可以带有可选的 `modelProfile` 备注（最多 512 个字符）和可选的相对成本层级 `costTier`（`"low"`、`"medium"` 或 `"high"`）。默认情况下，没有内置档案的目标仍被描述为能力未指定。TypeSafe、System One 和模型决策会通过 `state.operator_notes` 收到该备注，而 Decisions 选项描述会追加原始备注。在 JEV combo 上设置 `decisionTrustModelProfiles: true` 后，会按后端应用受信任档案契约：
+
+- TypeSafe 和 System One：当不存在内置档案时，去除首尾空白的备注会填充该目标的 `instructions.model_profiles` 条目。内置档案保持权威，运营方备注只补充而不替换它。
+- Decisions 端点：各选项描述使用解析后的档案（内置档案，若不存在则为运营方备注）代替原始备注。
+- opencodex 模型：仅在该开关启用时，各选项描述才包含解析后的档案。如果扩展后的模型负载或序列化调用信封（包括可选 reasoning 字段）超过 64 KiB，后端会从原始含额度数据的行重试且不扩展受信任档案。重建的请求只有在不超过 64 KiB 时才会发送给模型；否则 JEV 不调用模型，直接返回 `invalid` 回退结果。
+
+开关未设置或为 `false` 时不会添加受信任档案扩展；若成本层级也省略，决策负载保持不变。
+
+`costTier` 是运营方可选的相对资源成本层级：`"low"`、`"medium"` 或 `"high"`。存在时会作为 `cost_tier` 加入结构化条件，并在描述条件、Decisions 选项描述和模型后端选项描述中加入相对成本说明；它绝不会改变资格、回退顺序、effort 允许列表或提供方计费与额度策略。`decisionTrustModelProfiles` 未设置或为 `false` 且省略 `costTier` 时，决策负载保持不变；`null` 可通过 API 或 `--targets-file` 清除 `costTier`。两者都仅适用于 JEV 且需要显式启用。
+
+```bash
+ocx combo set jev-auto --decision-trust-model-profiles on --json
+```
+
+请在现有 JEV combo 上运行该命令。
+
 ## 管理 combo
 
 ### Dashboard
@@ -287,6 +340,8 @@ combo 会存储在顶层的 `combos` 对象中，并以 combo id 作为键：
 | `nativeAlias` | 否 | `false` | 显式允许当前受支持的裸原生 alias 接管路由和 catalog 优先级；绝不会根据 alias 自动推断。 |
 | `displayName` | 否 | 无 | 仅用于 catalog 展示的有界标签；`nativeAlias` 为 true 时必须非空。 |
 | `description` | 否 | 无 | 仅用于 catalog 展示的行描述，限制与 `displayName` 相同。未设置时保留生成的 `Routed via opencodex → combo (combo).` 文本。 |
+| `jevSubscriptionFallback` | 否 | `false` | 仅 JEV，默认关闭。付费 API 目标需要付费同意，并且 `combo.targets` 中每个匹配的已启用、非计量订阅目标都已确认耗尽；未包含的 `anthropic2` 目标不会阻止回退。缺少或过期额度、临时失败和预测都不会解锁。 |
+| `jevQuotaPacing` | 否 | `false` | 仅 JEV，默认关闭。选择预计能维持到每个适用重置的最快允许速度；缺少证据或付费 API 回退时使用 Standard。 |
 
 ## 故障排查
 

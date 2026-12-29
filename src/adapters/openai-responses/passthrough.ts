@@ -2,6 +2,7 @@ import { ContinuationReplayRequiredError } from "../../responses/continuation-re
 import { truncationReasonFor } from "../../responses/truncated-stop-reason";
 import { normalizeRoutedAgentMessages } from "../routed-agent-messages";
 import { frameCompactionHistory } from "../../responses/compaction-history-framing";
+import { budgetCompactionHistory, markCompactionBudgetCandidates } from "../../responses/compaction-history-budget";
 import { nameRoutedIdentity, repairIdentityInResponsesBody, stripRoutedIdentity } from "../identity";
 import { stripBracketedModelSuffix } from "../openai-chat";
 import { isOpenCodeGoResponsesUrl, isXaiResponsesUrl, promoteResponsesAdditionalTools } from "../opencode-go-additional-tools";
@@ -32,6 +33,7 @@ import { NATIVE_GPT62_ASTRA_MODEL, NATIVE_GPT62_SOL_MODEL, NATIVE_GPT63_ASTRA_MO
 import { buildResponsesTransport } from "./transport";
 import { isOfficialFlexModel } from "../../providers/openai-flex";
 import { isOfficialOpenAiResponsesDestination } from "../../providers/openai-tiers-destination";
+import { openAiMessagesOutputBudget } from "./messages-output-floor";
 export { FORWARD_HEADERS } from "./transport";
 import { normalizeResponsesCodeMode } from "../responses-code-mode";
 import { injectXaiResponsesXSearch, normalizeXaiResponsesWebSearch } from "../xai-web-search";
@@ -65,6 +67,7 @@ import {
 import { observeOutbound } from "../../usage/cache-diagnostic";
 import { configurationUpdateReasoningLog, extractLatestConfigurationUpdateEffort } from "../../server/responses/configuration-update-effort";
 import { normalizePersistentHistory } from "./persistent-history";
+import { withPersistentModeInput } from "./persistent-mode-input";
 
 import { normalizeMuseToolCatalog } from "./muse-tool-catalog";
 import { normalizeMuseToolChoice } from "./muse-tool-choice";
@@ -191,7 +194,7 @@ export function createResponsesPassthroughAdapter(provider: OcxProviderConfig): 
       let convertedMuseToolNameAliases: Map<string, string> | undefined;
       const unexpandedMiss = !!parsed.previousResponseId && parsed._previousResponseInputExpanded !== true;
       const replayPrefixLen = parsed._replayPrefixLen;
-      let outBody = parsed._rawBody;
+      let outBody = markCompactionBudgetCandidates(parsed._rawBody, isOpenAiOperatedResponsesDestination(provider) ? undefined : parsed._compactionHistoryMaxTokens);
       // Clone and tag before any input rewrite can remove, replace, or reorder replay items.
       if (
         typeof replayPrefixLen === "number"
@@ -226,6 +229,9 @@ export function createResponsesPassthroughAdapter(provider: OcxProviderConfig): 
         forward ? stripRoutedIdentity : (text: string) => nameRoutedIdentity(text, parsed.modelId),
       );
       outBody = mapRoutedResponsesReasoningEffort(outBody, provider, parsed.modelId);
+      if (parsed._anthropicInbound === true && isCanonicalOpenAiForwardProvider(provider)) {
+        outBody = withPersistentModeInput(outBody, parsed.modelId, Date.now());
+      }
       // stripPreviousResponseId() intentionally returns its input on a no-op. Detach before the
       // tier write so a force-fast/default decision can never mutate parsed._rawBody.
       outBody = applyTierDecisionToResponsesBody(outBody, parsed.options?.tierDecision);
@@ -254,7 +260,7 @@ export function createResponsesPassthroughAdapter(provider: OcxProviderConfig): 
         // Orphan repair lowers a keyless task delivery to a user message and loses its envelope.
         // Ordinary repaired outputs still need the usual framing pass after repair.
         if (parsed._compactionRequest !== true && !isOpenAiOperatedResponsesDestination(provider) && isPlainObject(outBody)) {
-          outBody = frameCompactionHistory(outBody, { externalTasksOnly: true });
+          outBody = frameCompactionHistory(outBody);
         }
         // A stateful destination can resolve an output-only delta against the call stored behind
         // an unexpanded previous_response_id. All other shapes have no hidden call to preserve.
@@ -296,6 +302,10 @@ export function createResponsesPassthroughAdapter(provider: OcxProviderConfig): 
           hostedToolSubstitutions,
         );
         outBody = normalizeImageGenClientTools(outBody);
+      }
+      if ((parsed._anthropicInbound === true || parsed._chatInbound === true) && isPlainObject(outBody)) {
+        const outputBudget = openAiMessagesOutputBudget(provider, outBody.max_output_tokens);
+        if (outputBudget !== outBody.max_output_tokens) outBody = { ...outBody, max_output_tokens: outputBudget };
       }
       if (forward || parsed._previousResponseInputExpanded === true) {
         outBody = repairOversizedReplayCallIds(outBody);
@@ -435,6 +445,11 @@ export function createResponsesPassthroughAdapter(provider: OcxProviderConfig): 
       // therefore be the last routed transform that may depend on those declarations. Structural
       // sanitizers below can still run after it.
       outBody = normalizeResponsesCodeMode(outBody, parsed, provider);
+      // Replay/item-index consumers above use canonical input. Only the final outbound view is
+      // bounded, for both generation and re-compaction, before portable checkpoints are lowered.
+      if (!isOpenAiOperatedResponsesDestination(provider) && isPlainObject(outBody)) {
+        outBody = budgetCompactionHistory(outBody, parsed._compactionHistoryMaxTokens, parsed.modelId, true);
+      }
       if (parsed._compactionRequest === true && (!supportsNativeResponsesCompactionTrigger(provider) || parsed._portableCompaction === true)) {
         outBody = buildRoutedCompactionBody(outBody, new Headers(headers).get(CODEX_RESPONSES_LITE_HEADER) === "true", parsed._routedCompactionPrompt);
       }

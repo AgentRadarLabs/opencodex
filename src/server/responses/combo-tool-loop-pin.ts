@@ -20,7 +20,7 @@
 import { createHash } from "node:crypto";
 import { getCombo, pickComboTarget, targetKey, type ComboPick } from "../../combos";
 import { comboTargetUnavailableCause } from "../../combos/resolve";
-import { routeConcreteModel, type RouteResult } from "../../router";
+import { routeComboTargetModel, type RouteResult } from "../../router";
 import type { NormalizedComboTarget } from "../../combos/types";
 import type { OcxConfig } from "../../types";
 import { recallComboTargetForLane } from "./combo-session-recall";
@@ -45,8 +45,13 @@ export function comboToolLoopRouteIdentity(route: RouteResult): string {
 
 /** Whether `selector` still resolves to the route a pinned continuation recorded. A selector that no longer resolves does not. */
 export function pinnedRouteStillResolves(config: OcxConfig, selector: string, routeIdentity: string | undefined): boolean {
+  const slash = selector.indexOf("/");
+  if (slash <= 0) return false;
   try {
-    return comboToolLoopRouteIdentity(routeConcreteModel(config, selector)) === routeIdentity;
+    return comboToolLoopRouteIdentity(routeComboTargetModel(config, {
+      provider: selector.slice(0, slash),
+      model: selector.slice(slash + 1),
+    })) === routeIdentity;
   } catch {
     return false;
   }
@@ -91,6 +96,7 @@ export function toolLoopPinnedPick(args: {
   lane: string | undefined;
   body: unknown;
   eligible: (target: NormalizedComboTarget) => boolean;
+  exhaustionRecoveryEligible?: (target: NormalizedComboTarget) => boolean;
   /** Quota-only verdict on the destination a target resolves to, after redirects. */
   quotaExhausted?: (target: NormalizedComboTarget, now: number) => boolean;
   now?: number;
@@ -113,6 +119,7 @@ export function toolLoopPinnedPick(args: {
     // This is a continuation of a previously selected target, outside the new-turn order.
     exclude: combo?.quotaOnlyFallback ? combo.targets.map(targetKey).filter(key => key !== previousKey) : undefined,
     eligible: target => targetKey(target) === previousKey && args.eligible(target),
+    exhaustionRecoveryEligible: args.exhaustionRecoveryEligible,
     quotaExhausted: args.quotaExhausted,
     now: args.now,
     preview: true,

@@ -81,7 +81,7 @@ describe("routing analytics physical attempts and red alerts", () => {
     appendUsageEntry(entry("legacy", { timestamp: 1, status: 200, durationMs: 100 }));
     await openRequestHistoryIndex();
     requestHistoryDb().query(
-      "UPDATE requests SET attempt_count = 3, fallback = 1 WHERE request_id = ?",
+      "UPDATE history_rows SET attempt_count = 3 WHERE request_id = ?",
     ).run("legacy");
 
     const result = await computeRoutingAnalytics({});

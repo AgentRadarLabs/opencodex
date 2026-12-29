@@ -136,6 +136,8 @@ export interface OcxParsedRequest {
   _anthropicSystemCachePrefix?: string;
   /** The request arrived on the Anthropic Messages surface (Claude Code, Claude Desktop). */
   _anthropicInbound?: boolean;
+  /** The request arrived on the Chat Completions surface and was translated to Responses. */
+  _chatInbound?: boolean;
   /**
    * Boundary between replayed history and this turn's newly appended input. Usually the
    * items the proxy restored from local previous_response_id state; also set when the
@@ -252,12 +254,25 @@ export interface OcxParsedRequest {
    */
   _structuredOutputConformance?: boolean;
   /**
+   * A Messages `output_config.format` json_schema the shared translator dropped as
+   * unrepresentable. Process-local; the Claude CLI adapter refuses it before usage admission or
+   * spawn, while other destinations keep the translator's existing drop behavior.
+   */
+  _droppedMessagesJsonSchemaFormat?: OcxRequestOptions["textFormat"];
+  /**
    * True when the input carried `{type:"compaction_trigger"}` — Codex remote compaction v2 asking
    * this turn to produce a `{type:"compaction"}` output item. Routed adapters can't natively;
    * the server runs the model as a summarizer and the bridge emits a synthetic compaction item
    * (see src/responses/compaction.ts).
    */
   _compactionRequest?: boolean;
+  /** Final-route, config-owned outbound history budget. Never read from client input or stored in replay. */
+  _compactionHistoryMaxTokens?: number;
+  /**
+   * This summary still carries images that `omitEarlierCompactionImages` would replace with notes, kept
+   * for the prompt cache. A size refusal replaces them and sends the summary once more.
+   */
+  _compactionImagesKept?: boolean;
   /** Proxy-authored summary prompt for raw Responses renderers; never read from the client. */
   _routedCompactionPrompt?: string;
   /** Request-owned encoding of readable routed v2 retention; never used for native ciphertext. */
