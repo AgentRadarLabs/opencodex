@@ -27,7 +27,8 @@ import {
   submitManualLoginCode,
   upsertOAuthProvider,
 } from "../../oauth";
-import { removeCredential } from "../../oauth/store";
+import { getAccountSet, removeCredential } from "../../oauth/store";
+import { isProviderApiKeyPaused } from "../../providers/api-key-pause-state";
 import { providerDestinationResolvedError } from "../../lib/destination-policy";
 import { enrichProviderFromCatalog, listKeyLoginProviders } from "../../oauth/key-providers";
 import { deriveProviderPresets } from "../../providers/derive";
@@ -390,6 +391,13 @@ export function requestLogDto(
   };
 }
 
+/** A provider never signed in, without a key, or with every account or its key paused is not asked by choice, not by failure. */
+function hasDiscoveryCredential(name: string, provider: OcxProviderConfig | undefined): boolean {
+  if (provider?.authMode === "oauth") return getAccountSet(name)?.accounts.some(account => account.paused !== true) ?? false;
+  if (provider?.authMode === "key" && !provider.apiKey && !provider.apiKeyPool?.length) return false;
+  return !isProviderApiKeyPaused(provider);
+}
+
 /**
  * Live routed-provider models for the proxy's /api/* and /v1/models endpoints. Delegates to the
  * canonical, TTL-cached `gatherRoutedModels` (single source of truth) — so the GUI/codex endpoints
@@ -404,6 +412,8 @@ export async function fetchAllModels(
     /** The response renders visibility from this detached state. */
     publishProjection?: (projection: OcxConfig) => void;
     allowSuperseded?: boolean;
+    /** Filled with the providers that have a credential but could not be asked for their models (AGE-8509). */
+    unaskedProviders?: Set<string>;
   } = {},
 ): Promise<CatalogModel[]> {
   // A Remote Link read: no upstream, no initial selection, no write (#6959).
@@ -418,6 +428,9 @@ export async function fetchAllModels(
     providerContentRevisions: revisions,
   });
   const authoritative = new Set(outcomes.filter(outcome => outcome.state === "authoritative").map(outcome => outcome.provider));
+  for (const { provider, state } of outcomes) {
+    if (state === "degraded" && hasDiscoveryCredential(provider, config.providers[provider])) options.unaskedProviders?.add(provider);
+  }
   const superseded = [...revisions].filter(([provider, revision]) => observeModelCacheRevision(provider) !== revision);
   if (superseded.length > 0) {
     const { allowSuperseded, publishProjection } = options;
@@ -425,7 +438,9 @@ export async function fetchAllModels(
     for (const [provider, revision] of superseded) {
       const readable = readableSupersededModelDiscovery(provider, revision);
       if (readable === null) throw new CatalogGatherBusyError();
-      if (readable === "caller-local") authoritative.add(provider);
+      if (readable !== "caller-local") continue;
+      authoritative.add(provider);
+      options.unaskedProviders?.delete(provider);
     }
     const projection = projectSupersededModelDiscovery(config, discoveryBaseline, models,
       [...authoritative]);

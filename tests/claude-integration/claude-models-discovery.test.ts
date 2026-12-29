@@ -3,6 +3,9 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { saveConfig } from "../../src/config";
+import { clearModelCache } from "../../src/codex/model-cache";
+import { OAUTH_PROVIDERS } from "../../src/oauth";
+import { saveCredential } from "../../src/oauth/store";
 import {
   resetCodexModelEntitlementCacheForTests,
 } from "../../src/codex/model-entitlements";
@@ -251,6 +254,8 @@ test("OpenAI list shape and Codex catalog shape stay unchanged", async () => {
     expect(plainJson.object).toBe("list");
     expect(plainJson.data.some(m => m.id === "mock/test-model")).toBe(true);
     for (const m of plainJson.data) expect(m.object).toBe("model");
+    // Every provider answered, so none is named (AGE-8509).
+    expect(plainJson).not.toHaveProperty("unasked");
 
     const codex = await fetch(new URL("/v1/models?client_version=1.0.0", server.url), {
       // A Codex client that happens to send an anthropic-version header must still get the catalog.
@@ -260,6 +265,38 @@ test("OpenAI list shape and Codex catalog shape stay unchanged", async () => {
     expect(Array.isArray(codexJson.models)).toBe(true);
     expect(codexJson.data).toBeUndefined();
   } finally {
+    await server.stop(true);
+  }
+});
+
+test("the OpenAI list names a provider whose expired sign-in kept it from being asked (AGE-8509)", async () => {
+  const config = configWithStaticModels();
+  config.providers.anthropic = { ...structuredClone(OAUTH_PROVIDERS.anthropic!.providerConfig), liveModels: true };
+  saveConfig(config);
+  await saveCredential("anthropic", {
+    access: "synthetic-expired-access", refresh: "synthetic-refresh", expires: Date.now() - 60_000,
+    accountId: "synthetic-account", source: "oauth",
+  });
+  clearModelCache();
+  const realFetch = globalThis.fetch;
+  const previousClaudeDir = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = testDir;
+  // Only loopback calls leave; the token renewal and anything else upstream fails.
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) =>
+    ["127.0.0.1", "localhost", "[::1]"].includes(new URL(input instanceof Request ? input.url : input).hostname)
+      ? realFetch(input, init) : Promise.reject(new TypeError("offline"))) as typeof fetch;
+  const server = await startDiscoveryServer();
+  try {
+    const plain = await (await fetch(new URL("/v1/models", server.url))).json() as { data: { owned_by: string }[]; unasked?: string[] };
+    expect(plain.unasked).toEqual(["anthropic"]);
+    expect(plain.data.some(m => m.owned_by === "anthropic")).toBe(true);
+    for (const [path, headers] of [["/v1/models?client_version=1.0.0", {}], ["/v1/models", { "anthropic-version": "2023-06-01" }]] as const) {
+      expect(await (await fetch(new URL(path, server.url), { headers })).json()).not.toHaveProperty("unasked");
+    }
+  } finally {
+    globalThis.fetch = realFetch;
+    if (previousClaudeDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = previousClaudeDir;
     await server.stop(true);
   }
 });
