@@ -47,6 +47,13 @@ export function forcedToolChoiceHandling(
 // The client runs `tool_search` itself, although Responses declares it like a hosted tool.
 const HOSTED_TYPES: ReadonlySet<string> = new Set(HOSTED_TOOL_TYPES.filter(type => type !== "tool_search"));
 
+/**
+ * AgentRadar hosted gateways keep the rule of v2.100.30: a Messages body goes to Anthropic with the caller's own
+ * choice and tools, and only the Anthropic adapter turns a translated forced choice into "auto". Nothing is refused
+ * here: a client that repeats a call after Anthropic's own refusal still sees that refusal.
+ */
+const keepsCallerToolChoice = (): boolean => process.env.OPENCODEX_AGENTRADAR === "1";
+
 type Rec = Record<string, unknown>;
 const isRec = (value: unknown): value is Rec => !!value && typeof value === "object" && !Array.isArray(value);
 const isClientTool = (entry: unknown): entry is Rec => isRec(entry) && !HOSTED_TYPES.has(String(entry.type));
@@ -118,7 +125,7 @@ export function forcesClientMessagesTool(body: Readonly<Rec>): boolean {
 export function forcedMessagesToolChoiceHandling(
   body: Readonly<Rec>, modelId: string, config: Pick<OcxConfig, "protocols">, userAgent: string | null | undefined,
 ): ForcedToolChoiceHandling | undefined {
-  return rejectsForcedToolChoice(modelId) && forcesClientMessagesTool(body) ? forcedToolChoiceHandling(config, userAgent) : undefined;
+  return !keepsCallerToolChoice() && rejectsForcedToolChoice(modelId) && forcesClientMessagesTool(body) ? forcedToolChoiceHandling(config, userAgent) : undefined;
 }
 
 /** Keep changes to the selected tool in their original position, including withdrawals and reoffers. */
@@ -177,7 +184,7 @@ const ANTHROPIC_BODY_ADAPTERS = new Set(["anthropic", "zed"]);
  * `bash` and turns a choice of hosted `web_fetch` into a function choice.
  */
 export function claudeRejectsForcedChoice(rawBody: unknown, adapter: string, modelId: string, messagesForced?: boolean): boolean {
-  return ANTHROPIC_BODY_ADAPTERS.has(adapter) && rejectsForcedToolChoice(modelId) && (messagesForced ?? forcesClientTool(rawBody));
+  return !keepsCallerToolChoice() && ANTHROPIC_BODY_ADAPTERS.has(adapter) && rejectsForcedToolChoice(modelId) && (messagesForced ?? forcesClientTool(rawBody));
 }
 
 export function forcedToolChoiceRefusalMessage(modelId: string): string {

@@ -1023,7 +1023,7 @@ async function handleClaudeMessagesWithBudget(
   }
   // An Anthropic-native client tool or MCP server the bridge would drop silently: refuse before
   // any send rather than serve a turn whose model cannot call what the caller declared (.27).
-  if (!nativeMessagesRoute && !directRoute && settledRoute && !settledRoute.combo && settledRoute.routeKind !== "policy"
+  if (process.env.OPENCODEX_AGENTRADAR === "1" && !nativeMessagesRoute && !directRoute && settledRoute && !settledRoute.combo && settledRoute.routeKind !== "policy"
     && isRec(anthropicBody) && (hasNativeOnlyTool(anthropicBody) || Object.hasOwn(anthropicBody, "mcp_servers"))) {
     logCtx.errorCode = "unsupported_feature";
     if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 400, { closeReason: "non_stream" });

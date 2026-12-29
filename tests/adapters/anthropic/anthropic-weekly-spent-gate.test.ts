@@ -66,7 +66,7 @@ test("an all-spent pool refuses locally with the earliest weekly reset instead o
   setCachedProviderAccountQuotaForTests("anthropic", bId, { weeklyPercent: 100, weeklyResetAt: bReset, updatedAt: Date.now() });
   expect(getEligibleAnthropicAccounts()).toEqual([]);
   expect(resolveAnthropicAccountForSession("s", config())).toMatchObject({ accountId: null, reason: "all-cooled" });
-  expect(anthropicPoolCooldownError().usageLimit).toEqual({ resetsAt: bReset });
+  expect(anthropicPoolCooldownError().usageLimit).toEqual({ resetsAt: bReset, window: "weekly" });
 });
 
 test("a reading without a future reset fails open, and ordinary installs keep the soft preference", async () => {

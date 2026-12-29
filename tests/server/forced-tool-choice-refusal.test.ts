@@ -690,3 +690,22 @@ describe("tool changes in system messages reach the translated request (#10090)"
     expect(JSON.stringify(withdrawn.wires[0]!.body.tools ?? [])).not.toContain("todo");
   });
 });
+
+describe("AgentRadar hosted gateways keep the earlier rule", () => {
+  beforeAll(() => { process.env.OPENCODEX_AGENTRADAR = "1"; });
+  afterAll(() => { delete process.env.OPENCODEX_AGENTRADAR; });
+
+  for (const combo of [undefined, [{ provider: "anth", model: OPUS }]]) test(`the native lane sends the caller's own choice and tools (${combo ? "combo" : "direct"})`, async () => {
+    const { response, wires } = await send("messages", { native: true, combo });
+    expect(response.status).toBe(200);
+    expect(wires).toHaveLength(1);
+    expect(wires[0]!.body.tool_choice).toEqual({ type: "tool", name: "todo" });
+    expect(wires[0]!.body.tools).toHaveLength(2);
+  });
+  for (const protocol of ["chat", "responses"] as const) test(`${protocol}: a translated choice becomes auto and is not refused`, async () => {
+    const { response, wires } = await send(protocol, { named: false });
+    expect(response.status).toBe(200);
+    expect(wires[0]!.body.tool_choice).toEqual({ type: "auto" });
+    expect(wires[0]!.body.tools).toHaveLength(2);
+  });
+});

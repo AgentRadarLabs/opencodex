@@ -129,7 +129,7 @@ function attemptFacts(entry: PersistedUsageEntry): {
 /** The row's attempt count: real upstream sends, plus the attempts the ledger had no room for. */
 function physicalAttemptCount(entry: PersistedUsageEntry): number {
   const recorded = usageAttemptCount(entry);
-  if (!Array.isArray(entry.attempts)) return recorded ?? 1;
+  if (!Array.isArray(entry.attempts)) return Math.max(1, recorded ?? 1);
   return physicalUsageAttempts(normalizedAttempts(entry.attempts)).length + (recorded ?? 0) - entry.attempts.length;
 }
 

@@ -365,6 +365,7 @@ const RECOVERY_KIND_KEYS = {
   "key-401": "logs.detail.attempt.recovery.key401",
   "key-429": "logs.detail.attempt.recovery.key429",
   "rate-limit-429": "logs.detail.attempt.recovery.rateLimit429",
+  "codex-account-retry": "logs.detail.attempt.recovery.codexAccountRetry",
   "anthropic-oauth-429": "logs.detail.attempt.recovery.anthropicOauth429",
   "oauth-account-429": "logs.detail.attempt.recovery.oauthAccount429",
   "oauth-account-402": "logs.detail.attempt.recovery.oauthAccount402",
