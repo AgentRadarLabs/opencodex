@@ -1,3 +1,4 @@
+import { getConfigDir } from "../../config/paths";
 import { enforceAppOwnedMemoryBudget } from "../../lib/app-owned-memory";
 import {
   currentUsageLogRevision,
@@ -22,7 +23,13 @@ import {
   type UsageFilterIndexSnapshot,
   type UsageFilterQueryStats,
 } from "../../usage/filter-index";
-import { isPassiveRead } from "../../lib/passive-read";
+import { isPassiveRead, runPassiveRead } from "../../lib/passive-read";
+import { trackBackgroundWork } from "../../lib/background-work";
+import { awaitHomeUsageFilterIndexWork } from "../../usage/filter-index-home-work";
+import { usagePriceAnswersHold, usagePriceConfigDigest } from "../../usage/price-answers";
+import { providerPricingVersion } from "../../usage/provider-pricing";
+import { readSavedUsageTotals, reclaimUsageTemps, saveUsageTotals, type SavedKeyUsage } from "../../usage/saved-totals";
+import { scanUsageLedgerShared } from "../../usage/shared-ledger-scan";
 import {
   createUsageSummaryAccumulator,
   USAGE_SUMMARY_SHAPE_VERSION,
@@ -40,6 +47,8 @@ import {
 import {
   cacheApiKeyUsageFromRollup,
   createApiKeyUsageAccumulator,
+  keyUsageConfig,
+  restoreApiKeyUsage,
 } from "./api-key-usage";
 
 interface RetainedUsageAggregate {
@@ -66,6 +75,16 @@ interface RetainedJevStatsAggregate {
   processedThroughBytes: number;
   processedThroughDigest: string;
   retainedAt: number;
+}
+
+/** The unfiltered totals, which also survive a restart (`src/usage/saved-totals.ts`). */
+interface RetainedBaseAggregate extends RetainedUsageAggregate {
+  keyUsage?: SavedKeyUsage;
+  priceConfig: string;
+  /** False once a scan met an unfinished last row: its diagnostic is provisional, so it stays in memory. */
+  savable: boolean;
+  /** Ledger offset the saved file covers, null before the first save. */
+  savedThroughBytes: number | null;
 }
 
 type RetainedAggregateState = RetainedUsageAggregate | RetainedJevStatsAggregate;
@@ -109,6 +128,8 @@ export interface UsageAggregateRetainedStats {
 }
 
 const MAX_REBUILD_ATTEMPTS = 2;
+/** Folding this much again after a restart takes well under a second, so saving more often gains nothing. */
+const SAVE_EVERY_BYTES = 4 * 1024 * 1024;
 // A filtered read can lose a race with a concurrent index rebuild and a ledger replacement in
 // the same call, so it gets one more attempt than a plain scan rebuild.
 const MAX_FILTER_INDEX_ATTEMPTS = 3;
@@ -116,12 +137,36 @@ const MAX_FILTER_INDEX_ATTEMPTS = 3;
 // costs the same peak memory as the streaming scan it replaces.
 export const MAX_RETAINED_FILTERED_AGGREGATES = 32;
 
-let retainedAggregate: RetainedUsageAggregate | null = null;
+let retainedAggregate: RetainedBaseAggregate | null = null;
+/** The ledger home whose saved totals this process already tried; later cold reads scan. */
+let restoreTriedFor: string | null = null;
+let sweptHome: string | null = null;
+let savingTotals = false;
 const pinnedAggregates = new Set<RetainedAggregateState>();
 let baseFlight: Promise<UsageAggregateResult> | null = null;
 const filteredFlights = new Map<string, Promise<UsageAggregateResult>>();
 const retainedFilteredAggregates = new Map<string, RetainedFilteredAggregate>();
 const MAX_CONCURRENT_FILTERED_AGGREGATES = 4;
+const MAX_WAITING_FILTERED_AGGREGATES = 32;
+const FILTERED_SLOT_WAIT_MS = 2_000;
+interface FilteredWaiter {
+  key: string;
+  deadline: number;
+  start: () => Promise<UsageAggregateResult>;
+  finish: (flight?: Promise<UsageAggregateResult>) => void;
+}
+const filteredWaiters = new Set<FilteredWaiter>();
+
+// Timers may run after a scan's completion microtask. Equal timeouts keep the
+// set in deadline order, including callers waiting for the same filter.
+function expireFilteredWaiters(): void {
+  const now = performance.now();
+  for (const waiter of filteredWaiters) {
+    if (waiter.deadline > now) break;
+    waiter.finish();
+  }
+}
+
 const retainedJevStatsAggregates = new Map<string, RetainedJevStatsAggregate>();
 const jevStatsFlights = new Map<string, Promise<JevStatsAggregateResult>>();
 export const MAX_RETAINED_JEV_STATS_AGGREGATES = 32;
@@ -147,12 +192,60 @@ function resultFrom(
   };
 }
 
-function publishRetainedAggregate(state: RetainedUsageAggregate): UsageAggregateResult {
+function publishRetainedAggregate(state: RetainedBaseAggregate, update: UsageAggregateResult["update"]): UsageAggregateResult {
   retainedAggregate = state;
   // The budget may evict the state immediately. The request that built it still
   // owns the returned accumulator and can finish this response safely.
   enforceAppOwnedMemoryBudget();
-  return resultFrom(state, "rebuild");
+  saveTotalsWhenDue(state);
+  return resultFrom(state, update);
+}
+
+/**
+ * A passive read writes nothing; the next active read saves what it built. Totals priced by a
+ * registered provider callback stay in memory, because the next process cannot compare code.
+ */
+function saveTotalsWhenDue(state: RetainedBaseAggregate): void {
+  if (isPassiveRead()) return;
+  const home = getConfigDir();
+  if (sweptHome !== home) {
+    sweptHome = home;
+    void trackBackgroundWork("usage-totals-cleanup", reclaimUsageTemps(home).catch(() => { /* best effort */ }));
+  }
+  if (savingTotals || !state.savable || state.processedThroughBytes === 0 || providerPricingVersion() !== 0) return;
+  if (state.savedThroughBytes !== null && state.processedThroughBytes - state.savedThroughBytes < SAVE_EVERY_BYTES) return;
+  // Set before the write: a home that cannot be written is tried again only after as many new rows.
+  state.savedThroughBytes = state.processedThroughBytes;
+  savingTotals = true;
+  const { accumulator, usageIncomplete, usageInvalidRows, revision, processedThroughBytes, processedThroughDigest, timeZone, priceConfig } = state;
+  void trackBackgroundWork("usage-totals-save", saveUsageTotals({
+    accumulator, usageIncomplete, usageInvalidRows, revision, processedThroughBytes, processedThroughDigest, timeZone, priceConfig,
+    keyUsage: state.keyUsage,
+  }).catch(() => { /* the next process scans the ledger */ }).finally(() => { savingTotals = false; }));
+}
+
+/** Totals an earlier process saved, for `requiresRebuild` to compare with the ledger, time zone and prices. */
+function restoreSavedTotals(): RetainedBaseAggregate | null {
+  const home = getConfigDir();
+  if (restoreTriedFor === home) return null;
+  restoreTriedFor = home;
+  const saved = readSavedUsageTotals();
+  return saved && {
+    ...saved,
+    identityKey: usageLogIdentityKey(saved.revision),
+    revisionKey: usageLogRevisionKey(saved.revision),
+    // The counter it was folded under means nothing here, so the prices themselves are compared.
+    overlayVersion: -1,
+    retainedAt: Date.now(),
+    shapeVersion: USAGE_SUMMARY_SHAPE_VERSION,
+    savable: true,
+    savedThroughBytes: saved.processedThroughBytes,
+  };
+}
+
+/** Whether every price these totals used is still the one a scan would find now. */
+function pricesHold(totals: Pick<RetainedBaseAggregate, "accumulator" | "priceConfig">): boolean {
+  return totals.priceConfig === usagePriceConfigDigest() && usagePriceAnswersHold(totals.accumulator.priceAnswers);
 }
 
 function makeRetainedAggregate(
@@ -160,7 +253,8 @@ function makeRetainedAggregate(
   scan: Awaited<ReturnType<typeof scanUsageLedgerCooperatively>>,
   overlayVersion: number,
   timeZone: string,
-): RetainedUsageAggregate {
+  priceConfig: string,
+): RetainedBaseAggregate {
   return {
     accumulator,
     usageIncomplete: scan.oversizedRows > 0,
@@ -174,6 +268,9 @@ function makeRetainedAggregate(
     timeZone,
     retainedAt: Date.now(),
     shapeVersion: USAGE_SUMMARY_SHAPE_VERSION,
+    priceConfig,
+    savable: scan.tornSuffix === "none",
+    savedThroughBytes: null,
   };
 }
 
@@ -181,10 +278,12 @@ async function rebuildAggregate(options: UsageAggregateOptions): Promise<UsageAg
   let lastError: unknown;
   for (let attempt = 0; attempt < MAX_REBUILD_ATTEMPTS; attempt += 1) {
     const overlayVersion = userCostOverlayVersion();
+    const priceConfig = usagePriceConfigDigest();
     const timeZone = currentTimeZone();
     const accumulator = createUsageSummaryAccumulator({ mode: "row-unique" });
+    const countedAt = options.now ?? Date.now();
     const apiKeyAccumulator = options.configuredApiKeyIds
-      ? createApiKeyUsageAccumulator(options.configuredApiKeyIds, options.now)
+      ? createApiKeyUsageAccumulator(options.configuredApiKeyIds, countedAt)
       : null;
     try {
       const scan = await scanUsageLedgerCooperatively({
@@ -193,17 +292,25 @@ async function rebuildAggregate(options: UsageAggregateOptions): Promise<UsageAg
           apiKeyAccumulator?.add(entry);
         },
       });
-      if (userCostOverlayVersion() !== overlayVersion || currentTimeZone() !== timeZone) {
+      if (currentTimeZone() !== timeZone
+        || (userCostOverlayVersion() !== overlayVersion && !pricesHold({ accumulator, priceConfig }))) {
         lastError = new Error("usage aggregation inputs changed during rebuild");
         continue;
       }
 
-      const state = makeRetainedAggregate(accumulator, scan, overlayVersion, timeZone);
-      const result = publishRetainedAggregate(state);
+      const state = makeRetainedAggregate(accumulator, scan, userCostOverlayVersion(), timeZone, priceConfig);
       if (apiKeyAccumulator && options.configuredApiKeyIds) {
+        const snapshot = apiKeyAccumulator.snapshot();
+        if (options.configuredApiKeyIds.length <= 1024) {
+          state.keyUsage = {
+            config: keyUsageConfig(options.configuredApiKeyIds, options.managementUsageMaxReadBytes),
+            countedAt, oldestRecent: apiKeyAccumulator.oldestRecent,
+            attributionSince: snapshot.attributionSince, counts: [...snapshot.rollup.values()],
+          };
+        }
         cacheApiKeyUsageFromRollup(
           {
-            ...apiKeyAccumulator.snapshot(),
+            ...snapshot,
             ...(state.usageIncomplete ? { usageIncomplete: true as const, usageIncompleteReason: "oversized_rows" as const } : {}),
           },
           options.configuredApiKeyIds,
@@ -213,7 +320,7 @@ async function rebuildAggregate(options: UsageAggregateOptions): Promise<UsageAg
           options.now,
         );
       }
-      return result;
+      return publishRetainedAggregate(state, "rebuild");
     } catch (error) {
       lastError = error;
       if (!(error instanceof UsageLedgerRebuildRequiredError) || attempt + 1 >= MAX_REBUILD_ATTEMPTS) {
@@ -238,18 +345,18 @@ function retainedStateRequiresRebuild(
 }
 
 function requiresRebuild(
-  state: RetainedUsageAggregate,
+  state: RetainedBaseAggregate,
   observed: UsageLogRevision | null,
-  overlayVersion: number,
-  timeZone: string,
 ): boolean {
-  return state.overlayVersion !== overlayVersion
-    || state.timeZone !== timeZone
-    || retainedStateRequiresRebuild(state, observed);
+  if (state.timeZone !== currentTimeZone() || retainedStateRequiresRebuild(state, observed)) return true;
+  if (state.overlayVersion === userCostOverlayVersion()) return false;
+  if (!pricesHold(state)) return true;
+  state.overlayVersion = userCostOverlayVersion();
+  return false;
 }
 
 async function appendAggregate(
-  state: RetainedUsageAggregate,
+  state: RetainedBaseAggregate,
   options: UsageAggregateOptions,
 ): Promise<UsageAggregateResult> {
   pinnedAggregates.add(state);
@@ -265,12 +372,14 @@ async function appendAggregate(
       expectedProcessedThroughDigest: state.processedThroughDigest,
       onEntry: entry => candidate.add(entry),
     });
-    if (userCostOverlayVersion() !== state.overlayVersion || currentTimeZone() !== state.timeZone) {
+    if (currentTimeZone() !== state.timeZone
+      || (userCostOverlayVersion() !== state.overlayVersion && !pricesHold({ accumulator: candidate, priceConfig: state.priceConfig }))) {
       if (retainedAggregate === state) retainedAggregate = null;
       rebuildAfterUnpin = true;
     } else {
-      const next: RetainedUsageAggregate = {
+      return publishRetainedAggregate({
         ...state,
+        keyUsage: undefined,
         accumulator: candidate,
         // A partial unterminated row can be scanned again on the next append.
         // Preserve a boolean diagnostic rather than double-counting omissions.
@@ -281,11 +390,10 @@ async function appendAggregate(
         revisionKey: usageLogRevisionKey(scan.revision),
         processedThroughBytes: scan.processedThroughBytes,
         processedThroughDigest: scan.processedThroughDigest,
+        overlayVersion: userCostOverlayVersion(),
         retainedAt: Date.now(),
-      };
-      retainedAggregate = next;
-      enforceAppOwnedMemoryBudget();
-      return resultFrom(next, "append");
+        savable: state.savable && scan.tornSuffix === "none",
+      }, "append");
     }
   } catch (error) {
     if (retainedAggregate === state) retainedAggregate = null;
@@ -299,17 +407,21 @@ async function appendAggregate(
 }
 
 async function refreshAggregate(options: UsageAggregateOptions): Promise<UsageAggregateResult> {
-  const state = retainedAggregate;
+  const state = retainedAggregate ?? restoreSavedTotals();
   if (!state) return rebuildAggregate(options);
 
   const observed = currentUsageLogRevision();
-  const overlayVersion = userCostOverlayVersion();
-  const timeZone = currentTimeZone();
-  if (requiresRebuild(state, observed, overlayVersion, timeZone)) {
+  if (requiresRebuild(state, observed)) {
     retainedAggregate = null;
     return rebuildAggregate(options);
   }
-  if (usageLogRevisionKey(observed) === state.revisionKey) return resultFrom(state, "unchanged");
+  if (usageLogRevisionKey(observed) === state.revisionKey) {
+    if (!retainedAggregate && state.keyUsage && options.configuredApiKeyIds) {
+      restoreApiKeyUsage(state.keyUsage, options.configuredApiKeyIds, options.managementUsageMaxReadBytes,
+        state.identityKey, state.revisionKey, state.usageIncomplete);
+    }
+    return publishRetainedAggregate(state, "unchanged");
+  }
   return appendAggregate(state, options);
 }
 
@@ -336,12 +448,19 @@ function normalizeExactFilterValue(value: string | null | undefined): string | n
   return normalized || null;
 }
 
-export async function getFilteredUsageAggregate(filter: UsageSummaryFilterInput, window?: UsageTimeWindow): Promise<UsageAggregateResult> {
+export async function getFilteredUsageAggregate(
+  filter: UsageSummaryFilterInput, window?: UsageTimeWindow, signal?: AbortSignal,
+): Promise<UsageAggregateResult> {
+  // A passive read cannot rebuild the projection, so it waits for Home work already in flight (a
+  // dashboard refresh or the maintenance rebuild) rather than streaming the whole ledger past it.
+  const waitedForHome = isPassiveRead() && await awaitHomeUsageFilterIndexWork();
+  if (waitedForHome) signal?.throwIfAborted();
   const fixedWindow = window ? Object.freeze({ ...window }) : undefined;
   const normalizedFilter = {
     provider: normalizeFilterValue(filter.provider),
     model: normalizeFilterValue(filter.model),
     apiKeyId: normalizeExactFilterValue(filter.apiKeyId),
+    ...(filter.classifierStage !== undefined ? { classifierStage: filter.classifierStage } : {}),
     ...(filter.sourceFilter ? { sourceFilter: { client: filter.sourceFilter.client, device: { ...filter.sourceFilter.device } } } : {}),
     ...(filter.configuredApiKeyIds ? { configuredApiKeyIds: snapshotConfiguredKeyIds(filter.configuredApiKeyIds) } : {}),
   };
@@ -349,6 +468,7 @@ export async function getFilteredUsageAggregate(filter: UsageSummaryFilterInput,
     normalizedFilter.provider,
     normalizedFilter.model,
     normalizedFilter.apiKeyId,
+    normalizedFilter.classifierStage ?? null,
     normalizedFilter.sourceFilter ?? null,
     normalizedFilter.configuredApiKeyIds ?? null,
     fixedWindow?.since ?? null,
@@ -356,16 +476,51 @@ export async function getFilteredUsageAggregate(filter: UsageSummaryFilterInput,
   ]);
   const existing = filteredFlights.get(key);
   if (existing) return existing;
-  if (filteredFlights.size >= MAX_CONCURRENT_FILTERED_AGGREGATES) {
-    throw new Error("too many concurrent filtered usage aggregates");
-  }
+  const start = () => runFilteredFlight(key, normalizedFilter, fixedWindow);
+  if (filteredFlights.size < MAX_CONCURRENT_FILTERED_AGGREGATES) return start();
 
-  const flight = refreshFilteredAggregate(key, normalizedFilter, fixedWindow);
+  // Bound callers, including duplicates. Only attach a caller to a flight once it starts.
+  const busy = () => new Error("too many concurrent filtered usage aggregates");
+  if (!waitedForHome) throw busy();
+  if (filteredWaiters.size >= MAX_WAITING_FILTERED_AGGREGATES) expireFilteredWaiters();
+  if (filteredWaiters.size >= MAX_WAITING_FILTERED_AGGREGATES) throw busy();
+  return new Promise<UsageAggregateResult>((resolve, reject) => {
+    const waiter: FilteredWaiter = { key, start, finish, deadline: performance.now() + FILTERED_SLOT_WAIT_MS };
+    const abort = () => finish();
+    const timer = setTimeout(abort, FILTERED_SLOT_WAIT_MS);
+    function finish(flight?: Promise<UsageAggregateResult>): void {
+      if (!filteredWaiters.delete(waiter)) return;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+      if (flight) resolve(flight);
+      else reject(signal?.aborted ? signal.reason : busy());
+    }
+    filteredWaiters.add(waiter);
+    signal?.addEventListener("abort", abort, { once: true });
+  });
+}
+
+async function runFilteredFlight(
+  key: string, filter: NormalizedUsageFilter, window?: UsageTimeWindow,
+): Promise<UsageAggregateResult> {
+  const flight = refreshFilteredAggregate(key, filter, window);
   filteredFlights.set(key, flight);
   try {
     return await flight;
   } finally {
-    if (filteredFlights.get(key) === flight) filteredFlights.delete(key);
+    if (filteredFlights.get(key) === flight) {
+      filteredFlights.delete(key);
+      expireFilteredWaiters();
+      const next = filteredWaiters.values().next().value;
+      if (next) {
+        // The slot may have been released by an active dashboard read.
+        const shared = runPassiveRead(next.start);
+        next.finish(shared);
+        for (const waiter of filteredWaiters) {
+          if (waiter.key === next.key) waiter.finish(waiter.deadline > performance.now() ? shared : undefined);
+        }
+      }
+    }
   }
 }
 
@@ -373,6 +528,7 @@ type NormalizedUsageFilter = {
   provider: string | null;
   model: string | null;
   apiKeyId: string | null;
+  classifierStage?: UsageSummaryFilterInput["classifierStage"];
   sourceFilter?: UsageSummaryFilterInput["sourceFilter"];
   configuredApiKeyIds?: readonly string[];
 };
@@ -598,11 +754,11 @@ async function foldLedgerSuffix(
       processedThroughDigest: from.digest,
     };
   }
-  return scanUsageLedgerCooperatively({
+  // Every keyed read over one projection snapshot folds the same suffix; they share one pass.
+  return scanUsageLedgerShared(entry => accumulator.add(entry), {
     startAtBytes: from.bytes,
     expectedIdentityKey: from.identityKey,
     expectedProcessedThroughDigest: from.digest,
-    onEntry: entry => accumulator.add(entry),
   });
 }
 
@@ -696,7 +852,8 @@ async function rebuildFilteredAggregateStreaming(
     mode: "row-unique",
     ...(window ? { window } : {}),
   });
-  const scan = await scanUsageLedgerCooperatively({ onEntry: entry => accumulator.add(entry) });
+  // Concurrent fallbacks (one per keyed Child while the projection is unusable) share one pass.
+  const scan = await scanUsageLedgerShared(entry => accumulator.add(entry));
   if (userCostOverlayVersion() !== overlayVersion || currentTimeZone() !== timeZone) {
     throw new UsageAggregationInputsChangedError();
   }
@@ -1095,11 +1252,14 @@ export function discardRetainedUsageAggregate(): number {
   return released;
 }
 
-export function resetUsageAggregateCacheForTests(): void {
+/** `restart` also forgets that this home's saved totals were tried, as a new process would. */
+export function resetUsageAggregateCacheForTests(options: { restart?: boolean } = {}): void {
+  if (options.restart) restoreTriedFor = sweptHome = null;
   retainedAggregate = null;
   pinnedAggregates.clear();
   baseFlight = null;
   filteredFlights.clear();
+  for (const waiter of filteredWaiters) waiter.finish();
   retainedFilteredAggregates.clear();
   jevStatsFlights.clear();
   retainedJevStatsAggregates.clear();

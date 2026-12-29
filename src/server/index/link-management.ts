@@ -119,11 +119,12 @@ export async function handleLinkManagementRequest(
   const target = linkManagementTarget(url);
   if (!target) return notFound();
   if (target.pathname === "/api/usage") {
+    if (target.searchParams.has("classifierStage")) return refused(403, "link_usage_scope_refused");
     const source = parseUsageSource(target.searchParams);
     if (source.kind !== "legacy" && (source.kind !== "filtered" || !admittedKeyId
       || source.filter.device.kind !== "key" || source.filter.device.id !== admittedKeyId)) {
       return refused(403, "link_usage_scope_refused");
     }
   }
-  return dispatchPassiveManagementRead(req.method, target.pathname + target.search, config, deps, sessionControl, undefined, req.headers.get("accept"));
+  return dispatchPassiveManagementRead(req.method, target.pathname + target.search, config, deps, sessionControl, undefined, req.headers.get("accept"), req.signal);
 }

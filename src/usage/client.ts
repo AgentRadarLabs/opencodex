@@ -3,7 +3,7 @@ export const OPENVIKING_USAGE_CLIENTS = ["openviking-vlm", "openviking-planner",
 
 /** A bounded, observational client label. Header values themselves are never returned. */
 export const USAGE_CLIENTS = [
-  "codex_cli", "codex_desktop", "codex_ide", "claude_code", "claude_desktop",
+  "codex_cli", "codex_desktop", "codex_ide", "orca", "claude_code", "claude_desktop",
   "grok", "opencode", "hermes", "aside", "antigravity", "agy", "t3code", "goat", ...OPENVIKING_USAGE_CLIENTS, "other", "unknown",
 ] as const;
 
@@ -12,9 +12,9 @@ export type UsageClient = (typeof USAGE_CLIENTS)[number];
 const KNOWN_CLIENTS: ReadonlySet<string> = new Set(USAGE_CLIENTS);
 const MAX_HEADER_LENGTH = 1024;
 /**
- * T3 Code and GOAT both set Codex's originator to "T3 Code", because the Codex backend picks its
- * model catalog by originator. GOAT is told apart by its `initialize` clientInfo name, which Codex
- * appends to its User-Agent as a final `(GOAT; <version>)` suffix.
+ * T3 Code sets Codex's originator to "T3 Code", and so do GOAT releases before "goat2". Those are told
+ * apart by GOAT's `initialize` clientInfo name, which Codex appends to its User-Agent as a final
+ * `(GOAT; <version>)` suffix. GOAT releases that send "goat2" are recognized by it directly.
  */
 const GOAT_CLIENT_INFO_SUFFIX_RE = / \(GOAT; [A-Za-z0-9][A-Za-z0-9._+-]*\)$/;
 
@@ -37,9 +37,11 @@ export function classifyUsageClient(headers: Headers): UsageClient {
   if (originator === "codex_cli_rs" || originator === "codex-tui" || originator === "codex_exec") originClient = "codex_cli";
   else if (originator === "Codex Desktop" || originator === "codex_desktop") originClient = "codex_desktop";
   else if (originator === "codex_vscode") originClient = "codex_ide";
+  else if (originator === "orca_desktop") originClient = "orca";
   else if (originator === "opencode") originClient = "opencode";
   else if (originator === "hermes") originClient = "hermes";
   else if (originator === "T3 Code") originClient = "t3code";
+  else if (originator === "goat2") originClient = "goat";
   else originClient = OPENVIKING_USAGE_CLIENTS.find(client => client === originator);
 
   const claudeEntrypoint = /^claude-cli\/[A-Za-z0-9][A-Za-z0-9._+-]* \(external, ([A-Za-z0-9._-]+)(?:, [^,()]+)*\)$/i.exec(userAgent)?.[1]?.toLowerCase();
@@ -51,7 +53,9 @@ export function classifyUsageClient(headers: Headers): UsageClient {
   else if (/^opencode\/[A-Za-z0-9][A-Za-z0-9._+-]*(?:\s|$)/i.test(userAgent)) agentClient = "opencode";
   else if (/^codex_cli_rs\/[A-Za-z0-9][A-Za-z0-9._+-]*(?:\s|$)/i.test(userAgent)) agentClient = "codex_cli";
   else if (/^codex_exec\/[A-Za-z0-9][A-Za-z0-9._+-]*(?:\s|$)/i.test(userAgent)) agentClient = "codex_cli";
+  else if (/^orca_desktop\/[A-Za-z0-9][A-Za-z0-9._+-]*(?:\s|$)/.test(userAgent)) agentClient = "orca";
   else if (/^T3 Code\/[A-Za-z0-9][A-Za-z0-9._+-]*(?:\s|$)/i.test(userAgent)) agentClient = "t3code";
+  else if (/^goat2\/[A-Za-z0-9][A-Za-z0-9._+-]*(?:\s|$)/i.test(userAgent)) agentClient = "goat";
   // Antigravity desktop sends `antigravity/hub/<ver> (...)`; the agy CLI talks through Google's GenAI SDK
   // with no originator. The SDK prefix alone is generic, so a caller with its own originator keeps its name.
   else if (/^antigravity\/(?:hub\/)?[A-Za-z0-9][A-Za-z0-9._+-]*(?:\s|$)/i.test(userAgent)) agentClient = "antigravity";

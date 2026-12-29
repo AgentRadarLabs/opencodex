@@ -55,6 +55,15 @@ entry. `tests/server/api-key-scope-alpha-search.test.ts` covers the two unrouted
 
 ## Standalone Search and exact account selectors
 
+Search accepts a validated data-plane admission key in `Authorization: Bearer` as well as the
+dedicated admission header. `src/server/search.ts` passes the validated admission to the existing
+OpenAI sidecar resolver, which never forwards the proxy bearer and uses the selected stored Pool
+or exact-account credential instead. Direct forwarding still requires intentional caller-owned
+ChatGPT auth. Missing or unusable credentials fail closed. A main-account hard lock on a proven routed session can use its configured search backend. Loopback admission does not validate a bearer key.
+Key attribution and destination scopes retain the admitted key's identity; requests without a
+validated bearer admission retain the forwarding guard. `tests/server/server-search-admission.test.ts`
+covers HTTP admission, egress credential separation, scopes, attribution and exact selection.
+
 `POST /v1/alpha/search` retains the selected model in its request body. When that value is an
 account-qualified native selector, the server resolves the public namespace, uses only the mapped
 stored Codex credential, and sends the bare native model upstream. That exact path is fail-closed:
@@ -88,7 +97,7 @@ Trailing source extraction in `src/web-search/parse.ts` pairs a pending title wi
 
 Completed-output citations are deduplicated independently of streaming annotations, so an earlier copy of a URL cannot hide its final title. A safe final title takes precedence, including one carried by a later completed annotation for a URL whose first completed annotation had no usable title; the upgraded entry keeps its first position and must still fit the byte limit. `src/web-search/sources.ts` validates an offered title before inspecting the retained list, so invalid duplicates do not repeat source serialization. A valid replacement checks only its serialized UTF-8 byte delta against the retained list's aggregate size, without rebuilding or revalidating other sources. When no safe final title exists, a safe streamed title for that URL is retained. Final sources are merged before streaming-only sources, with the existing count and byte limits applied to the merged records. `tests/web-search/web-search-sources.test.ts` covers metadata precedence, fallback, ordering, sanitization, duplicate processing work and exact replacement-byte limits.
 
-Single-result query and answer truncation in `src/web-search/format-result.ts` uses the same surrogate-safe prefix as batched results. The existing UTF-16 limits and truncation markers remain unchanged.
+Single-result query and answer truncation in `src/web-search/format-result.ts` uses the same surrogate-safe prefix as batched results. The existing UTF-16 limits and truncation markers remain unchanged. Exa and Ollama excerpts and the fields of replayed search cells (`src/responses/web-search-replay.ts`) use that prefix too.
 
 ## Chat empty completion recovery
 

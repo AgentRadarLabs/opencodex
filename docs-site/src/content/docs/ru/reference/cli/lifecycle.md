@@ -272,13 +272,15 @@ Identity-check живого прокси. Текстовый вывод сооб
 и project-config Codex, а также ожидающую миграцию истории. Раздел, касающийся app-home Codex,
 тоже обнаруживает узкий mismatch runtime-home Windows Orca и при необходимости объясняет миграцию
 службы. Пути в этом выводе маскируют имя пользователя ОС. Doctor печатает подсказки по ремонту,
-но ничего не меняет.
+но сам их не применяет, с одним исключением в Windows: раздел **Private files** восстанавливает права
+доступа к файлу, который записал OpenCodex, если Windows не даёт его открыть. Содержимое файла не
+меняется. Подробности на английском языке: [Windows File Permissions](/troubleshooting/windows-acl-timeouts/#a-private-file-cannot-be-opened).
 
 Раздел **OAuth reliability** показывает, можно ли записывать credential storage, удаётся ли
 создавать refresh single-flight/lock file'ы в `OPENCODEX_HOME`, есть ли нездоровые OAuth- или
 Codex-pool-аккаунты (с masked-id) с подсказкой `Action:`, а также статическое OK-подтверждение,
-что путь Codex forward не подделывает metadata официального клиента. Doctor никогда не мутирует
-credential'ы и не выполняет repair.
+что путь Codex forward не подделывает metadata официального клиента. Doctor никогда не меняет
+содержимое credential'ов. Кроме описанных выше прав доступа к файлам в Windows, он ничего не исправляет.
 
 ## Синхронизация каталога
 
@@ -533,3 +535,7 @@ ocx update --tag preview
 ## Жизненный цикл клиента Remote Hub
 
 Используйте `ocx connect <url> --pairing-code-stdin`, `ocx connect status`, `ocx sync` и `ocx connect rotate --pairing-code-stdin`. `ocx disconnect` офлайн восстанавливает локальное состояние, но не отзывает ключ hub. Пока подключение активно, `ocx connect revoke --admin-token-stdin` отзывает сохранённый `apiKeyId`; после отключения используйте **Подключение → API-ключи** на hub. Секреты передаются только через stdin, не argv.
+
+## Обёртка команды Claude Code (Linux и macOS)
+
+Если установлена прежняя версия обёртки, выполните `ocx claude-shim uninstall`, а затем `ocx claude-shim install`. Новая версия передаёт Claude свой идентификатор процесса и терминал напрямую. См. [справку по обёртке на английском](/reference/cli/lifecycle/#claude-code-command-shim-linux-and-macos).

@@ -1,17 +1,19 @@
 import type { OcxConfig, OcxProviderConfig, OcxComboConfig, OcxComboTarget } from "../../types";
-import { routeConcreteModel, type RouteResult } from "../../router";
+import { routeComboTargetModel, type RouteResult } from "../../router";
 import { configuredComboProviderBilling } from "../../combos/billing";
 import { targetKey } from "../../combos/identifiers";
+import { resolveComboTargetProvider } from "../../combos/target-provider";
 
 export function comboTargetRequiresConsent(
   config: OcxConfig, target: OcxComboTarget, quotaOnly: boolean, resolved?: RouteResult,
 ): boolean {
   if (target.metered) return true;
   if (!quotaOnly) return false;
-  const provider = config.providers[target.provider];
-  if (provider && configuredComboProviderBilling({ ...provider, name: target.provider }) === "consent") return true;
+  const targetProvider = resolveComboTargetProvider(config, target);
+  const provider = targetProvider.provider;
+  if (provider && configuredComboProviderBilling({ ...provider, name: targetProvider.providerName }) === "consent") return true;
   try {
-    const route = resolved ?? routeConcreteModel(config, `${target.provider}/${target.model}`);
+    const route = resolved ?? routeComboTargetModel(config, target);
     return configuredComboProviderBilling({ ...route.provider, name: route.providerName }) === "consent";
   } catch {
     return false;
@@ -28,7 +30,8 @@ export function liveComboSendRequiresConsent(
 ): boolean {
   const liveCombo = liveConfig.combos?.[comboId];
   const liveTarget = liveCombo?.targets.find(candidate => targetKey(candidate) === targetKey(target)) ?? target;
-  const quotaOnly = admittedQuotaOnly || liveCombo === undefined || liveCombo.quotaOnlyFallback === true;
+  const quotaOnly = admittedQuotaOnly || liveCombo === undefined || liveCombo.quotaOnlyFallback === true
+    || liveCombo.jevSubscriptionFallback === true;
   const liveDestination = { ...destination, provider: liveConfig.providers[destination.providerName] ?? destination.provider };
   return comboTargetRequiresConsent(liveConfig, liveTarget, quotaOnly, liveDestination)
     || comboTargetRequiresConsent(liveConfig, liveTarget, quotaOnly, destination);
@@ -115,6 +118,7 @@ export function snapshotComboAdmission(config: OcxConfig, comboId: string) {
       "defaultReasoningEffort", "codexToolMode",
     ])),
     providerContextCaps: copyMetadata(dataValue(config, "providerContextCaps")) as OcxConfig["providerContextCaps"],
+    codexAccountNamespaces: copyMetadata(dataValue(config, "codexAccountNamespaces")) as OcxConfig["codexAccountNamespaces"],
     vision: vision && pickMetadata(vision, [
       "enabled", "backend", "model", "anthropicInstance", "maxDescriptionsPerTurn", "timeoutMs", "reasoning",
     ]),

@@ -131,6 +131,19 @@ ocx logout <provider>
 | `dsh-account` | `dsh-account` | `https://api.deepseek.com/anthropic` | Экспериментальный провайдер с приоритетом импорта, повторно использующий аккаунт установленного и авторизованного DeepSeek Harness (DSH) Desktop. Считывает учётные данные строго в режиме только для чтения из `~/.dsh/.credentials.yaml` при явном импорте. Полностью независим от тарификации API-ключей DeepSeek. |
 | `github-copilot` | `openai-chat` | `https://api.githubcopilot.com` | Экспериментально. Device flow GitHub + обмен `copilot_internal` (OAuth-клиент VS Code). Требуется активная подписка Copilot; это не официальный сторонний API. |
 
+
+### GitHub Copilot в GitHub Enterprise Cloud с резидентностью данных
+
+Стандартный вход через `github.com` не меняется. Для арендатора GitHub Enterprise Cloud с резидентностью данных, например `octocorp.ghe.com`, укажите его имя хоста без схемы в провайдере `github-copilot` перед входом:
+
+```sh
+ocx provider add github-copilot --github-copilot-host octocorp.ghe.com
+ocx provider edit github-copilot --github-copilot-host octocorp.ghe.com
+ocx login github-copilot
+```
+
+Допускаются `github.com`, отсутствие значения или один `<tenant>.ghe.com`; GitHub Enterprise Server и произвольные хосты отклоняются. Вход и обновление токенов используют `https://<tenant>.ghe.com`, учётная запись и обмен токенов — `https://api.<tenant>.ghe.com`, а обнаружение моделей и вывод — только `copilot-api.<tenant>.ghe.com` (или `copilot-proxy.<tenant>.ghe.com`). Конечная точка вне арендатора отклоняется вместо перехода на публичный хост Copilot, и каждые сохранённые учётные данные сохраняют свой хост. `--github-copilot-host -` очищает настройку.
+
 Проверки квот аккаунтов и провайдера Google Antigravity используют фиксированные адреса Google, включая резервный запрос списка моделей. Для этих адресов поддерживается прозрачный Fake-IP DNS с сохранением проверки TLS, запрета перенаправлений и проверки частных адресов. Пользовательский base URL меняет только запросы моделей; `NO_PROXY` сохраняет политику прямого подключения.
 
 ### Диагностика потерь схем инструментов Google
@@ -222,7 +235,7 @@ Inline JSON и лишние позиционные аргументы откло
 
 ## 3. Каталог API-ключей
 
-opencodex поставляется с 122 встроенными пресетами: 98 на основе ключей, 18 OAuth, пять локальных и
+opencodex поставляется с 130 встроенными пресетами: 106 на основе ключей, 18 OAuth, пять локальных и
 один пресет ChatGPT-форварда по умолчанию. Селектор **Add provider** в дашборде открывает страницу
 выдачи ключей провайдера, проверяет ключ и сохраняет его; проверка зависит от провайдера.
 Наиболее заметные записи:
@@ -579,6 +592,14 @@ Cloud. Поэтому для канонического `ollama-cloud` opencodex
 | LM Studio | `http://localhost:1234/v1` |
 | oMLX | `http://localhost:8000/v1` (Responses API, пресет включает определение фазы сообщений) |
 | Rapid-MLX | `http://localhost:8000/v1` |
+
+Встроенный провайдер `vllm` по умолчанию использует Chat Completions, даже если сохранить `adapter: "openai-responses"`.
+Для такой комбинации панель запрашивает подтверждение и показывает пояснение в настройках провайдера.
+Для одной модели добавьте `"modelAdapters": { "org/model": "openai-responses" }` в `providers.vllm`.
+Замените `org/model` точным ID из списка моделей исходного сервера (обычно `/v1/models`).
+Чтобы по умолчанию использовать Responses, создайте провайдер с другим ID, например `vllm-res`, и выберите
+`openai-responses`. Новый ID не наследует сетевые разрешения локального профиля. Укажите `"allowPrivateNetwork": true`
+для этого провайдера только при подключении к доверенному локальному серверу или серверу в частной сети.
 
 ## Любая OpenAI-совместимая конечная точка
 

@@ -1,3 +1,4 @@
+import { requestContainerBudget } from "../request-container-budget";
 import { currentUpstreamHistorySlim } from "../responses/history-slim";
 import { codexWsIncrementalStats } from "../responses/codex-ws-incremental";
 import { responseSpillCodecInfo } from "../../responses/state/spill-codec";
@@ -29,7 +30,7 @@ import { selectEagerPath } from "../../lib/bun-stream-caps";
 import { reportedBunRuntimeSource } from "../../lib/bun-runtime";
 import { getActiveTurnCount, isDraining } from "../lifecycle";
 import { getActiveMemoryWatchdog, observedMemoryCounter } from "../memory-watchdog";
-import { inspectResponseSpillStorage, responseStateMetrics, type ResponseSpillDirInspection } from "../../responses/state";
+import { inspectResponseSpillStorage, responseStateMetrics, responseStatePersistenceMode, type ResponseSpillDirInspection } from "../../responses/state";
 import { appOwnedBytesSnapshot } from "../../lib/app-owned-memory";
 import { readWindowsReplaceRetryCounters } from "../../lib/windows-atomic-replace";
 import {
@@ -144,12 +145,14 @@ export async function handleSystemRoutes(ctx: ManagementContext): Promise<Respon
       // in it — that block's key count is pinned. Still scalar-only. Cached for
       // RESPONSE_SPILL_REPORT_TTL_MS.
       responseSpill: cachedResponseSpillReport(),
+      responseStatePersistence: responseStatePersistenceMode(),
       appOwnedBytes: appOwnedBytesSnapshot(),
       inspectionCounters: getInspectionCounters(),
       streamMode,
       eagerRelay,
       watchdog,
       activeTurnCount: getActiveTurnCount(),
+      requestContainers: requestContainerBudget.metrics(),
       isDraining: isDraining(),
       upstreamHistorySlim: currentUpstreamHistorySlim(),
       codexWsIncremental: codexWsIncrementalStats(),

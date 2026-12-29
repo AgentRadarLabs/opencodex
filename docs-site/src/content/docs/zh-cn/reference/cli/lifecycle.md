@@ -174,9 +174,9 @@ ocx status --json
 
 ### `ocx doctor`
 
-运行只读的环境与连通性诊断：状态路径和文件系统类型、WSL 双重安装、代理环境/配置、ChatGPT 可达性、Codex 插件和项目配置警告，以及待处理的历史迁移。Codex app-home 定位部分也会检测狭义的 Windows Orca 运行时 home 不匹配，并在适用时解释服务迁移。此诊断展示的路径会对操作系统用户名进行脱敏。Doctor 会输出修复提示，但不会自动应用。
+运行只读的环境与连通性诊断：状态路径和文件系统类型、WSL 双重安装、代理环境/配置、ChatGPT 可达性、Codex 插件和项目配置警告，以及待处理的历史迁移。Codex app-home 定位部分也会检测狭义的 Windows Orca 运行时 home 不匹配，并在适用时解释服务迁移。此诊断展示的路径会对操作系统用户名进行脱敏。Doctor 会输出修复提示，但不会自动应用。Windows 上有一个例外：当 Windows 拒绝打开由 OpenCodex 写入的文件时，**Private files** 部分会恢复该文件的权限，不会更改其内容。详情请参阅英文页面 [Windows File Permissions](/troubleshooting/windows-acl-timeouts/#a-private-file-cannot-be-opened)。
 
-**OAuth 可靠性** 部分会报告凭据存储是否可写、是否能够在 `OPENCODEX_HOME` 下创建刷新 single-flight/锁文件、不健康的 OAuth 或 Codex 池账户（脱敏 ID）及其恢复 `Action:`，并给出一条静态 OK，说明 Codex 转发路径不会伪造官方客户端元数据。Doctor 绝不会修改凭据或执行修复。
+**OAuth 可靠性** 部分会报告凭据存储是否可写、是否能够在 `OPENCODEX_HOME` 下创建刷新 single-flight/锁文件、不健康的 OAuth 或 Codex 池账户（脱敏 ID）及其恢复 `Action:`，并给出一条静态 OK，说明 Codex 转发路径不会伪造官方客户端元数据。Doctor 绝不会修改凭据的内容。除上述 Windows 文件权限外，也不会执行其他修复。
 
 ## 目录同步
 
@@ -364,3 +364,7 @@ ocx update --tag preview
 使用 `ocx connect <url> --pairing-code-stdin`、`ocx connect status`、`ocx sync` 和 `ocx connect rotate --pairing-code-stdin`。`ocx disconnect` 可离线恢复本地状态，但不会吊销 hub 密钥。仍连接时，`ocx connect revoke --admin-token-stdin` 会吊销已保存的 `apiKeyId`；断开后请使用 hub 的 **连接 → API 密钥**。密钥只能通过 stdin 传递，不能放入 argv。
 
 Linux 的 `ocx service install` 检查 linger 是否已开启；关闭时才提示开启，无法诊断时明确说明不确定性。macOS 上有效且启用的 Desktop 登录注册，即使尚未在当前会话加载，也可用于下次登录的保护判定。`ocx service status` 和 `ocx status` 区分这些状态；错误 plist、禁用或不确定的检查仍不算保护证据。
+
+## Claude Code 命令包装器（Linux 和 macOS）
+
+如果之前已安装包装器，请先运行 `ocx claude-shim uninstall`，再运行 `ocx claude-shim install`。新版包装器会将进程 ID 和终端直接交给 Claude。详见[包装器使用说明（英文）](/reference/cli/lifecycle/#claude-code-command-shim-linux-and-macos)。

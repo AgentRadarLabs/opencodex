@@ -160,7 +160,7 @@ export interface OcxClaudeCodeConfig extends OcxClaudeCodeToolLoadingConfig {
    * Local CONNECT proxy + TLS listener that intercepts Claude Code's own `api.anthropic.com`
    * traffic without any `ANTHROPIC_BASE_URL` rewrite (src/claude/intercept). Claude Code reaches
    * it via `HTTPS_PROXY`/`NODE_EXTRA_CA_CERTS` in its settings env. Default: enabled on a
-   * hub; the proxy port defaults to the public port + 100.
+   * hub. The proxy uses the public port plus 100. Above 65435, set an explicit intercept port.
    *
    * `modelMap` holds first-party model bindings (src/claude/intercept/model-bindings.ts): a
    * Claude Desktop Code tab picker id such as `claude-sonnet-4-6` mapped to an opencodex route in
@@ -200,9 +200,11 @@ export interface OcxClaudeCodeConfig extends OcxClaudeCodeToolLoadingConfig {
   injectAgents?: boolean;
   /**
    * Optional Claude Code effort pinned in every generated ocx-* subagent
-   * definition. Unset inherits the parent session effort.
+   * definition. Unset inherits the parent session effort. `persistent` selects Codex Persistent
+   * on routes that support it and the top standard rung elsewhere; Claude Code has no such
+   * level, so it is written only to the proxy directive, never to the frontmatter.
    */
-  subagentEffort?: "low" | "medium" | "high" | "xhigh" | "max";
+  subagentEffort?: "low" | "medium" | "high" | "xhigh" | "max" | "persistent";
   /** Optional roster-style model forced on subagents at the next routed Claude Code launch. */
   subagentModelForce?: string;
   /** Claude-originated web-search override. Unset fields inherit the global sidecar settings. */
@@ -235,6 +237,13 @@ export interface OcxClaudeCodeConfig extends OcxClaudeCodeToolLoadingConfig {
    */
   desktopModelVisibility?: OcxClaudeDesktopModelVisibility;
   /**
+   * Which models Claude Code CLI discovery (`/v1/models?ids=cli` / `claude-code/*` UA) and
+   * `/api/claude-code` expose (src/config/client-model-visibility.ts). Unset lists every
+   * globally available model. Independent of `desktopModelVisibility`, `codexModelVisibility`,
+   * provider-wide `disabledModels`, and inbound routing/alias resolution.
+   */
+  cliModelVisibility?: OcxClientModelVisibility;
+  /**
    * Host-less remote Linux/macOS SSH targets provisioned for 1P Claude intercept
    * via reverse SSH tunnel (`ocx claude remote`).
    */
@@ -242,10 +251,13 @@ export interface OcxClaudeCodeConfig extends OcxClaudeCodeToolLoadingConfig {
 }
 
 /** `include`: only `routes` (new models hidden). `exclude`: all but `routes` (new models listed). */
-export interface OcxClaudeDesktopModelVisibility {
+export interface OcxClientModelVisibility {
   mode: "include" | "exclude";
   routes: string[];
 }
+
+/** Backward-compatible alias for Claude Desktop 3P visibility (#7702). */
+export type OcxClaudeDesktopModelVisibility = OcxClientModelVisibility;
 
 export type OcxClaudeDesktopFamily = "opus" | "fable" | "sonnet" | "haiku";
 

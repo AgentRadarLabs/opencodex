@@ -28,7 +28,7 @@ import {
   CodexPoolAuthenticationError,
   CodexThreadAffinityExpiredError,
 } from "../codex/auth-context";
-import { hardLockSearchAlternative } from "./hard-lock-search";
+import { hardLockSearchAlternative, mayVerifySearchHardLock } from "./hard-lock-search";
 import { codexAccountNamespaceForModel } from "../codex/account-namespace-match";
 import { NATIVE_RESERVE_MODEL } from "../codex/catalog/native-models";
 import { isCodexReserveRequestEligible } from "../codex/loopback-target";
@@ -56,7 +56,7 @@ import type { RequestLogContext } from "./request-log";
 import { codexLogAccountId, decodeRequestErrorResponse } from "./responses";
 import type { AdmissionLease } from "../lib/admission";
 import { codexAccountSelectionForTurn } from "./lifecycle";
-import { codexModelAvailabilityErrorResponse } from "./responses/codex-auth-error";
+import { codexModelAvailabilityErrorResponse, codexSidecarPoolErrorResponse } from "./responses/codex-auth-error";
 
 /**
  * Default TOTAL deadline for one search relay. alpha/search is non-streaming JSON — response
@@ -91,6 +91,10 @@ export async function handleSearch(
         const denial = admissionScopeDenial(config, admission, model, route);
         if (denial) return denial;
         logCtx.provider = route.providerName;
+        // The row charges the model admission judged, not the selector: `combo/search` resolves to
+        // one of the combo's targets, and `devin/swe-2` to `swe-2`. The selector stays requested.
+        logCtx.requestedModel = model;
+        logCtx.model = route.modelId;
         logCtx.routeDecision = route.routeDecision;
         return handleDevinAlphaSearch(
           body,
@@ -104,10 +108,15 @@ export async function handleSearch(
     }
   }
 
-  try { validateForwardAdmissionCredential(req.headers, config); }
-  catch (err) {
-    if (err instanceof ForwardAdmissionCredentialError) return formatErrorResponse(401, "authentication_error", err.message);
-    throw err;
+  // Ingress already validated this bearer as a proxy admission key. The sidecar resolver
+  // keeps it non-forwardable and materializes the selected stored ChatGPT credential.
+  // Other callers still owe the forwarding guard, including calls without admission.
+  if (admission?.source !== "bearer") {
+    try { validateForwardAdmissionCredential(req.headers, config); }
+    catch (err) {
+      if (err instanceof ForwardAdmissionCredentialError) return formatErrorResponse(401, "authentication_error", err.message);
+      throw err;
+    }
   }
 
   let exactAccount: ExactOpenAiSidecarAccount | undefined;
@@ -128,6 +137,7 @@ export async function handleSearch(
       if (denial) return denial;
       exactAccount = { accountId: route.codexAccountId, modelId: route.modelId };
       logCtx.provider = `${route.providerName}-${accountNamespace}`;
+      logCtx.routedProvider = route.providerName;
       logCtx.routeDecision = route.routeDecision;
       // The ChatGPT search endpoint only understands the native model slug. The
       // account namespace is proxy routing syntax and must not cross the wire.
@@ -150,13 +160,34 @@ export async function handleSearch(
     return handleAlphaSearchSidecarFallback(body, config, req.signal, logCtx, admission);
   }
 
+  let openAiDenial: Response | undefined;
+  if (!accountNamespace) {
+    // The canonical OpenAI candidate and requested model are known before Pool selection.
+    // A backend-only routed session may run selection to prove a hard-lock refusal.
+    // A selected account ends verification before credential acquisition or dispatch.
+    const searchModel = typeof model === "string" && model.trim() ? model : undefined;
+    const denial = admissionScopeDenial(config, admission, searchModel, {
+      providerName: candidates[0]!.providerName, modelId: searchModel,
+    });
+    if (denial) {
+      if (candidates[0]?.accountMode !== "pool" || !mayVerifySearchHardLock(req, config, body, admission)) return denial;
+      openAiDenial = denial;
+    }
+  }
+
   let upstream: Awaited<ReturnType<typeof resolveFirstUsableOpenAiSidecar>>;
   try {
     upstream = await resolveFirstUsableOpenAiSidecar(candidates, req.headers, config, {
       exactAccount,
+      searchMode: openAiDenial ? "verify-hard-lock" : "relay",
+      signal: req.signal,
       admission,
       beginCodexAccountSelection: codexAccountSelectionForTurn(turnAdmissionLease),
     });
+    if (openAiDenial) {
+      upstream?.releaseProbeLease?.();
+      return openAiDenial;
+    }
     if (!upstream) {
       return formatErrorResponse(
         401,
@@ -167,13 +198,16 @@ export async function handleSearch(
     logCtx.provider = accountNamespace
       ? `${upstream.providerName}-${accountNamespace}`
       : formatCodexProviderForLog(upstream.providerName, codexLogAccountId(upstream.authContext), config);
+    logCtx.routedProvider = accountNamespace ? upstream.providerName : undefined;
   } catch (err) {
+    if (req.signal.aborted) return formatErrorResponse(499, "client_closed_request", "search request canceled by client");
     if (err instanceof CodexInstallationIdUnavailableError) return formatErrorResponse(503, "server_busy", err.message);
     if (err instanceof CodexMainAccountHardLockError) {
       // A proven routed session's search may use the operator-named web-search backend instead.
-      const alternative = await hardLockSearchAlternative(req, config, body, logCtx, admission, exactAccount !== undefined);
+      const alternative = await hardLockSearchAlternative(req, config, body, logCtx, admission, exactAccount !== undefined, openAiDenial !== undefined);
       if (alternative) return alternative;
     }
+    if (openAiDenial) return openAiDenial;
     if (err instanceof CodexAccountCooldownError) {
       return cooldownErrorResponse(err, Date.now(), accountNamespace);
     }
@@ -189,24 +223,8 @@ export async function handleSearch(
       return formatErrorResponse(401, "authentication_error", "Selected Codex account needs reauthentication");
     }
     if (err instanceof CodexModelAvailabilityError) return codexModelAvailabilityErrorResponse(err);
-    if (err instanceof CodexPoolAuthenticationError) return formatErrorResponse(401, "authentication_error", err.message);
+    if (err instanceof CodexPoolAuthenticationError) return codexSidecarPoolErrorResponse(err);
     throw err;
-  }
-
-  if (!accountNamespace) {
-    // An unqualified search model is never routed: the caller's own string is
-    // relayed to whichever ChatGPT account this upstream resolved to, and that
-    // account is billed for it. The qualified branch above was already judged
-    // against the route it resolved, so it is not judged twice here.
-    const searchModel = typeof model === "string" && model.trim() ? model : undefined;
-    const denial = admissionScopeDenial(config, admission, searchModel, {
-      providerName: upstream.providerName,
-      modelId: searchModel,
-    });
-    if (denial) {
-      upstream.releaseProbeLease?.();
-      return denial;
-    }
   }
 
   const headers = mergeCodexSelectedHeaders(
@@ -245,7 +263,7 @@ export async function handleSearch(
         (observed.oversized || !await codexUsageLimitNamed(new Response(observed.bytes), SEARCH_RESPONSE_MAX_BYTES))) {
       upstream.releaseProbeLease?.();
     } else {
-      upstream.recordOutcome?.(upstreamResponse.status);
+      upstream.recordOutcome?.(upstreamResponse.status, upstreamResponse.status === 429);
     }
 
     if (observed.oversized) {
@@ -269,6 +287,7 @@ export async function handleSearch(
       return formatErrorResponse(503, "server_busy", err.message);
     }
     if (req.signal.aborted) {
+      upstream.releaseProbeLease?.();
       return formatErrorResponse(499, "client_closed_request", "search request canceled by client");
     }
     const policyRefusal = openAiSidecarCreditRefusal(err);

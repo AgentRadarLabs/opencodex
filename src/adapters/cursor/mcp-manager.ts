@@ -148,11 +148,11 @@ export class CursorMcpManager {
   private async connectOne(server: ResolvedMcpServer): Promise<{ connection: ConnectedServer; tools: Array<[string, { serverName: string; toolName: string; handle: McpToolHandle }]>; bytes: number } | null> {
     let client: Client | undefined;
     try {
+      const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
       const transport = this.options.transportFactory
         ? this.options.transportFactory(server)
         : await this.createTransport(server);
-      const { Client: McpClient } = await import("@modelcontextprotocol/sdk/client/index.js");
-      client = new McpClient({ name: "opencodex", version: "1.0.0" });
+      client = new Client({ name: "opencodex", version: "1.0.0" });
       await this.withTimeout(client.connect(transport), this.connectTimeoutMs, `connect ${server.serverName}`);
       const indexed = await this.indexTools(server, client);
       return { connection: { server, client }, tools: indexed.tools, bytes: indexed.bytes };

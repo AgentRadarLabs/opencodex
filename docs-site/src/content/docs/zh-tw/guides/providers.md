@@ -119,6 +119,19 @@ ocx logout <provider>
 | `dsh-account` | `dsh-account` | `https://api.deepseek.com/anthropic` | 實驗性優先匯入帳號提供者，複用已安裝並登入的 DeepSeek Harness (DSH) Desktop 帳號。在使用者明確匯入時嚴格以唯讀方式讀取 `~/.dsh/.credentials.yaml` 憑據。獨立於 DeepSeek API Key 計費。 |
 | `github-copilot` | `openai-chat` | `https://api.githubcopilot.com` | 實驗性。GitHub device flow + `copilot_internal` exchange（VS Code OAuth client）。需要有效 Copilot 訂閱；不是官方第三方 API。 |
 
+
+### 資料落地版 GitHub Enterprise Cloud 上的 GitHub Copilot
+
+預設 `github.com` 登入流程維持不變。對於 `octocorp.ghe.com` 等資料落地租用戶，請在登入前於 `github-copilot` 提供者設定不含協定的主機名稱：
+
+```sh
+ocx provider add github-copilot --github-copilot-host octocorp.ghe.com
+ocx provider edit github-copilot --github-copilot-host octocorp.ghe.com
+ocx login github-copilot
+```
+
+僅接受 `github.com`、省略或單一 `<tenant>.ghe.com` 主機名稱；GitHub Enterprise Server 與任意主機皆會被拒絕。登入與權杖更新使用 `https://<tenant>.ghe.com`，帳戶與權杖交換使用 `https://api.<tenant>.ghe.com`，模型探索與推論僅使用租用戶的 `copilot-api.<tenant>.ghe.com`（或 `copilot-proxy.<tenant>.ghe.com`）。租用戶外的端點會被拒絕，不會回退至公開 Copilot 主機；每筆儲存的憑證保留其簽發時的主機。`--github-copilot-host -` 可清除設定。
+
 Google Antigravity 帳戶與供應商的配額查詢（包括模型清單備援）使用固定的 Google 計量端點。這些目標支援透明 Fake-IP DNS，同時保留 TLS 驗證、重新導向拒絕與私有位址檢查。自訂 base URL 只改變模型請求，不改變配額目標；`NO_PROXY` 仍使用直連政策。
 
 ### Google 工具結構描述損失診斷
@@ -264,7 +277,7 @@ database 並移除目前的 WAL、SHM 與 journal sidecar，再發布先前的 s
 
 ## 3. API 金鑰目錄
 
-opencodex 內建 122 個 preset：98 個 key-based、18 個 OAuth、5 個 local，以及 1 個預設 ChatGPT-forward
+opencodex 內建 130 個 preset：106 個 key-based、18 個 OAuth、5 個 local，以及 1 個預設 ChatGPT-forward
 preset。儀表板的 **Add provider** picker 會開啟 key provider 的 dashboard、驗證金鑰並儲存；驗證方式
 依 provider 而異。主要條目如下。
 
@@ -614,6 +627,14 @@ opencodex 會以明確的錯誤拒絕結構化輸出請求（`text.format`），
 | LM Studio | `http://localhost:1234/v1` |
 | oMLX | `http://localhost:8000/v1`（Responses API，預設會開啟訊息 phase 推斷） |
 | Rapid-MLX | `http://localhost:8000/v1` |
+
+內建供應商 ID `vllm` 預設使用 Chat Completions，即使儲存了 `adapter: "openai-responses"` 也一樣。
+設定此組合時，儀表板會在儲存前要求確認，並在供應商設定中說明原因。
+如要為單一模型啟用 Responses，請在 `providers.vllm` 加入 `"modelAdapters": { "org/model": "openai-responses" }`。
+將 `org/model` 換成上游伺服器模型清單（通常位於 `/v1/models`）中的完整 ID。
+如要預設使用 Responses，請使用其他 ID（例如 `vllm-res`）建立自訂供應商，並選取 `openai-responses`。
+自訂 ID 不會繼承本機預設設定的網路存取權限。只有連線至信任的本機或私有網路伺服器時，
+才為該供應商設定 `"allowPrivateNetwork": true`。
 
 ## 任意 OpenAI-compatible endpoint
 

@@ -34,6 +34,7 @@ const INTENTIONAL_ENGLISH = new Set<TKey>([
   "nav.codexSet", // Product name: the sidebar row reads "Codex" in every locale.
   "codexCliUpdate.tab", // Product name: the Codex CLI tab reads "Codex CLI" in every locale.
   "codexCliUpdate.provNpmGlobal", // "npm (global)": the tool name plus a word French spells the same.
+  "codexCliUpdate.fieldNode", // Product name: Node.js.
   "kiroLogin.iam", // AWS product name, retained in the original spelling.
   // The vendor name, and the Pool 2 label that de and pt also keep: "pool" is the French UI term here.
   "sidecar.poolA",
@@ -125,6 +126,7 @@ const INTENTIONAL_ENGLISH = new Set<TKey>([
   "modal.apiKeyTransportBearer",
   "modal.baseUrlPlaceholder",
   "integrations.tab.codex",
+  "integrations.tab.orca",
   "integrations.tab.claude",
   "integrations.tab.grok",
   // Product name for the remote hub; French keeps the same word.
@@ -269,6 +271,18 @@ const INTENTIONAL_ENGLISH = new Set<TKey>([
   // Inventing a synonym would also break the pair with the extract row, whose French label is
   // "Extraction".
   "memoryModels.consolidation",
+  // omo and LazyCodex are product names, identical in every locale.
+  "integrations.lazycodexRoles.title",
+  // "Compression" is the exact ordinary French noun for usage-history compression.
+  "storage.ledger.compression",
+  // API key policies: "Tokens", "Budgets", "Budget …" and the feminine "Active" (une clé) are the
+  // ordinary French words, spelled exactly as in English.
+  "apiKeyPolicy.usage.colTokens",
+  "apiKeyPolicy.metric.tokens",
+  "apiKeyPolicy.budgets.title",
+  "apiKeyPolicy.status.active",
+  "apiKeyPolicy.list.budget",
+  "apiKeyPolicy.list.budgetTokens",
 ]);
 
 function placeholders(value: string): string[] {
@@ -381,6 +395,6 @@ describe("French auxiliary localization surfaces", () => {
       t,
       "fr",
       Date.UTC(2026, 6, 31, 10, 34),
-    )).toBe("Réinitialisation dans 2 h");
+    )).toBe("Réinitialisation dans 2\u202fh");
   });
 });

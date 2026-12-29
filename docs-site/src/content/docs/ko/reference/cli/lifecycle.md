@@ -267,7 +267,10 @@ Windows에서 복원 실패로 정리 대기 기록이 남았다면, 홈을 바�
 환경/설정, ChatGPT 도달 가능성, Codex 플러그인 및 프로젝트 설정 경고, 보류 중인 기록 마이그레이션이
 포함됩니다. Codex 앱 홈 대상 지정 섹션은 좁은 범위의 Windows Orca 런타임 홈 불일치도 감지하고,
 해당할 때 서비스 마이그레이션을 설명합니다. 이 진단에 표시되는 경로는 OS 사용자 이름을 마스킹합니다.
-doctor는 복구 힌트를 보여 주지만 직접 적용하지는 않습니다.
+doctor는 복구 힌트를 보여 주지만 직접 적용하지는 않습니다. 단, Windows에는 한 가지 예외가 있습니다.
+**Private files** 섹션은 OpenCodex가 쓴 파일을 Windows가 열지 못하게 할 때 그 파일의 권한을 복원합니다.
+내용은 바꾸지 않습니다. 자세한 내용은 [Windows File Permissions](/troubleshooting/windows-acl-timeouts/#a-private-file-cannot-be-opened)(영문)를
+참고하세요.
 
 프로젝트 설정 진단은 `developer_instructions` 같은 TOML 여러 줄 문자열 안의 공급자 예시를
 무시합니다. 종료 구분자 바로 앞에 이스케이프된 따옴표가 있어도, 문자열이 끝난 뒤의 실제
@@ -276,7 +279,8 @@ doctor는 복구 힌트를 보여 주지만 직접 적용하지는 않습니다.
 **OAuth 안정성** 섹션은 자격 증명 저장소에 쓰기 가능한지, `OPENCODEX_HOME` 아래에 refresh
 single-flight/lock 파일을 만들 수 있는지, 건강하지 않은 OAuth 또는 Codex pool 계정(마스킹된 ID)과
 복구용 `Action:`, 그리고 Codex 전달 경로가 공식 클라이언트 메타데이터를 꾸며 내지 않는다는
-정적 OK를 보고합니다. doctor는 자격 증명을 변경하거나 복구를 적용하지 않습니다.
+정적 OK를 보고합니다. doctor는 자격 증명의 내용을 변경하지 않습니다. 위에서 설명한 Windows 파일 권한을
+제외하면 복구를 적용하지 않습니다.
 
 ## 카탈로그 동기화
 
@@ -577,3 +581,7 @@ ocx update
 `ocx init`의 포트는 1–65535 범위의 십진 정수입니다. Enter만 누르면 10100을 사용합니다. `0`, `10100oops`, `1.5` 같은 잘못된 값은 임의로 바꾸거나 자르지 않고, 오류를 알린 뒤 포트를 다시 묻습니다.
 
 Linux의 `ocx service install`은 linger가 이미 켜졌는지 확인하고, 비활성 상태일 때만 활성화 안내를 제공합니다. 확인할 수 없으면 불확실성을 표시합니다. macOS의 유효하고 활성화된 Desktop 로그인 등록은 현재 세션에 로드되지 않아도 다음 로그인용으로 인정합니다. `ocx service status`와 `ocx status`가 이를 구분하며, 잘못된 plist·비활성 등록·불명확한 검사 결과는 보호 근거로 사용하지 않습니다.
+
+## Claude Code 명령 심 (Linux 및 macOS)
+
+이전 버전의 심을 설치했다면 프로세스 ID와 터미널을 Claude에 직접 넘기는 새 방식을 사용하려면 `ocx claude-shim uninstall`을 실행한 다음 `ocx claude-shim install`을 실행하세요. [심 사용 안내(영어)](/reference/cli/lifecycle/#claude-code-command-shim-linux-and-macos)를 참고하세요.

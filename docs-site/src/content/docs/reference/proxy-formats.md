@@ -473,6 +473,9 @@ The same canonical boundary removes nested client-only `prompt_cache_breakpoint`
 `metadata` is removed on every forward route for compatibility with the canonical ChatGPT backend, which rejects it. `max_output_tokens`
 is removed only on that canonical route, which rejects the field outright; every other forward destination
 receives the caller's output cap unchanged, but the cap bounds the turn only when the destination enforces it.
+The canonical route also removes `presence_penalty` and `frequency_penalty` for every model. Other
+`authMode: forward` destinations preserve these fields; translated, non-forward routes apply per-model
+`noPenaltyModels` opt-outs at the adapter.
 
 Image file IDs are provider-scoped references, not portable image bytes. Responses passthrough
 retains them; translating adapters receive an `[image: file_id]` text marker for file-only image
@@ -750,6 +753,9 @@ non-empty `messages` array. It translates system, user, assistant, and tool mess
 Responses items; translates function tools, tool choice, images, reasoning effort, and supported
 response formats; runs the normal Responses routing pipeline; then translates the result back.
 
+When a request goes to the OpenAI Responses API at `api.openai.com`, the output limit from 1 to 15 is sent
+as 16 (`max_completion_tokens`, or `max_tokens` when it is not set), the minimum that API accepts. The answer can then have up to 16 tokens. Other values are not changed.
+
 Image URLs and base64 data URLs use Chat `image_url` content parts. Translation preserves
 supported `detail` values (`auto`, `low`, `high`). On translated routes, OpenCodex also accepts
 image-bearing tool-result arrays as a compatibility extension: Responses routes retain structured
@@ -833,11 +839,18 @@ returned as an error instead of silently changing its meaning.
 
 Admission matches Chat Completions: `Authorization` bearer and `x-opencodex-api-key` are accepted, and `x-api-key` is rejected. A configured key's model scope is applied to the resolved provider and native model id. The JSON body may include `model`, `input`, `dimensions`, `encoding_format` (`float` or `base64`), and `user`. Any other field is rejected. `model` is replaced with the native id before the request is sent, and caller `Authorization`, `x-api-key`, and `x-opencodex-api-key` values are not forwarded. The provider credential is sent as `Authorization`. A destination that is private or metadata is refused unless `allowPrivateNetwork` is set, and nothing is sent. A successful upstream JSON body is returned unchanged. Any other upstream status, including a redirect, becomes one fixed error. The upstream body, status text, and `Location` are not echoed. `prompt_tokens` and `total_tokens` from the upstream `usage` object are stored on the request log as input and total tokens with output tokens of zero. Missing usage is not estimated, and the request is not retried.
 
+Each proxy process reserves up to 32 MiB per embeddings response from a shared 128 MiB allowance. Up to four reservations can be active at once. Each lasts until the proxy finishes streaming the response or the stream is cancelled or fails. The proxy can finish writing to transport buffers before the client finishes reading. When capacity is full, the proxy returns `503` with `Retry-After: 1` before contacting the provider. The provider must return valid UTF-8 JSON.
+
+Once a slot is reserved, the proxy has ten minutes to wait in the provider queue and read the full response, even for local providers. Shorter timeouts still apply. On expiry the proxy releases the slot and returns `502`. This deadline ends before delivery to the client.
+
 ## `POST /v1/messages` and `count_tokens`
 
 These endpoints speak the Anthropic Messages dialect used by Claude Code and compatible clients.
 Most requests are translated to Responses, routed normally, then translated back to Anthropic JSON
 or Anthropic SSE.
+
+When a translated request goes to the OpenAI Responses API at `api.openai.com`, a `max_tokens` from 1 to 15 is sent as 16,
+the minimum that API accepts. The answer can then have up to 16 tokens. Other values are not changed.
 
 Native and caller-forward SSE use error-response normalization only when the first non-comment
 field of a block is exactly `event:error` or `event: error`. Leading comments pass through without
@@ -935,7 +948,7 @@ with `Cache-Control: no-store`. The connected client sends `Accept: application/
 upload is involved. Entries are the hub-issued Desktop configuration models, not Codex catalog rows.
 
 Combining this format with `ids=cli` or any `client_version` returns HTTP 400. Without the
-format selector, the ordinary contracts above remain unchanged. When Claude is disabled,
+format selector, the ordinary contracts above remain unchanged. When the Messages API is off,
 the snapshot is `{ "version": 1, "models": [] }`; connected Desktop apply treats this as
 unavailable and does not write a replacement profile. Old hubs returning an ordinary catalog
 instead of version 1 are unsupported; the client does not fall back to locally generated IDs.
@@ -1108,6 +1121,8 @@ points at it; `ocx start` injects that key next to `openai_base_url` (see
 ## Checkpoint replay on routed providers
 
 On routed providers, OpenCodex labels text-only user requests before the latest readable checkpoint (portable `ocx1:`/`ocx2:` or plaintext) as historical context in the model prompt. It applies the same label to external tasks replayed in standalone `function_call_output` items before that checkpoint. This helps distinguish completed requests from unfinished work. The original text or content blocks remain available alongside the checkpoint. Paired outputs replay as tool results. User input after the checkpoint remains current, including newly delivered tasks, pauses, cancellations and replacement requests. Checkpoint or tool prose grants no new authorization, and pending permissions still apply. This prompt framing does not restore external task envelopes omitted by the client or guarantee a model's task selection.
+
+History labels use short boundaries, with one retained item carrying the full checkpoint guidance rather than repeating it around every request. This reduces gateway-added context that a client's local post-compaction token estimate cannot see; it does not change the client's compaction budget or guarantee that every compaction loop is resolved.
 
 ## `POST /v1/responses/compact`
 

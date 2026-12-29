@@ -58,6 +58,19 @@ const POLICY_PRESENTATIONS = new Map([
   ["sweep-code-bio_policy-phrase", "The provider refused this request under its policy."],
 ]);
 
+/** #10028: the direct collector answered a declared client refusal 502; it now keeps the translated path's 4xx. */
+const DIRECT_REFUSAL_STATUS: Readonly<Record<string, number>> = {
+  invalid_request_error: 400, authentication_error: 401, permission_error: 403, not_found_error: 404,
+};
+
+// Reviewed WP4 delta: usage_limit_reached now classifies as rate_limit_error (429), matching rate_limit_exceeded.
+const USAGE_LIMIT_DIRECT_LANES = new Set<Row["lane"]>(["direct-stream", "direct-fold"]);
+const USAGE_LIMIT_DIRECT_IDS = new Set([
+  "sweep-code-usage_limit_reached-phrase",
+  "sweep-code-usage_limit_reached-none",
+  "sweep-code-usage_limit_reached-other",
+]);
+
 function assertRow(base: Pick<Row, "lane" | "input">, current: Row) {
   const outcome = golden.outcomes[key(base)]!;
   expect(outcome).toBeDefined();
@@ -77,6 +90,12 @@ function assertRow(base: Pick<Row, "lane" | "input">, current: Row) {
   const streaming = base.lane === "converter" || base.lane === "direct-stream";
   const encodedReplayRefusal = (streaming || base.lane === "direct-fold") && REPLAY_REFUSAL_IDS.has(base.input.id);
   const policyMessage = POLICY_PRESENTATION_LANES.has(base.lane) ? POLICY_PRESENTATIONS.get(base.input.id) : undefined;
+  const usageLimitDirect = USAGE_LIMIT_DIRECT_LANES.has(base.lane) && USAGE_LIMIT_DIRECT_IDS.has(base.input.id);
+  if (usageLimitDirect) {
+    expect(before.status).toBe(base.lane === "direct-fold" ? 502 : 200);
+    expect(before.type).toBe("invalid_request_error");
+    expect(before.code).toBeUndefined();
+  }
   if (policyMessage !== undefined) {
     expect(before).toMatchObject({
       status: streaming ? 200 : base.lane === "direct-fold" ? 502 : 400,
@@ -145,6 +164,9 @@ function assertRow(base: Pick<Row, "lane" | "input">, current: Row) {
     internalDecisions: base.lane === "direct-fold"
       ? { status: true, writer: true, "direct-collector": true }
       : base.lane === "translated-json" || base.lane === "translated-http" ? { writer: true } : { status: true, writer: true },
+  } : usageLimitDirect ? {
+    ...before,
+    type: "rate_limit_error",
   } : before;
   if (correctedOverflow) {
     // Keep the original observation explicit; an unrelated baseline change is not a delta.
@@ -189,7 +211,9 @@ function assertRow(base: Pick<Row, "lane" | "input">, current: Row) {
     expect(before.status).toBe(200);
     expect(base.input.eventLanes).toContain(base.lane);
   }
-  expect(after.status).toBe(fold502 ? 502 : expected.status);
+  const directRefusal = (base.lane === "direct-fold" || base.lane === "direct-collector")
+    && expected.status === 502 ? DIRECT_REFUSAL_STATUS[expected.code ?? expected.type ?? ""] : undefined;
+  expect(after.status).toBe(fold502 ? 502 : directRefusal ?? expected.status);
   const classification = base.input.classification[base.lane];
   expect(["error", "success"]).toContain(classification);
   expect(classification).toBe(before.classification);

@@ -1,6 +1,7 @@
 /** `ocx account` — list and switch provider credentials (issue #180). */
 import { apiKeyQuotaText, quotaUnknownReasonText } from "./account-key-quota";
 import { redactSecretArgs } from "./secret-args";
+import { cellWidth, padCell } from "./table-cells";
 import { emptyAccountNextAction, recoveryAccountLabel } from "./account-next-actions";
 import { loadConfig } from "../config";
 import { codexUsageLimitResetAt } from "../codex/account-credit-use";
@@ -51,6 +52,7 @@ const ACCOUNT_USAGE = `Usage:
   ocx account agy list | add <name> | use <name|default>
   ocx account list [provider] [--json] [--all] [--quota [--refresh]]
   ocx account history openai <pool-account-id> [--limit <1-200>] [--json]
+  ocx account history openai --pool-windows [--json]
   ocx account current <provider> [--json]
   ocx account use <provider> <account-or-key-id|alias|main|auto> [--json]
   ocx account clear <provider> [--json]
@@ -265,8 +267,8 @@ export function formatAccountTable(rows: AccountRow[], withQuota = false, now = 
     if (withQuota) cols.push(quotaText(r));
     return cols;
   });
-  const widths = header.map((h, i) => Math.max(h.length, ...data.map(d => d[i]!.length)));
-  const line = (cols: string[]) => cols.map((c, i) => c.padEnd(widths[i]!)).join("  ").trimEnd();
+  const widths = header.map((h, i) => Math.max(h.length, ...data.map(d => cellWidth(d[i]!))));
+  const line = (cols: string[]) => cols.map((c, i) => padCell(c, widths[i]!)).join("  ").trimEnd();
   const actions = rows.flatMap(row => row.healthAction ? [`${row.provider} ${recoveryAccountLabel(row.id, displayId(row.id))}: ${row.health?.toLowerCase() ?? "needs attention"}. Next: ${row.healthAction}`] : []);
   return [line(header), ...data.map(line), ...actions].join("\n");
 }

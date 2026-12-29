@@ -72,14 +72,28 @@ and not a `/decisions` endpoint), `buildJevState` also includes `signals.estimat
 supplies a positive safe-integer input-token estimate via `resolveJevEstimatedInputTokens` in `src/combos/request-capability.ts`
 (reusing the `comboCapabilityGate` estimate for `union` combos without re-parsing, falling back to `estimateComboInputTokens` only for non-`union` combos, and skipping non-`systemone` or `/decisions` endpoints); canonical TypeSafe (`jev`) always omits it so
 `tests/fixtures/jev-typesafe-request-golden.json` stays byte-for-byte unchanged. All three text samples omit recognized Codex protected envelopes
-and Claude Code `<system-reminder>` blocks before clipping, including nested and unclosed blocks.
+and Claude Code `<system-reminder>` blocks before clipping, including nested and unclosed blocks. Clipping never keeps half of a surrogate pair.
 Only an envelope-only `codex_internal_context` goal outside a reminder may supply a fallback task;
-reminder-only text supplies no task. Reminder-free inputs keep their existing sampling behavior.
+reminder-only text supplies no task.
+Codex v2 `NEW_TASK` and `FOLLOWUP_TASK` items supersede earlier user context even when their
+payload is empty or opaque. The task sample excludes the routing header. A later user request
+takes precedence. For a model opted into `v2-plaintext`, the server can also supply one
+readable plaintext slot after the header. Mixed and opaque slots are excluded using the
+existing ciphertext classifiers. The proxy marks converted agent messages privately and stores
+their indices in the snapshot, including the stub for a spilled entry. The spill payload stays
+readable by older versions. An empty list identifies known history with no converted messages.
+With no list, the proxy restores the history for inference but excludes it from all JEV samples.
+The chain stays unmarked on save, so another restart cannot promote unknown history to trusted
+user text. JEV can still sample fresh input. Restored slots with known origins require the same
+model opt-in. A known user quotation of a routing header remains user text across replay.
+The input dispatched to the target is unchanged.
 When routing to a Decisions endpoint (`isDecisionsEndpoint`), `formatDecisionsInput` projects this state into
 a formatted plain-text `input` string: `Task:` with user task text, `Signals:` (`has_image`, `tool_history`
 when present), `Recent Assistant:` prior assistant text, and `Recent Tool Call:` / `Tool Output:` from step
 history. Route choices are sent in `questions` as `{ value, description }` entries, joining target criterion
-descriptions with operator `modelProfile` notes when configured.
+descriptions (including optional relative cost-tier clauses) with each target's operator `modelProfile`
+note by default; when `decisionTrustModelProfiles` is enabled, the resolved profile (the built-in
+profile when one exists, otherwise the operator note) is used instead.
 
 Answer selection and probability validation (`parseJevDecision` in `src/combos/jev.ts`):
 The parser accepts answers as an object (`payload.answers.route`) or an array (`payload.answers`),
@@ -102,8 +116,12 @@ caller cancellation takes precedence over the local outcome at those checkpoints
 is best effort and never awaited. The separate decision deadline remains a `timeout` gate. Its request builder
 receives `model`, `descriptiveCriteria`, and optional canonical gateway `url` after authorization/credential resolution; its answer parser
 runs inside the cancellation boundary. Without caller cancellation, question-specific local refusals and
-invalid answers retain their existing gates. `tests/routing/jev-service-exchange.test.ts` exercises this seam
-independently of route questions; `tests/routing/jev-typesafe-golden.test.ts` keeps the unchanged route bytes authoritative.
+invalid answers retain their existing gates. Each failed exchange also carries an internal kind: `configuration`
+for an unusable or missing row, `authorization` for a destination denial, `preparation` for a local question
+refusal or over-cap request, `answer` for an oversized, malformed or rejected remote answer, and `transport` for
+redirects, HTTP failures, timeouts, and network errors. Public decision gates are unchanged.
+`tests/routing/jev-service-exchange.test.ts` exercises this seam independently of route questions and pins the
+classification; `tests/routing/jev-typesafe-golden.test.ts` keeps the unchanged route bytes authoritative.
 Missing credentials or safe state, transport failures, and invalid answers fail open to the first eligible
 target; no response can escape the configured choice map.
 The direct TypeSafe and System One decision destinations are checked against the parent API key's resolved
@@ -122,11 +140,36 @@ array/object answers, and duplicate-probability refusal) without live vendor net
 ## Loaded advisory quota
 
 `jevQuotaSignalsWanted` in `src/combos/jev-quota-activation.ts` keeps the shared sink active while
-global Auto speed is enabled or any live JEV combo has `decisionQuotaSignals: true`. Removing the
+global Auto speed is enabled or any live JEV combo has `decisionQuotaSignals`, `jevSubscriptionFallback` or `jevQuotaPacing` enabled. Removing the
 last such combo leaves the rosters and windows intact while Auto remains enabled. A Combo
-that opts in can immediately use a fresh reading collected for Auto.
+that opts in can immediately use a fresh reading collected for Auto. `jevPacingHistoryWanted`
+loads pacing history for global Auto speed or a JEV combo with `jevQuotaPacing`; toggling pacing
+demand starts or stops history separately without restarting the sink or withdrawing quota evidence.
 
-Only Auto collects pacing history. `src/combos/jev-quota-pacing-history.ts` keeps samples per
+`jevSubscriptionFallback` in `src/combos/jev-subscription-fallback.ts` keeps canonical paid API targets
+(`openai-apikey` paired with the canonical `openai` Codex pool, and `anthropic-apikey` paired with the
+`anthropic` OAuth pool and its separate `anthropic2` peer) out of JEV choices and sends until paid
+consent is present and every usable matching subscription account is confirmed exhausted. Missing or
+stale quota, transient failures, advisory scores and speed forecasts never unlock paid inference.
+Exhausted subscription targets are skipped until their reset restores quota. Codex pool exhaustion
+requires fresh process-local account usage limits for every usable account, while Codex account
+namespace targets resolve through their bound account for both subscription eligibility and paid-fallback
+peer exhaustion; the primary Anthropic
+pool requires fresh accepted full-window evidence for every usable route candidate after fallback
+expansion (strict routes stay scoped to their declared accounts), and `anthropic2` uses its confirmed
+pool usage-limit state. Same-request confirmed refusal evidence is a bounded receipt tied to the
+applicable usable roster and credential generations, expiring when the hold ends or fresh capacity
+returns; it cannot override current capacity after a reset or roster change. The gate is rechecked for
+JEV choice enumeration, target eligibility, and each physical send against live config and the settled
+destination. Existing paid consent, fallback policy and destination constraints stay in force.
+
+`jevQuotaPacing` applies the loaded quota forecast to every JEV child using the target's `speedTiers`,
+account history and the 5% default reserve. `src/server/responses/jev-quota-pacing-apply.ts` settles the
+plan after account selection and replans on account moves; metered/API routes and native Chat or
+Messages children stay at Standard with a fixed native report. The JEV decision payload never receives
+account identifiers, usage history or forecasts unless `decisionQuotaSignals` separately opts in.
+
+Only Auto speed or a JEV combo with `jevQuotaPacing` collects pacing history. `src/combos/jev-quota-pacing-history.ts` keeps samples per
 account lineage and window. Only a usable sample can evict another account. A send alone cannot.
 Withdrawing a lineage schedules a save even on an idle proxy. On a config root change the
 outgoing history flushes to its own directory. If directory hardening delays the write, reactivation
@@ -140,7 +183,8 @@ blocks acceleration until that reset. Older samples cannot re-anchor a broken tr
 Rate samples expire after eight days. A period can outlive them, up to 32 days for a calendar month.
 An expired period cannot evict another account. The new anchor has no measured tier.
 Repeated identical readings do not change the series.
-Each interval includes native compaction and sends up to and including 15 minutes before its
+Each interval includes every physical subscription send — JEV children, ordinary requests and
+native compaction — while history collection is active, up to and including 15 minutes before its
 start. It uses the slowest observed tier. Unknown tiers or lost sends leave it unlabelled.
 An interval can establish a model's rate only when every send names the same wire model.
 The store keeps a 96-bit SHA-256 prefix of that exact identifier alongside the tier.
@@ -283,6 +327,27 @@ JEV decision, keyed by target; built-in `instructions.model_profiles` and the
 target/effort allowlist stay authoritative. The note reaches TypeSafe with each
 applicable decision, so operators must keep secrets and private paths out of it.
 An absent note leaves the prior decision payload shape intact.
+`decisionTrustModelProfiles: true` is the JEV-only opt-in that also uses a target's
+trimmed note as its `instructions.model_profiles` entry on TypeSafe and System One when
+no built-in profile applies; built-in profiles still win. Decisions choice descriptions use the resolved
+profile instead of the raw note when enabled, and the model backend appends the
+resolved profile to each option description only when enabled. If the expanded model
+payload or its serialized invoker envelope (including optional reasoning overhead)
+exceeds 64 KiB, the model backend retries from the original quota-bearing rows without
+trusted profile expansion so bounded state notes and any fitting quota guidance can
+still reach the model; if the rebuilt request still exceeds 64 KiB, it fails open with
+the invalid gate without invoking the model. Other decision backends count operator cost tiers and trusted
+profiles toward the same 64 KiB cap and fail open to the first eligible target if an
+expanded decision still does not fit. Absent or false adds no trusted-profile expansion;
+configured cost tiers still affect the payload.
+The optional `targets[].costTier` (`"low"`, `"medium"` or `"high"`) is
+validated at the same input boundary and stored sparsely; `null` clears management
+input. When present it projects as `cost_tier` on structured criteria, adds a relative
+cost clause to descriptive criteria and option descriptions, and adds cost guidance to
+the question, Decisions and model-backend instructions. No cost tier, with profile trust
+absent or false, leaves every payload byte unchanged. Neither field alters eligibility,
+fallback order, or effort
+allowlists; both count toward the 64 KiB decision request cap.
 
 `src/server/responses/core-combo.ts` computes current eligibility and asks JEV once for the initial pick.
 Candidate enumeration carries the initial pick's request-scoped cooldown reservation and cannot

@@ -36,6 +36,7 @@ import {
   buildAdvisorUserPrompt,
   type AdvisorContextInput,
 } from "./context";
+import { cutHead } from "./text-cut";
 import {
   ADVISOR_ADMISSION_SCOPE_HEADER,
   AdvisorAdmissionScopeEncodedBoundExceeded,
@@ -502,7 +503,7 @@ async function consultAdvisorInHelperScope(
       }
       return {
         ok: true,
-        advice: content.length > MAX_ADVICE_CHARS ? `${content.slice(0, MAX_ADVICE_CHARS)}… [truncated]` : content,
+        advice: content.length > MAX_ADVICE_CHARS ? `${cutHead(content, MAX_ADVICE_CHARS)}… [truncated]` : content,
         advisorModel: input.advisorModel,
         durationMs,
         effectiveEffort: readAdvisorReasoning(res.headers),

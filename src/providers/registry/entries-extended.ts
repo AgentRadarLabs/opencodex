@@ -82,17 +82,24 @@ import {
   MORPH_ULTRA_MODEL_INPUT_MODALITIES,
   MORPH_ULTRA_REASONING_EFFORTS,
   MORPH_ULTRA_REASONING_EFFORT_MAPS,
+  TELNYX_MODELS,
+  TELNYX_MODEL_CONTEXT_WINDOWS,
+  TELNYX_MODEL_MAX_OUTPUT_TOKENS,
+  TELNYX_MODEL_INPUT_MODALITIES,
+  TELNYX_TEXT_ONLY_MODELS,
+  TELNYX_MODEL_REASONING_EFFORTS,
+  TELNYX_REASONING_REPLAY_MODELS,
 } from "./model-seeds";
 import { PROVIDER_REGISTRY_GATEWAYS } from "./entries-gateways";
 
 export const PROVIDER_REGISTRY_EXTENDED: readonly ProviderRegistryEntry[] = [
   {
     id: "opendesign-go",
-    label: "OpenDesign Go",
+    label: "OpenDesign Router",
     adapter: "openai-chat",
     baseUrl: "https://amr-link.open-design.ai/v1",
     authKind: "key",
-    dashboardUrl: "https://go.open-design.ai/",
+    dashboardUrl: "https://go.open-design.ai/?utm_source=affiliate&utm_medium=creator&utm_campaign=affiliate_evergreen&utm_content=aff_091&ref=82ff13c263dc4eb5a2c393be795966e1",
     liveModels: true,
     preserveCustomDestination: true,
     defaultModel: "deepseek-v4.1-flash",
@@ -100,7 +107,7 @@ export const PROVIDER_REGISTRY_EXTENDED: readonly ProviderRegistryEntry[] = [
     // No provider-wide reasoning effort contract is assumed from model names alone.
     reasoningEfforts: [],
     modelDiscovery: { path: "models", maxResponseBytes: 256 * 1024, maxModels: 256 },
-    note: "OpenDesign Go subscription with a workspace API key. Models and usage limits depend on the workspace plan. Setup: https://open-design.ai/help/cloud-api/.",
+    note: "OpenDesign Router subscription with a workspace API key. Published monthly model credits by plan (checked 2026-12-23): Go up to $220, Go Plus $310, Go Pro $780, Go Max $1,410, shared by the whole workspace. How far they go depends on the model. Current plans: https://open-design.ai/pricing/. Setup: https://open-design.ai/help/cloud-api/.",
   },
   {
     // Verified 2026-09-21: docs.typesafe.ai/introduction/quickstart and /api document the fixed
@@ -441,6 +448,49 @@ export const PROVIDER_REGISTRY_EXTENDED: readonly ProviderRegistryEntry[] = [
       },
     },
     note: "Public live catalog filtered to rows that explicitly report chat type and Chat Completions support; key validity remains unknown until an authenticated inference request.",
+  },
+  {
+    // Telnyx (Telnyx LLC, https://telnyx.com/terms-and-conditions-of-service), checked 2026-12-24:
+    // - https://developers.telnyx.com/api-reference/openai-chat/create-a-chat-completion-openai-compatible
+    //   documents the base URL https://api.telnyx.com/v2/ai/openai and Bearer API keys.
+    // - https://developers.telnyx.com/api-reference/openai-chat/get-available-models-openai-compatible
+    //   documents GET /models and `owned_by`: `Telnyx` marks Telnyx-hosted open-source models, any
+    //   other value is a proxied upstream or a fine-tune. The discovery filter keeps Telnyx-hosted
+    //   chat rows only. GET /models answers 401 without a valid key.
+    // - google/gemma-4-31B-it is left out: chat/completions answers 400 for the default service tier.
+    // - Kimi-K3, Kimi-K3.1-Pro and Qwen3.8-27B answer 422 to the `developer` role.
+    id: "telnyx",
+    label: "Telnyx",
+    baseUrl: "https://api.telnyx.com/v2/ai/openai",
+    adapter: "openai-chat",
+    authKind: "key",
+    dashboardUrl: "https://portal.telnyx.com/#/app/api-keys",
+    liveModels: true,
+    preserveCustomDestination: true,
+    defaultModel: "zai-org/GLM-5.3",
+    models: TELNYX_MODELS,
+    modelContextWindows: TELNYX_MODEL_CONTEXT_WINDOWS,
+    modelMaxOutputTokens: TELNYX_MODEL_MAX_OUTPUT_TOKENS,
+    modelInputModalities: TELNYX_MODEL_INPUT_MODALITIES,
+    noVisionModels: TELNYX_TEXT_ONLY_MODELS,
+    modelReasoningEfforts: TELNYX_MODEL_REASONING_EFFORTS,
+    preserveReasoningContentModels: TELNYX_REASONING_REPLAY_MODELS,
+    // A tool-result turn without reasoning_content answers 200, so a cache miss needs no placeholder.
+    requiresReasoningPlaceholderModels: [],
+    foldDeveloperRoleToSystem: true,
+    modelDiscovery: {
+      path: "models",
+      maxResponseBytes: 512 * 1024,
+      maxModels: 256,
+      filter: {
+        allOf: [
+          { path: ["owned_by"], equalsAny: ["Telnyx"] },
+          { path: ["task"], equalsAny: ["text-generation", "text-to-text"] },
+        ],
+        noneOf: [{ path: ["id"], equalsAny: ["google/gemma-4-31B-it"] }],
+      },
+    },
+    note: "Telnyx-hosted open-weight models over Chat Completions. Live discovery lists the Telnyx-hosted chat models; proxied third-party, fine-tuned, speech and embedding rows are left out. Create an API key at portal.telnyx.com.",
   },
   // FREEZE 2026-07-10: exact serverless ids remain auth-gated/unverified. Evidence: devlog/_plan/260710_provider_hardening/003_research_aggregators.md.
   { id: "together", label: "Together", baseUrl: "https://api.together.xyz/v1", adapter: "openai-chat", authKind: "key", dashboardUrl: "https://api.together.xyz/settings/api-keys" },
@@ -996,6 +1046,73 @@ export const PROVIDER_REGISTRY_EXTENDED: readonly ProviderRegistryEntry[] = [
     // DashScope compatible-mode answers `400 developer is not one of ['system','assistant','user','tool','function']`
     // (#5664, #8864). The native /v1/chat/completions passthrough folds only on an explicit record.
     foldDeveloperRoleToSystem: true,
+  },
+  {
+    // SubQ (Subquadratic) Savant, https://api.subq.ai/v1. Contract checked 2026-12-20:
+    // https://docs.subq.ai/using-the-api/models/ (subq-savant-1.4, alias subq-savant-latest,
+    // 4M-token shared context, text+image input, reasoning low/high/max with high default,
+    // minimal/medium/xhigh normalized to low/high/max, reasoning cannot be disabled),
+    // https://docs.subq.ai/endpoints/chat-completions-api/ (temperature fixed at 1; other
+    // temperature values return unsupported_value; top_p and penalties remain supported),
+    // https://docs.subq.ai/endpoints/responses-api/ (native OpenAI-compatible stateful wire),
+    // and https://docs.subq.ai/endpoints/models-api/ (Bearer-authenticated GET /v1/models).
+    // Responses is the default wire; modelAdapters can still select Chat for a caller that wants
+    // the stateless OpenAI-compatible route. Savant has no reasoning-summary or verbosity
+    // controls, and reasoning_effort "none" is rejected upstream, so the wire map turns none into
+    // low (the documented least-reasoning setting) and maps the OpenAI compatibility aliases.
+    // Saved custom providers named subq keep their own destination. The env reference derived
+    // from the id is ${SUBQ_API_KEY}.
+    id: "subq",
+    label: "SubQ (Subquadratic)",
+    adapter: "openai-responses",
+    baseUrl: "https://api.subq.ai/v1",
+    authKind: "key",
+    dashboardUrl: "https://console.subq.ai/api-keys",
+    liveModels: true,
+    preserveCustomDestination: true,
+    defaultModel: "subq-savant-1.4",
+    models: ["subq-savant-1.4", "subq-savant-latest"],
+    modelContextWindows: {
+      "subq-savant-1.4": 4_000_000,
+      "subq-savant-latest": 4_000_000,
+    },
+    modelInputModalities: {
+      "subq-savant-1.4": ["text", "image"],
+      "subq-savant-latest": ["text", "image"],
+    },
+    modelReasoningEfforts: {
+      "subq-savant-1.4": ["low", "high", "max"],
+      "subq-savant-latest": ["low", "high", "max"],
+    },
+    modelDefaultReasoningEfforts: {
+      "subq-savant-1.4": "high",
+      "subq-savant-latest": "high",
+    },
+    modelReasoningEffortMap: {
+      "subq-savant-1.4": { none: "low", minimal: "low", medium: "high", xhigh: "max" },
+      "subq-savant-latest": { none: "low", minimal: "low", medium: "high", xhigh: "max" },
+    },
+    modelSupportsReasoningSummaries: {
+      "subq-savant-1.4": false,
+      "subq-savant-latest": false,
+    },
+    supportsVerbosity: false,
+    modelSupportsVerbosity: {
+      "subq-savant-1.4": false,
+      "subq-savant-latest": false,
+    },
+    noTemperatureModels: ["subq-savant-1.4", "subq-savant-latest"],
+    promptCacheKey: true,
+    modelDiscovery: {
+      path: "models",
+      maxResponseBytes: 256 * 1024,
+      maxModels: 64,
+      // Snap is decision-only at POST /v1/systemone, not a chat/Responses model.
+      filter: {
+        noneOf: [{ path: ["id"], containsAny: ["subq-snap"], caseInsensitive: true }],
+      },
+    },
+    note: "SubQ (Subquadratic) Savant long-context models at https://api.subq.ai/v1. Savant reads up to 4M tokens, accepts text and images, always reasons, and offers low/high/max effort (default high). Create a key at https://console.subq.ai/api-keys. Live discovery omits decision-only subq-snap models; Snap is served only at POST /v1/systemone.",
   },
   // NEEDS_HUMAN 2026-07-10: kept for config compatibility, but this is a dashboard URL,
   // no /models endpoint is documented, and tools are silently ignored upstream per docs.parallel.ai.

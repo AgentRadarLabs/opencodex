@@ -21,7 +21,9 @@ import {
 } from "../usage/log";
 import { normalizeCostTokens } from "../usage/cost";
 import { computeEntryCost, type UsageSurface } from "../usage/summary";
-import { withRequestHistoryRead } from "./history/indexer";
+import { withRequestHistoryEntries } from "./history/indexer";
+import { historyNameReader, NAME_REF_SQL } from "./history/names";
+import { HISTORY_PAGE_ORDER, historyWhere, ROW_LOCATION_COLUMNS, type HistoryRowLocation } from "./history/query-sql";
 
 export const ANALYTICS_MAX_ROWS = 50_000;
 /** Default row cap for the management API (full cap remains available via `limit`). */
@@ -179,7 +181,23 @@ export interface RoutingAnalyticsResult {
   profileBreakdown: AnalyticsProfileRow[];
 }
 
+interface IndexedRow extends HistoryRowLocation {
+  provider_ref: number;
+  model_ref: number;
+  api_key_ref: number | null;
+  profile_ref: number | null;
+  profile_revision_ref: number | null;
+  status: number;
+  duration_ms: number;
+  first_output_ms: number | null;
+  close_reason_ref: number | null;
+  terminal_status_ref: number | null;
+  usage_status_ref: number | null;
+  attempt_count: number;
+}
+
 interface ScannedRow {
+  location: HistoryRowLocation;
   requestId: string;
   timestamp: number;
   provider: string;
@@ -194,8 +212,7 @@ interface ScannedRow {
   terminalStatus?: string | null;
   usageStatus: string;
   attemptCount: number;
-  fallback: number;
-  rowJson: string;
+  fallback: boolean;
 }
 
 interface Bucket extends AnalyticsBreakdownRow {
@@ -327,14 +344,6 @@ function classifyRow(row: ScannedRow): "success" | "failure" | "cancelled" {
   if (row.terminalStatus && row.terminalStatus !== "completed") return "failure";
   if (row.status >= 400) return "failure";
   return "success";
-}
-
-function parseEntry(rowJson: string): PersistedUsageEntry | null {
-  try {
-    return normalizePersistedUsageRow(JSON.parse(rowJson)) ?? null;
-  } catch {
-    return null;
-  }
 }
 
 /** Account of an attempt: the frozen Anthropic tag, else the persisted account label. */
@@ -521,53 +530,72 @@ export async function computeRoutingAnalytics(
     ANALYTICS_MAX_ROWS,
   );
 
-  const where: string[] = [];
-  const values: Array<string | number> = [];
-  const add = (clause: string, value: string | number) => {
-    where.push(clause);
-    values.push(value);
-  };
-  if (filters.provider !== undefined) add("provider = ?", filters.provider);
-  if (filters.model !== undefined) add("model = ?", filters.model);
-  if (filters.profileId !== undefined) add("profile_id = ?", filters.profileId);
-  if (filters.surface === "codex") where.push("surface IS NULL");
-  else if (filters.surface === "claude") where.push("surface IN ('claude', 'claude-desktop')");
-  else if (filters.surface === "grok") where.push("surface = 'grok'");
-  if (filters.from !== undefined) add("timestamp >= ?", filters.from);
-  if (filters.to !== undefined) add("timestamp <= ?", filters.to);
-  const whereSql = where.length > 0 ? ` WHERE ${where.join(" AND ")}` : "";
+  // AgentRadar: a surface filter names a client family, so it is not the exact-name match historyWhere makes.
+  const { surface, ...indexedFilters } = filters;
+  const { clauses, values } = historyWhere(indexedFilters);
+  if (surface === "codex") clauses.push("surface_ref IS NULL");
+  else if (surface === "claude") {
+    clauses.push(`surface_ref IN (${NAME_REF_SQL}, ${NAME_REF_SQL})`);
+    values.push("claude", "claude-desktop");
+  } else if (surface === "grok") {
+    clauses.push(`surface_ref = ${NAME_REF_SQL}`);
+    values.push("grok");
+  }
+  const whereSql = clauses.length > 0 ? ` WHERE ${clauses.join(" AND ")}` : "";
 
-  const rows = await withRequestHistoryRead(handle => handle.query(
-    `SELECT request_id AS requestId, timestamp, provider, model,
-            api_key_id AS apiKeyId, profile_id AS profileId,
-            profile_revision AS profileRevision, status,
-            duration_ms AS durationMs, first_output_ms AS firstOutputMs,
-            close_reason AS closeReason, terminal_status AS terminalStatus,
-            usage_status AS usageStatus, attempt_count AS attemptCount,
-            fallback, row_json AS rowJson
-     FROM requests${whereSql} ORDER BY timestamp DESC, request_id DESC LIMIT ?`,
-  ).all(...values, maxRows + 1) as ScannedRow[]);
-
-  const scanned = rows.slice(0, maxRows);
-  const historyTruncated = rows.length > maxRows;
-  const expanded: ExpandedRow[] = scanned.map(row => {
-    const entry = parseEntry(row.rowJson);
-    row.rowJson = "";
-    const attempts = physicalAttemptsFor(row, entry);
-    const hasDurableAttempts = entry?.attempts !== undefined;
-    const kind = classifyRow(row);
+  const { historyTruncated, scanned, expanded } = await withRequestHistoryEntries(handle => {
+    const nameOf = historyNameReader(handle);
+    const selected = handle.query<IndexedRow, Array<string | number>>(
+      `SELECT ${ROW_LOCATION_COLUMNS}, provider_ref, model_ref, api_key_ref, profile_ref, profile_revision_ref,
+              status, duration_ms, first_output_ms, close_reason_ref, terminal_status_ref,
+              usage_status_ref, attempt_count
+       FROM history_rows${whereSql} ${HISTORY_PAGE_ORDER} LIMIT ?`,
+    ).all(...values, maxRows + 1);
+    const historyTruncated = selected.length > maxRows;
+    const scanned = selected.slice(0, maxRows).map((row): ScannedRow => ({
+      location: row,
+      requestId: row.request_id,
+      timestamp: row.timestamp,
+      provider: nameOf(row.provider_ref) ?? "",
+      model: nameOf(row.model_ref) ?? "",
+      apiKeyId: nameOf(row.api_key_ref),
+      profileId: nameOf(row.profile_ref),
+      profileRevision: nameOf(row.profile_revision_ref),
+      status: row.status,
+      durationMs: row.duration_ms,
+      firstOutputMs: row.first_output_ms,
+      closeReason: nameOf(row.close_reason_ref),
+      terminalStatus: nameOf(row.terminal_status_ref),
+      usageStatus: nameOf(row.usage_status_ref) ?? "",
+      attemptCount: row.attempt_count,
+      fallback: row.attempt_count > 1,
+    }));
+    // AgentRadar: physical attempts are not indexed, so every scanned row is read from the ledger.
+    // Each entry is folded into its compact form at once; the raw row is not retained.
+    const expanded = new Array<ExpandedRow>(scanned.length);
+    const expand = (index: number, entry: PersistedUsageEntry | null): void => {
+      const row = scanned[index]!;
+      const attempts = physicalAttemptsFor(row, entry);
+      const hasDurableAttempts = entry?.attempts !== undefined;
+      const kind = classifyRow(row);
+      expanded[index] = {
+        row,
+        attempts,
+        fallback: hasDurableAttempts ? attempts.length > 1 : row.fallback,
+        attemptCount: hasDurableAttempts ? attempts.length : row.attemptCount,
+        comboFailover: entry?.comboTargetAdvanced === true,
+        ...(entry?.conversationId?.trim()
+          ? { conversationId: entry.conversationId.trim() }
+          : {}),
+        kind,
+        rowCostUsd: kind === "success" && entry ? successCostUsd(entry) : null,
+        cooldownTriggering: kind === "failure" && cooldownTriggering(entry, row.status),
+      };
+    };
     return {
-      row,
-      attempts,
-      fallback: hasDurableAttempts ? attempts.length > 1 : row.fallback === 1,
-      attemptCount: hasDurableAttempts ? attempts.length : row.attemptCount,
-      comboFailover: entry?.comboTargetAdvanced === true,
-      ...(entry?.conversationId?.trim()
-        ? { conversationId: entry.conversationId.trim() }
-        : {}),
-      kind,
-      rowCostUsd: kind === "success" && entry ? successCostUsd(entry) : null,
-      cooldownTriggering: kind === "failure" && cooldownTriggering(entry, row.status),
+      rows: scanned.map(row => row.location),
+      onEntry: (raw, index) => expand(index, normalizePersistedUsageRow(raw) ?? null),
+      finish: () => ({ historyTruncated, scanned, expanded }),
     };
   });
 

@@ -299,7 +299,7 @@ function quotaParts(quota: ProviderQuotaDto): string[] {
   // Same rule as the dashboard: a routed row with the same label wins over a display-only one.
   const routed = new Set((quota.customWindows ?? []).map(window => window.label));
   for (const window of quota.displayWindows ?? []) {
-    if (routed.has(window.label)) continue;
+    if (routed.has(window.label) || (window.label === "5h" && quota.fiveHourPercent !== undefined)) continue;
     const share = isWeeklyAllowancePercent(window.weeklyAllowancePercent) ? `up to ${window.weeklyAllowancePercent}% of weekly; ` : "";
     add(terminalSafeText(window.label), window.percent, window.resetAt, `${share}not in effect`);
   }
@@ -1260,7 +1260,7 @@ export async function cmdRoutes(args: string[], deps: AccountDeps): Promise<numb
     try {
       const info = statSync(file.value!);
       if (!info.isFile() || info.size > 64 * 1024) return usage("Error: route file must be a regular JSON file of at most 64 KiB");
-      routes = JSON.parse(readFileSync(file.value!, "utf8"));
+      routes = JSON.parse(readFileSync(file.value!, "utf8").replace(/^\uFEFF/, ""));
     } catch {
       return usage("Error: could not read a valid JSON route file");
     }
