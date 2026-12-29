@@ -391,9 +391,9 @@ export function requestLogDto(
   };
 }
 
-/** A provider never signed in, without a key, or with its key paused is not asked by choice, not by failure. */
+/** A provider never signed in, without a key, or with every account or its key paused is not asked by choice, not by failure. */
 function hasDiscoveryCredential(name: string, provider: OcxProviderConfig | undefined): boolean {
-  if (provider?.authMode === "oauth") return (getAccountSet(name)?.accounts.length ?? 0) > 0;
+  if (provider?.authMode === "oauth") return getAccountSet(name)?.accounts.some(account => account.paused !== true) ?? false;
   if (provider?.authMode === "key" && !provider.apiKey && !provider.apiKeyPool?.length) return false;
   return !isProviderApiKeyPaused(provider);
 }
