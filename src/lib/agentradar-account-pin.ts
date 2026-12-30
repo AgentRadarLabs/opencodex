@@ -80,9 +80,10 @@ export function agentRadarPinnedConfig<T extends OcxConfig>(config: T, pin: Agen
         anthropicInstance: undefined, xaiAccountId: pin.accountId } } : {}) };
 }
 
-/** Whether a pinned request's web search plan runs on the pinned account itself (Claude on Anthropic; Grok on xAI when switched on). */
+/** Whether a pinned request's web search plan runs on the pinned account itself (Claude on Anthropic; Grok on xAI when switched on;
+ * Kimi on the sign-in search row, the only way a Kimi pin gets the "key" backend: the other rows require an API key). */
 export function agentRadarPinSearchesOnItself(pin: AgentRadarAccountPin, backend: string): boolean {
-  return (pin.provider === "claude" && backend === "anthropic") || (pin.provider === "grok" && backend === "xai" && agentRadarGrokSearchOn());
+  return (pin.provider === "claude" && backend === "anthropic") || (pin.provider === "kimi" && backend === "key") || (pin.provider === "grok" && backend === "xai" && agentRadarGrokSearchOn());
 }
 
 /** Request-local attribution only, never serialized into ordinary request logs. */

@@ -181,7 +181,8 @@ function onTheStepsOwnKey(plan: SidecarPlan | undefined, provider: OcxProviderCo
   // OpenRouter adds its own web plugin to an ":online" model: a second search on the key, so that plan stays as it was.
   if (row === "openrouter" && modelId.endsWith(":online")) return unchanged;
   // A sign-in that cannot be used right now keeps today's request: a synthetic tool that comes and goes would change the cached prefix.
-  if (noHelper && (callerSignedIn || hasChatGptSignIn(config))) return undefined;
+  // A pinned step (only the Kimi sign-in row can match one) never uses a ChatGPT sign-in, so none holds its search back.
+  if (noHelper && !agentRadarPin(config) && (callerSignedIn || hasChatGptSignIn(config))) return undefined;
   // A typed server search already rides the step's own request to Anthropic; a synthetic tool would replace it and change the request.
   if (noHelper && row === "anthropic" && parsed._anthropicServerTools?.some(tool => String(tool.type).startsWith("web_search_"))) return undefined;
   const { forwardSidecar: _forward, anthropicSidecar: _anthropic, xaiSidecar: _xai, geminiSidecar: _gemini, keySearchSidecar: _key, xaiSearchOptions: _x,
