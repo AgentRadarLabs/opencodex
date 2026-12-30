@@ -4,6 +4,7 @@ import { planWebSearch } from "../../src/web-search";
 import { runKeyWebSearch } from "../../src/web-search/key-search-executor";
 import { parseRequest } from "../../src/responses/parser";
 import type { OcxConfig, OcxProviderConfig } from "../../src/types";
+import { AGENTRADAR_PINNED_HELPER_REFUSAL, agentRadarHelperRefusal } from "../../src/server/responses/request-sidecar-auth";
 import { agentRadarPinnedConfig } from "../../src/lib/agentradar-account-pin";
 import type { ResolvedOpenAiForwardSidecar } from "../../src/providers/openai-sidecar";
 
@@ -314,6 +315,20 @@ describe("the step's own request", () => {
     const pinned = agentRadarPinnedConfig(config(provider), { provider: "kimi", accountId: "A" });
     const own = planWebSearch(pinned, parsed(), false, provider, "k3", undefined, { providerName: "kimi", callerSignedIn: true });
     expect([own?.backend, own?.ownKeyRow, own?.fallback]).toEqual(["key", "kimiSignIn", undefined]);
+  });
+
+  test("the refusal texts name Kimi only while its sign-in search is on, and change nothing else", () => {
+    for (const pick of [false, true]) {
+      const pinned = { provider: "kimi" as const, accountId: "A", ...(pick ? { pick } : {}) };
+      setEnv({ OPENCODEX_AGENTRADAR: "1" });
+      const off = agentRadarHelperRefusal(pinned);
+      if (!pick) expect(off).toBe(AGENTRADAR_PINNED_HELPER_REFUSAL);
+      expect(off).not.toContain("or Kimi");
+      setEnv({ OPENCODEX_AGENTRADAR: "1", OPENCODEX_AGENTRADAR_KIMI_SIGNIN_SEARCH: "1" });
+      const on = agentRadarHelperRefusal(pinned);
+      expect(on).toContain(pick ? "runs on a Claude or ChatGPT or Kimi account." : "when the pin is a Claude or Kimi account;");
+      expect(on.replace(" or Kimi", "")).toBe(off);
+    }
   });
 
   test("the bytes sent to the step's provider are identical with the switches on and off", async () => {

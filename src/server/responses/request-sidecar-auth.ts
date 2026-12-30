@@ -19,7 +19,7 @@ import {
   requiresVisionPreprocessing,
   stripImagesInPlace,
 } from "../../vision";
-import { agentRadarKeySearch } from "../../lib/agentradar-native-search";
+import { AGENTRADAR_KEY_SEARCH, agentRadarKeySearch } from "../../lib/agentradar-native-search";
 import { shouldResolveOpenAiWebSearchSidecar } from "../../web-search";
 import { shouldResolveOpenAiPassthroughWebSearchBridge } from "../../web-search/passthrough-bridge";
 import {
@@ -49,8 +49,10 @@ const PICKED_AI_LABEL: Record<AgentRadarAccountPin["provider"], string> = { clau
 /** AGE-7734: the same refusal for an account the server picked from the company's AI order says so, since that
  * teammate has no pin to remove; a teammate's own pin keeps AGENTRADAR_PINNED_HELPER_REFUSAL word for word. */
 export function agentRadarHelperRefusal(pin: AgentRadarAccountPin): string {
-  if (pin.pick !== true) return AGENTRADAR_PINNED_HELPER_REFUSAL;
-  return `AgentRadar cannot use helper models on this step: your company's AI order runs this request on one ${PICKED_AI_LABEL[pin.provider]} account, and this request needs a helper model (web search, reading or making an image or video, or the advisor) that would run on another account, so it was not sent to the model. A web search works when the step runs on a Claude or ChatGPT account. Now: for a web search, open the page in your own browser or ask the human who manages your company's AI order to put a Claude or ChatGPT account first; for anything else, ask a teammate whose step runs on a Claude account to do this step for you.`;
+  // AGE-9400: both texts name Kimi only while its sign-in search is switched on.
+  const kimi = process.env[AGENTRADAR_KEY_SEARCH.kimiSignIn.switch] === "1" ? " or Kimi" : "";
+  if (pin.pick !== true) return AGENTRADAR_PINNED_HELPER_REFUSAL.replace("when the pin is a Claude account", `when the pin is a Claude${kimi} account`);
+  return `AgentRadar cannot use helper models on this step: your company's AI order runs this request on one ${PICKED_AI_LABEL[pin.provider]} account, and this request needs a helper model (web search, reading or making an image or video, or the advisor) that would run on another account, so it was not sent to the model. A web search works when the step runs on a Claude or ChatGPT${kimi} account. Now: for a web search, open the page in your own browser or ask the human who manages your company's AI order to put a Claude or ChatGPT account first; for anything else, ask a teammate whose step runs on a Claude account to do this step for you.`;
 }
 
 type SidecarRequestContext = Pick<ResponsesRequestContext, "options" | "config" | "req">;
