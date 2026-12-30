@@ -116,7 +116,7 @@ function getDeviceId(): string {
   return id;
 }
 
-function getKimiCommonHeaders(): Record<string, string> {
+export function getKimiCommonHeaders(): Record<string, string> {
   return {
     "User-Agent": `KimiCLI/${KIMI_CLI_VERSION}`,
     "X-Msh-Platform": "kimi_code_cli",

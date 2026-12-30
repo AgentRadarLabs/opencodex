@@ -960,7 +960,11 @@ export async function executeResponsesSidecars(
       anthropicSidecar: wsPlan.anthropicSidecar,
       xaiSidecar: wsPlan.xaiSidecar,
       geminiSidecar: wsPlan.geminiSidecar,
-      keySearchSidecar: wsPlan.keySearchSidecar,
+      // A sign-in search reads the route when it runs: a 429 or token replay mid-turn replaces route.provider, and the
+      // search stays with whichever account is serving the step then.
+      keySearchSidecar: wsPlan.ownKeyRow === "kimiSignIn" && wsPlan.keySearchSidecar
+        ? { providerName: wsPlan.keySearchSidecar.providerName, get provider() { return route.provider; } }
+        : wsPlan.keySearchSidecar,
       ownKeyRow: wsPlan.ownKeyRow,
       fallback: wsPlan.fallback,
       xaiSearchOptions: wsPlan.xaiSearchOptions,

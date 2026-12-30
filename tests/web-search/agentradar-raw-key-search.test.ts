@@ -4,6 +4,7 @@ import { planWebSearch } from "../../src/web-search";
 import { runKeyWebSearch } from "../../src/web-search/key-search-executor";
 import { parseRequest } from "../../src/responses/parser";
 import type { OcxConfig, OcxProviderConfig } from "../../src/types";
+import { agentRadarPinnedConfig } from "../../src/lib/agentradar-account-pin";
 import type { ResolvedOpenAiForwardSidecar } from "../../src/providers/openai-sidecar";
 
 // AGE-8746 part 2: raw-search rows and OpenRouter. Answers come from tests/fixtures/external/<provider>/ (vendor pages named in each README).
@@ -56,7 +57,7 @@ describe("the raw key search rows", () => {
       // Plain http or a port never matches a raw or OpenRouter row.
       keyed("http://api.deepseek.com"), keyed("https://api.deepseek.com:8443"), keyed("http://openrouter.ai/api/v1"), keyed("https://openrouter.ai:8443/api/v1"),
       keyed("https://open.bigmodel.cn/api/coding/paas/v4"), keyed("https://open.bigmodel.cn/api/v1"), keyed("https://openrouter.ai/other"),
-      { ...providers.deepseek, adapter: "openai-responses" as const }, { ...providers.kimiCode, authMode: "oauth" as const },
+      { ...providers.deepseek, adapter: "openai-responses" as const }, { ...providers.deepseek, authMode: "oauth" as const },
       { ...providers.deepseek, apiKeyPool: [{ id: "k1", key: KEY }, { id: "k2", key: "second" }] },
       { ...providers.openrouter, apiKeyPool: [{ id: "k1", key: KEY }, { id: "k2", key: "second", disabled: true }] },
     ]) expect(agentRadarKeySearch(provider)).toBeUndefined();
@@ -287,6 +288,32 @@ describe("the step's own request", () => {
     const plan = planWebSearch(config(provider), parsed(), false, provider, "vendor/step-model:online", chatGptHelper, { providerName: "p" });
     expect([plan?.backend, plan?.forwardSidecar, plan?.keySearchSidecar, plan?.settings.model]).toEqual(["openai", chatGptHelper, undefined, "gpt-mini"]);
     expect(planWebSearch(config(provider), parsed(), false, provider, "vendor/step-model", chatGptHelper, { providerName: "p" })?.backend).toBe("key");
+  });
+
+  test("the Kimi sign-in row has its own switch and matches only the subscription's own address on the chat wire", () => {
+    const signedIn: OcxProviderConfig = { ...providers.kimiCode, authMode: "oauth" };
+    setEnv({ OPENCODEX_AGENTRADAR: "1", OPENCODEX_AGENTRADAR_KIMI_CODE_KEY_SEARCH: "1" });
+    expect(agentRadarKeySearch(signedIn)).toBeUndefined();
+    setEnv({ OPENCODEX_AGENTRADAR: "1", OPENCODEX_AGENTRADAR_KIMI_SIGNIN_SEARCH: "1" });
+    expect([agentRadarKeySearch(signedIn), agentRadarKeySearch(providers.kimiCode)]).toEqual(["kimiSignIn", undefined]);
+    for (const provider of [{ ...signedIn, baseUrl: "https://api.kimi.com.evil.example/coding/v1" }, { ...signedIn, baseUrl: "http://api.kimi.com/coding/v1" },
+      { ...signedIn, adapter: "openai-responses" as const }, { ...signedIn, apiKey: undefined }, { ...signedIn, disabled: true }]) {
+      expect(agentRadarKeySearch(provider)).toBeUndefined();
+    }
+  });
+
+  test("a Kimi sign-in step plans on its own token, keeps the replaced plan as fallback and adds a search only with no ChatGPT sign-in", () => {
+    setEnv(allOn);
+    const provider: OcxProviderConfig = { ...providers.kimiCode, authMode: "oauth" };
+    const plan = planWebSearch(config(provider), parsed(), false, provider, "k3", chatGptHelper, { providerName: "kimi" });
+    expect([plan?.backend, plan?.ownKeyRow, plan?.keySearchSidecar?.provider, plan?.fallback?.forwardSidecar]).toEqual(["key", "kimiSignIn", provider, chatGptHelper]);
+    const alone = planWebSearch(config(provider), parsed(), false, provider, "k3", undefined, { providerName: "kimi" });
+    expect([alone?.ownKeyRow, alone?.fallback]).toEqual(["kimiSignIn", undefined]);
+    expect(planWebSearch(config(provider), parsed(), false, provider, "k3", undefined, { providerName: "kimi", callerSignedIn: true })).toBeUndefined();
+    // A pinned step searches on its own account whatever sign-in the caller brought, with no fallback.
+    const pinned = agentRadarPinnedConfig(config(provider), { provider: "kimi", accountId: "A" });
+    const own = planWebSearch(pinned, parsed(), false, provider, "k3", undefined, { providerName: "kimi", callerSignedIn: true });
+    expect([own?.backend, own?.ownKeyRow, own?.fallback]).toEqual(["key", "kimiSignIn", undefined]);
   });
 
   test("the bytes sent to the step's provider are identical with the switches on and off", async () => {

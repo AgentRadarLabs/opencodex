@@ -1,6 +1,6 @@
 import { runOutsideTurnReplay } from "../lib/turn-replay-gate";
 /**
- * AGE-8746: ONE web search on the API key that serves the step, for the raw-search rows of AGENTRADAR_KEY_SEARCH
+ * AGE-8746: ONE web search on the API key (or Kimi sign-in token) that serves the step, for the raw-search rows of AGENTRADAR_KEY_SEARCH
  * (src/lib/agentradar-native-search.ts), OpenRouter's web plugin, Mistral's Conversations web_search and Qwen's Responses web_search. Modelled on exa-executor.ts: one separate request, a
  * bounded read, a timeout, text plus sources, the key never logged. It is a single plain request: no retry, no other key or account,
  * and nothing here marks a key unhealthy, so a refused search never changes how the step's own calls are served.
@@ -10,6 +10,7 @@ import { cancelBodyOnAbort, signalWithTimeout } from "../lib/abort";
 import { readBoundedResponseBytes } from "../lib/bounded-body";
 import { sidecarEnter } from "../lib/sidecar-tracker";
 import { redactSecretString } from "../lib/redact";
+import { getKimiCommonHeaders } from "../oauth/kimi";
 import { agentRadarKeySearch, type AgentRadarKeySearch } from "../lib/agentradar-native-search";
 import { resolveProviderApiKey } from "../providers/api-key-resolve";
 import type { OcxProviderConfig } from "../types";
@@ -164,9 +165,12 @@ function requestFor(row: AgentRadarKeySearch, query: string, settings: SidecarSe
     case "deepseek":
     case "moonshot":
     case "kimiCode":
+    case "kimiSignIn":
     case "zhipu": {
-      const raw = RAW_ROWS[row];
-      return { label: raw.label, path: raw.path, map: payload => mapRawSearchResponse(row, payload), body: raw.body(query, settings.timeoutMs) };
+      // The sign-in row is the kimiCode endpoint with another credential.
+      const shape = row === "kimiSignIn" ? "kimiCode" : row;
+      const raw = RAW_ROWS[shape];
+      return { label: raw.label, path: raw.path, map: payload => mapRawSearchResponse(shape, payload), body: raw.body(query, settings.timeoutMs) };
     }
     default: {
       const unreachable: never = row;
@@ -200,7 +204,8 @@ async function runKeySearchInHelperScope(
   try {
     const res = await fetch(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+      // The Kimi client headers go with a sign-in token, as on the sign-in's own token calls.
+      headers: { ...(row === "kimiSignIn" ? getKimiCommonHeaders() : {}), "Content-Type": "application/json", Authorization: `Bearer ${key}` },
       body: JSON.stringify(body),
       signal: linkedSignal.signal,
       redirect: "manual",

@@ -19,6 +19,7 @@ import {
   requiresVisionPreprocessing,
   stripImagesInPlace,
 } from "../../vision";
+import { agentRadarKeySearch } from "../../lib/agentradar-native-search";
 import { shouldResolveOpenAiWebSearchSidecar } from "../../web-search";
 import { shouldResolveOpenAiPassthroughWebSearchBridge } from "../../web-search/passthrough-bridge";
 import {
@@ -207,7 +208,9 @@ export async function prepareResponsesSidecarAuth(
   // credential for them too. The passthrough bridge stays fetch-only.
   // A prefix-preserving summary resolves the helper like the ordinary turn, only to decide whether
   // the synthetic web_search is declared; it never searches (#7307).
-  const needsOpenAiSearch = (!routedCompaction || preserveCompactionPrefix)
+  // AGE-9400: a pinned Kimi step with the sign-in search on searches on its own account, so no ChatGPT helper is resolved for it.
+  const searchesOnKimiPin = options.agentRadarAccount?.provider === "kimi" && agentRadarKeySearch(route.provider) === "kimiSignIn";
+  const needsOpenAiSearch = !searchesOnKimiPin && (!routedCompaction || preserveCompactionPrefix)
     && (transportState.adapter.runTurn
       ? shouldResolveOpenAiWebSearchSidecar(config, parsed, isPassthrough)
       : (shouldResolveOpenAiWebSearchSidecar(config, parsed, isPassthrough)
