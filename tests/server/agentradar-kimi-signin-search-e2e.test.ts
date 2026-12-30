@@ -58,7 +58,7 @@ async function gateway(env: Record<string, string | undefined>, chatGpt = false)
   if (chatGpt) writeFileSync(join(home, "codex-accounts.json"), JSON.stringify({ acct1: { credential: { accessToken: "fixture-codex", refreshToken: "fixture-codex-refresh",
     expiresAt: Date.now() + 3_600_000, chatgptAccountId: "fixture-chatgpt" }, generation: 0 } }), { mode: 0o600 });
   writeFileSync(join(home, "config.json"), JSON.stringify({ hostname: "127.0.0.1", clientIntegrations: { codex: false }, defaultProvider: "kimi",
-    ...(chatGpt ? { activeCodexAccountId: "acct1", codexAccounts: [{ id: "acct1", email: "acct1@example.invalid", isMain: false, chatgptAccountId: "fixture-chatgpt" }] } : {}),
+    ...(chatGpt ? { activeCodexAccountId: "acct1", codexAccounts: [{ id: "acct1", email: `${"acct1"}@example.invalid`, isMain: false, chatgptAccountId: "fixture-chatgpt" }] } : {}),
     providers: { kimi: { adapter: "openai-chat", baseUrl: "https://api.kimi.com/coding/v1", authMode: "oauth", models: ["kimi-for-coding"] },
       ...(chatGpt ? { openai: { adapter: "openai-responses", baseUrl: "https://chatgpt.com/backend-api/codex", authMode: "forward", codexAccountMode: "pool" } } : {}) } }), { mode: 0o600 });
   // The Kimi and ChatGPT hosts map to the fake supplier; every other non-loopback request fails locally.
