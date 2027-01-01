@@ -6,7 +6,7 @@ import { sanitizeLogMetadataString } from "./redact";
  * One structured log line per finished model call, so an operator can work out, per calling key,
  * the share of calls and tokens on each model from the process log alone.
  *
- * The line carries only the HTTP status, the provider and model ids, three token counts, an 8-hex
+ * The line carries only the HTTP status, the provider and model ids, three token counts (plus the two cache-write counts when the provider split them), an 8-hex
  * hash of the gateway API key's record id, the duration, the time to first token, an 8-hex keyed tag of
  * the serving account's label, three 0/1 flags (a 429 was seen, a retry happened, the request
  * moved to another account or combo target) and the request log id the answer already carries
@@ -31,6 +31,9 @@ export interface UsageLogInput {
     outputTokens?: number;
     cachedInputTokens?: number;
     cacheReadInputTokens?: number;
+    cacheCreationInputTokens?: number;
+    /** The one-hour part of the cache write; present only when the provider gave the split by time to live. */
+    cacheCreation1hInputTokens?: number;
   };
   /** The configured key's record id (never the secret key value). Absent for environment or loopback admission. */
   apiKeyId?: string;
@@ -111,6 +114,13 @@ export function usageLogFlags(input: UsageLogInput): { r429: 0 | 1; retry: 0 | 1
   };
 }
 
+/** ` cwshort=` (5 minutes) and ` cwlong=` (1 hour) of the cache write, only when the provider gave the split; else nothing. */
+function cacheWriteFields(usage: UsageLogInput["usage"]): string {
+  const write = usage?.cacheCreationInputTokens, long = usage?.cacheCreation1hInputTokens;
+  if (write === undefined || long === undefined) return "";
+  return ` cwshort=${count(write - long)} cwlong=${count(long)}`;
+}
+
 /** The line, without writing it. */
 export function usageLogLine(input: UsageLogInput): string {
   const { usage } = input;
@@ -121,7 +131,7 @@ export function usageLogLine(input: UsageLogInput): string {
     + ` cached=${count(usage?.cacheReadInputTokens ?? usage?.cachedInputTokens)}`
     + ` key=${hashedKeyId(input.apiKeyId)} ms=${count(input.durationMs)}`
     + ` ttft=${count(input.firstOutputMs)} acct=${hashedAccount(input)} r429=${r429} retry=${retry} fallover=${fallover}`
-    + ` req=${idField(input.requestId)}`;
+    + ` req=${idField(input.requestId)}` + cacheWriteFields(usage);
 }
 
 /** Write the one line, on an AgentRadar gateway only. Never throws: logging must not fail a request. */
