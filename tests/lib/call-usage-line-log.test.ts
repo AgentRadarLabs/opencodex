@@ -55,6 +55,12 @@ describe("usage line", () => {
     expect(hashedKeyId(KEY_ID)).not.toBe(hashedKeyId("key-record-2"));
   });
 
+  test("the cache write's 5-minute and 1-hour parts follow req= only when the provider gave the split", () => {
+    const usage = { inputTokens: 1500, outputTokens: 1, cacheReadInputTokens: 300, cacheCreationInputTokens: 1200 };
+    expect(usageLogLine({ status: 200, usage: { ...usage, cacheCreation1hInputTokens: 200 }, requestId: "ocx-1" })).toEndWith(' req="ocx-1" cwshort=1000 cwlong=200');
+    expect(usageLogLine({ status: 200, usage, requestId: "ocx-1" })).toEndWith(' req="ocx-1"');
+  });
+
   test("missing counts, key and duration log as a dash", () => {
     logUsageLine({ status: 502 });
     expect(usageLines()).toEqual(['[usage] status=502 provider="-" model="-" in=- out=- cached=- key=- ms=- ttft=- acct=- r429=0 retry=0 fallover=0 req="-"']);
