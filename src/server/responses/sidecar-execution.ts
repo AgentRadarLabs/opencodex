@@ -2,7 +2,7 @@ import { carryProxyError, isProxyError } from "../../lib/client-error-body";
 import { expandInferenceSearchSendBudget } from "../inference/context";
 import { clientFacingModelText } from "../../lib/error-destination";
 import { createAnthropicThinkingRecovery } from "./anthropic-thinking-recovery";
-import { anthropicRefusalCredentialChanged, rotateAnthropicAccountOnResponseForInstance } from "../../oauth/anthropic-account-refusal";
+import { anthropicRefusalCredentialChanged, countsAsAccountMove, rotateAnthropicAccountOnResponseForInstance } from "../../oauth/anthropic-account-refusal";
 import { classifyAnthropic429, hasExplicitAnthropicWindowRejection } from "../../oauth/anthropic-rate-limit-policy";
 import type { ResponsesRequestContext } from "./core-options";
 import type { PreparedResponsesRequest } from "./request-prepare";
@@ -597,13 +597,14 @@ export async function executeResponsesSidecars(
           false,
           undefined,
           preserveSessionAffinity,
+          !countsAsAccountMove(transportState.anthropicPoolAccountId, nextAccountId),
         );
         if (!admitted) throw new Error("OAuth selection changed during recovery");
         recoveryKind = originalResponse && !anthropicRefusalCredentialChanged(originalResponse, admitted) ? "rate-limit-429"
           : originalResponse?.status === 401 ? "oauth-401"
           : originalResponse?.status === 403 ? "oauth-account-403" : "anthropic-oauth-429";
+        if (countsAsAccountMove(transportState.anthropicPoolAccountId, admitted.accountId)) transportState.anthropicPoolFailovers += 1;
         transportState.anthropicPoolAccountId = admitted.accountId;
-        transportState.anthropicPoolFailovers += 1;
         route.provider = { ...route.provider, apiKey: admitted.accessToken };
         stampAnthropicAccountForLog(logCtx, anthropicInstance, admitted.accountId, config);
       } catch {

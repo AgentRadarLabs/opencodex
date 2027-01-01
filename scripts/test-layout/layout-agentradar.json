@@ -26,6 +26,8 @@
   "terminal-guard-agentradar-rotation.test.ts": "server",
   "web-search-overflow-usage.test.ts": "web-search",
   "anthropic-agentradar-429.test.ts": "adapters/anthropic",
+  "anthropic-agentradar-short-pause-policy.test.ts": "adapters/anthropic",
+  "messages-native-agentradar-short-pause.test.ts": "claude-integration",
   "server-combo-local-pacing-cooldown.test.ts": "server",
   "image-bridge-runturn-pacing.test.ts": "server",
   "agentradar-hosted-fidelity.test.ts": "claude-integration",
