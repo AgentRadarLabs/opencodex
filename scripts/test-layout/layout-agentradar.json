@@ -36,5 +36,6 @@
   "usage-anthropic-account-label.test.ts": "usage",
   "server-combo-failover-advance.test.ts": "server",
   "agentradar-count-tokens.test.ts": "claude-integration",
-  "combo-pool-cooldown-blast-radius.test.ts": "codex-integration"
+  "combo-pool-cooldown-blast-radius.test.ts": "codex-integration",
+  "messages-native-agentradar-size-once.test.ts": "claude-integration"
 }

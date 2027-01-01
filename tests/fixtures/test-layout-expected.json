@@ -1,6 +1,6 @@
 {
   "opencode-interrupted-stream.test.ts": "clients",
-  "anthropic-account-priority.test.ts": "adapters/anthropic", "anthropic-agentradar-model-gone.test.ts": "adapters/anthropic", "codex-model-gone-no-account-move.test.ts": "codex-integration",
+  "anthropic-account-priority.test.ts": "adapters/anthropic", "anthropic-agentradar-model-gone.test.ts": "adapters/anthropic", "codex-model-gone-no-account-move.test.ts": "codex-integration", "messages-native-agentradar-size-once.test.ts": "claude-integration",
   "cli-anthropic-account-priority.test.ts": "cli",
   "link-codex-routing.test.ts": "clients",
   "link-override-routes.test.ts": "server",
