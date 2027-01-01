@@ -409,6 +409,7 @@ async function handleClaudeMessagesWithBudget(
   let anthropicHostedAdvisorSelection: HostedAdvisorSelection | undefined;
   let translatedToolSource: Rec | undefined;
   let internalBody: Rec;
+  let translatedBodyBytes = 0;
   let cacheKeySource: ClaudeCacheKeySource = null;
   let nativeReasoningReplay: ReadonlyMap<string, string> | undefined;
   const nativeReasoningMint: { owner?: NativeReasoningOwner } = {};
@@ -700,6 +701,7 @@ async function handleClaudeMessagesWithBudget(
     if (fastRow) internalBody.service_tier = "priority";
     const internalBodyBytes = jsonUtf8Bytes(internalBody);
     transferNativeReplayToBody(translatorBudget, internalBodyBytes, translation.nativeReplayChargedBytes);
+    translatedBodyBytes = internalBodyBytes;
     if (directPlan) directSettingsBodyBytes = internalBodyBytes;
     cacheKeySource = translation.cacheKeySource;
     nativeReasoningReplay = translation.nativeReasoningReplay;
@@ -771,7 +773,8 @@ async function handleClaudeMessagesWithBudget(
       internalBody = translation.body;
       if (fastRow) internalBody.service_tier = "priority";
       internalBody.stream = true;
-      transferNativeReplayToBody(translatorBudget, jsonUtf8Bytes(internalBody), translation.nativeReplayChargedBytes);
+      translatedBodyBytes = jsonUtf8Bytes(internalBody);
+      transferNativeReplayToBody(translatorBudget, translatedBodyBytes, translation.nativeReplayChargedBytes);
       cacheKeySource = translation.cacheKeySource;
       nativeReasoningReplay = translation.nativeReasoningReplay;
       return undefined;
@@ -1042,6 +1045,11 @@ async function handleClaudeMessagesWithBudget(
       if (!isTranslatorBudgetExceededError(err)) throw err;
       if (logIds) addFinalRequestLog(logIds.requestId, logIds.start, logCtx, 413, { closeReason: "non_stream" });
       return anthropicErrorResponse(413, "request translation buffer exceeded the safe limit", "request_too_large", "translation_buffer_limit");
+    }
+    // AGE-10110: the native lane sends the caller's own body, so the translated copy no longer counts against the 32 MiB of this turn
+    // (a call over about 17 MB was refused, though Anthropic takes up to 32 MB).
+    if (process.env.OPENCODEX_AGENTRADAR === "1" && process.env.OPENCODEX_AGENTRADAR_NATIVE_SIZE_ONCE === "1") {
+      translatorBudget.releaseRetained(translatedBodyBytes, { kind: "request_copies" });
     }
     const { handleNativeMessages } = await import("./messages-native");
     return await handleNativeMessages({
