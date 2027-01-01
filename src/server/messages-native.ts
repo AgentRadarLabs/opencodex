@@ -31,14 +31,14 @@ import { oauthMaxAccountsPerRequest } from "../oauth/generic-account-failover";
  * Loaded lazily by `claude-messages.ts` only when the switch is on and a route is eligible.
  */
 import { resolveAnthropicModelRouteForInstance } from "../oauth/anthropic-model-routes";
-import { anthropicRefusalCredentialChanged, bindAnthropicRefusalCredentialForSend, rotateAnthropicAccountOnResponseForInstance } from "../oauth/anthropic-account-refusal";
+import { anthropicRefusalCredentialChanged, bindAnthropicRefusalCredentialForSend, countsAsAccountMove, rotateAnthropicAccountOnResponseForInstance } from "../oauth/anthropic-account-refusal";
 import { anthropicProvenWindowFailoverLimit, classifyAnthropic429, hasExplicitAnthropicWindowRejection } from "../oauth/anthropic-rate-limit-policy";
 import { captureAnthropicPhysicalSendOwnership, anthropicPhysicalSendOwnershipIsCurrent,
   type AnthropicPhysicalSendOwnership } from "../oauth/anthropic-send-ownership";
 import { anthropicModelQuotaFor } from "../oauth/anthropic-model-quota";
 import { captureConfigGeneration } from "../lib/state-store-sweeper";
 import { recordAnthropicAccountQuotaFromHeadersForInstance } from "../providers/quota";
-import { credentialGeneration, getAccountCredentialWithStatus } from "../oauth/store";
+import { captureOAuthAccountSelection, credentialGeneration, getAccountCredentialWithStatus } from "../oauth/store";
 import { ANTHROPIC_POOL_MAX_FAILOVERS_PER_REQUEST } from "../oauth/anthropic-routing";
 import { enforceAnthropicImageLimits } from "../adapters/anthropic-image-guard";
 import { normalizeAnthropicImages } from "../adapters/anthropic-image-normalize";
@@ -1229,14 +1229,19 @@ async function runNativeMessagesAttempt(options: NativeMessagesExecution, attemp
       const preserveSessionAffinity = response.status === 429
         && classifyAnthropic429(response.headers) === "request-scoped-unknown";
       discard(response);
+      // AGE-10110: other chats may have moved the shared selection during the short pause; one more try stays on its account all the same,
+      // unless somebody chose an account by hand.
+      const sameAccountTry = !countsAsAccountMove(sendingBinding.snapshot.accountId, nextAccountId)
+        && sendingBinding.manualSelectionGeneration === anthropicRoutingFor(sendingBinding.instance).captureAnthropicManualSelectionGeneration();
       oauthBinding = await resolveNativeOAuthBindingForInstance(nativeInstance!, config, { routeTarget,
         sessionKey: options.sessionKey, model: route.modelId, candidateAccountId: nextAccountId,
-        expectedRecoverySelection, expectedRecoveryRouteDecision: sendingBinding.routeDecision,
+        expectedRecoverySelection: sameAccountTry ? captureOAuthAccountSelection(sendingBinding.instance) : expectedRecoverySelection,
+        expectedRecoveryRouteDecision: sendingBinding.routeDecision,
         preserveSessionAffinity,
       });
       const changed = anthropicRefusalCredentialChanged(response, oauthBinding.snapshot);
       if (changed) sealCredentialRefusal(logCtx, response.status, recovery);
-      oauthFailovers++;
+      if (countsAsAccountMove(sendingBinding.snapshot.accountId, oauthBinding.snapshot.accountId)) oauthFailovers++;
       rebuildFor(oauthProvider(oauthBinding));
       stampAnthropicAccountForLog(logCtx, route.providerName, oauthBinding.snapshot.accountId, config);
       response = await send(changed ? recovery : "rate-limit-429");

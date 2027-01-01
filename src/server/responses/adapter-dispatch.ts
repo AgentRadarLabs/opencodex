@@ -16,7 +16,7 @@ import { deferPhysicalSendReporter } from "./deferred-send-reporter";
 import { usesApiKeyAccount } from "../../providers/label";
 import { spendLedgerStorageErrorResponse } from "./spend-storage-error";
 import { classifyAnthropic429, hasExplicitAnthropicWindowRejection } from "../../oauth/anthropic-rate-limit-policy";
-import { anthropicRefusalCredentialChanged, rotateAnthropicAccountOnResponseForInstance } from "../../oauth/anthropic-account-refusal";
+import { anthropicRefusalCredentialChanged, countsAsAccountMove, rotateAnthropicAccountOnResponseForInstance } from "../../oauth/anthropic-account-refusal";
 import { authorizeResendForRecovery } from "../../lib/request-resend-gate";
 import { ambiguousResendAllowanceFor, selfContainedResponsesBody } from "./reset-replay";
 import { transientSendCapFor, type ResponsesSendBudget } from "./request-send-budget";
@@ -1388,11 +1388,12 @@ export async function prepareAdapterExchange(
             false,
             undefined,
             preserveSessionAffinity,
+            !countsAsAccountMove(transportState.anthropicPoolAccountId, nextAccountId),
           );
           if (!admitted) throw new Error("OAuth selection changed during recovery");
           try { void upstreamResponse.body?.cancel().catch(() => {}); } catch { /* already consumed/closed */ }
+          if (countsAsAccountMove(transportState.anthropicPoolAccountId, admitted.accountId)) transportState.anthropicPoolFailovers += 1;
           transportState.anthropicPoolAccountId = admitted.accountId;
-          transportState.anthropicPoolFailovers += 1;
           route.provider = { ...route.provider, apiKey: admitted.accessToken };
           invalidateSameTargetRequest();
           stampAnthropicAccountForLog(logCtx, anthropicInstance, admitted.accountId, config);

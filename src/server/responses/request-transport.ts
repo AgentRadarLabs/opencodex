@@ -317,6 +317,8 @@ export async function prepareResponsesTransport(
     proactive = false,
     anthropicReason?: AnthropicAccountSelectionReason,
     preserveSessionAffinity = false,
+    /** AGE-10110: one more try on the same account after a short pause; other chats' moves during the pause do not count. */
+    sameAccountTry = false,
   ): Promise<OAuthAccessSnapshot | null> => {
     if (pin) {
       requireAnthropicAdmission();
@@ -335,6 +337,7 @@ export async function prepareResponsesTransport(
       servingOAuthSnapshot = candidate;
       return candidate;
     }
+    if (sameAccountTry) oauthSelection = captureOAuthAccountSelection(route.providerName) ?? oauthSelection;
     const maxSelectionAttempts = 3;
     for (let attempt = 0; attempt < maxSelectionAttempts; attempt++) {
       requireAnthropicAdmission();

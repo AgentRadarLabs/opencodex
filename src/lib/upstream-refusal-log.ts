@@ -306,7 +306,7 @@ function resetInSeconds(value: string | null, now: number): string {
 export function logAnthropic429Kind(
   kind: string,
   headers: { get(name: string): string | null },
-  context: { model?: string; replayBlocked?: boolean },
+  context: { model?: string; replayBlocked?: boolean; waitMs?: number; again?: boolean },
   now = Date.now(),
 ): void {
   if (!enabled()) return;
@@ -318,6 +318,8 @@ export function logAnthropic429Kind(
     + ` w7d_oi=${anthropicRateStatus(headers.get("anthropic-ratelimit-unified-7d_oi-status"))}`
     + ` retryAfterS=${retryAfterSeconds(headers.get("retry-after"), now)}`
     + ` resetInS=${resetInSeconds(headers.get("anthropic-ratelimit-unified-reset"), now)}`
-    + (context.replayBlocked ? " replayBlocked=1" : ""),
+    + (context.replayBlocked ? " replayBlocked=1" : "")
+    // AGE-10110: this call waits and tries its account once more; `again` marks the refusal after that wait.
+    + (context.waitMs === undefined ? "" : ` waitS=${Math.ceil(context.waitMs / 1000)}`) + (context.again ? " again=1" : ""),
   );
 }

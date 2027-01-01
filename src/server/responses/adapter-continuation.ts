@@ -7,7 +7,7 @@ import { hostedAdvisorCredentials } from "../../adapters/anthropic/advisor-tool"
 import { deferPhysicalSendReporter } from "./deferred-send-reporter";
 import { responsesSpendTarget } from "./request-spend-target";
 import { adapterResponseSpendObserver, bindAdapterResponseSpend } from "./request-spend";
-import { anthropicRefusalCredentialChanged, rotateAnthropicAccountOnResponseForInstance } from "../../oauth/anthropic-account-refusal";
+import { anthropicRefusalCredentialChanged, countsAsAccountMove, rotateAnthropicAccountOnResponseForInstance } from "../../oauth/anthropic-account-refusal";
 import { classifyAnthropic429, hasExplicitAnthropicWindowRejection } from "../../oauth/anthropic-rate-limit-policy";
 import { responsesTimeoutProvider, type ResponsesRequestContext } from "./core-options";
 import type { PreparedResponsesRequest } from "./request-prepare";
@@ -569,12 +569,13 @@ export function createAdapterContinuations(
               false,
               undefined,
               preserveSessionAffinity,
+              !countsAsAccountMove(transportState.anthropicPoolAccountId, nextAccountId),
             );
             if (!admitted) throw new Error("OAuth selection changed during recovery");
             const changed = anthropicRefusalCredentialChanged(response, admitted);
             if (changed) sealCredentialRefusal(logCtx, response.status, recovery);
+            if (countsAsAccountMove(transportState.anthropicPoolAccountId, admitted.accountId)) transportState.anthropicPoolFailovers += 1;
             transportState.anthropicPoolAccountId = admitted.accountId;
-            transportState.anthropicPoolFailovers += 1;
             route.provider = { ...route.provider, apiKey: admitted.accessToken };
             invalidateSameTargetRequest();
             stampAnthropicAccountForLog(logCtx, anthropicInstance, admitted.accountId, config);

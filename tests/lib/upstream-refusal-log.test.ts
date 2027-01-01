@@ -427,6 +427,15 @@ describe("[anthropic-429] kind line", () => {
     ]);
   });
 
+  test("a call that waits logs whole seconds as waitS, and the refusal after the wait says again=1", () => {
+    logAnthropic429Kind("shared-quota", new Headers(), { model: "claude-sonnet-5-5", waitMs: 11_200 }, now);
+    logAnthropic429Kind("shared-quota", new Headers(), { model: "claude-sonnet-5-5", again: true }, now);
+    expect(lines()).toEqual([
+      '[anthropic-429] kind="shared-quota" model="claude-sonnet-5-5" unified=- w5h=- w7d=- w7d_oi=- retryAfterS=- resetInS=- waitS=12',
+      '[anthropic-429] kind="shared-quota" model="claude-sonnet-5-5" unified=- w5h=- w7d=- w7d_oi=- retryAfterS=- resetInS=- again=1',
+    ]);
+  });
+
   test("a value that is not a status word is never copied", () => {
     const headers = new Headers({
       "anthropic-ratelimit-unified-status": `rejected ${API_KEY}`,

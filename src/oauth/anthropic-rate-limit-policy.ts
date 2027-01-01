@@ -62,6 +62,24 @@ export function classifyAnthropic429(headers: RateLimitHeaders, now = Date.now()
   return "request-scoped-unknown";
 }
 
+/** AGE-10110: the longest pause a call waits out on its account, and the wait when Anthropic names no time. */
+export const AGENTRADAR_SHORT_PAUSE_MAX_MS = 30_000;
+const AGENTRADAR_UNNAMED_PAUSE_MS = 10_000;
+
+/**
+ * AGE-10110: how long a call on an AgentRadar gateway waits before its one more try on the same account and model, or undefined
+ * when the 429 is a limit (a window or the model's own quota is spent, or the named time is over 30 s): then it is treated as before.
+ * Off unless OPENCODEX_AGENTRADAR_SHORT_PAUSE is "1".
+ */
+export function agentRadarShortPauseMs(headers: RateLimitHeaders, kind: AnthropicRateLimitKind, now: number): number | undefined {
+  if (process.env.OPENCODEX_AGENTRADAR !== "1" || process.env.OPENCODEX_AGENTRADAR_SHORT_PAUSE !== "1" || kind === "family-quota"
+    || hasExplicitAnthropicWindowRejection(headers) || headers.get("anthropic-ratelimit-unified-status")?.trim() === "rejected") return undefined;
+  const named = anthropicRetryAfterMs(headers.get("retry-after"), now);
+  const resetMs = Number(headers.get("anthropic-ratelimit-unified-reset")) * 1000;
+  if (named === undefined) return resetMs > now + AGENTRADAR_SHORT_PAUSE_MAX_MS ? undefined : AGENTRADAR_UNNAMED_PAUSE_MS;
+  return named <= AGENTRADAR_SHORT_PAUSE_MAX_MS ? named : undefined;
+}
+
 function createAnthropicRatePolicy(instance: AnthropicInstanceId) {
   let pauses: Map<string, { until: number; generation: string }> | undefined;
   // Accounts paused within the detour grace window, by credential generation. Bounded by the

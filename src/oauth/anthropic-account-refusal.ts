@@ -2,7 +2,7 @@ import { wasAccountAutoPaused } from "./account-auto-pause";
 import { anthropicModelFamily, anthropicModelQuotaFor } from "./anthropic-model-quota";
 /** Narrow pre-output account recovery, fenced to the bearer that physically sent the turn. */
 import { readBoundedResponseBody } from "../lib/bounded-body";
-import { anthropicClaimedFamily, classifyAnthropic429, anthropicRetryAfterMs, anthropicRatePolicyFor, ANTHROPIC_SHORT_RETRY_MS, ANTHROPIC_MAX_INLINE_THROTTLE_MS } from "./anthropic-rate-limit-policy";
+import { anthropicClaimedFamily, classifyAnthropic429, anthropicRetryAfterMs, anthropicRatePolicyFor, agentRadarShortPauseMs, ANTHROPIC_SHORT_RETRY_MS, ANTHROPIC_MAX_INLINE_THROTTLE_MS } from "./anthropic-rate-limit-policy";
 import { isAutomaticReplayBlocked, isNonReplayableResponse, sleepWithAbort } from "../lib/upstream-retry";
 import { logAnthropic429Kind } from "../lib/upstream-refusal-log";
 import { credentialGeneration, getAccountCredentialWithStatus, markAccountNeedsReauthIfGeneration } from "./store";
@@ -23,6 +23,34 @@ const verdicts = new WeakMap<Response, Promise<boolean | "org-disabled">>();
 const identityVerdicts = new WeakMap<Response, Promise<boolean>>();
 /** AgentRadar (Vadym 12-11): requests that already moved once after a revoked token; a second revoked account keeps its 401. */
 const revokedTokenMoves = new WeakSet<object>();
+/** AGE-10110: requests that took their one more try after a short pause, with the account they took it on; any later 429 is a limit. */
+const shortPauseTaken = new WeakMap<object, string>();
+/** AGE-10110: when the waiting calls of an account try again. No two share a second, as long as a second is free. */
+const shortPauseTries = new Map<string, number[]>();
+const SHORT_PAUSE_SPACING_MS = 1_000;
+/** How much longer than its pause a call waits at most for a free second; with more calls than that, the rest take a random moment in it. */
+const SHORT_PAUSE_LINE_MS = 10_000;
+
+/** Whether a recovery spends one of the request's account moves: on an AgentRadar gateway one more try on the same account does not. */
+export function countsAsAccountMove(from: string, to: string): boolean {
+  return process.env.OPENCODEX_AGENTRADAR !== "1" || from !== to;
+}
+
+/** Waits for the pause and this call's own second after it. */
+async function waitShortPause(account: string, pauseMs: number, now: number, signal?: AbortSignal): Promise<void> {
+  const taken = (shortPauseTries.get(account) ?? []).filter(at => at + SHORT_PAUSE_SPACING_MS > now);
+  const free = (at: number) => taken.every(other => Math.abs(other - at) >= SHORT_PAUSE_SPACING_MS);
+  let at = now + pauseMs;
+  for (const next of taken.map(other => other + SHORT_PAUSE_SPACING_MS).sort((a, b) => a - b)) if (!free(at) && next > at) at = next;
+  if (at > now + pauseMs + SHORT_PAUSE_LINE_MS) at = now + pauseMs + Math.floor(Math.random() * SHORT_PAUSE_LINE_MS);
+  shortPauseTries.set(account, [...taken, at]);
+  try { await sleepWithAbort(at - now, signal); }
+  finally {
+    const left = (shortPauseTries.get(account) ?? []).filter(other => other + SHORT_PAUSE_SPACING_MS > Date.now());
+    if (signal?.aborted && left.includes(at)) left.splice(left.indexOf(at), 1);
+    if (left.length) shortPauseTries.set(account, left); else shortPauseTries.delete(account);
+  }
+}
 
 /** Legacy compatibility only; physical callers must capture ownership before fetch and use ForSend. */
 export function bindAnthropicRefusalCredential(response: Response, snapshot: OAuthAccessSnapshot, providerAccountUuid?: string): void {
@@ -210,7 +238,23 @@ export async function rotateAnthropicAccountOnResponseForInstance(
     }
     options.currentDecision?.();
     const kind = classifyAnthropic429(response.headers, Date.now(), options.model);
-    logAnthropic429Kind(kind, response.headers, { model: options.model });
+    const pauseMs = onlyModel ? undefined : agentRadarShortPauseMs(response.headers, kind, Date.now());
+    const triedAgainOn = options.requestKey && shortPauseTaken.get(options.requestKey);
+    const waits = pauseMs !== undefined && !triedAgainOn && !!options.requestKey && options.canRetry && options.allow429Recovery !== false
+      && !current.paused;
+    logAnthropic429Kind(kind, response.headers, { model: options.model, waitMs: waits ? pauseMs : undefined, again: triedAgainOn === sent.accountId });
+    if (waits) {
+      shortPauseTaken.set(options.requestKey!, sent.accountId);
+      try { await waitShortPause(`${instance}\0${sent.accountId}`, pauseMs, Date.now(), options.signal); } catch { return null; }
+      // The access token may have been renewed during the wait; the account must still be the same one.
+      const live = getAccountCredentialWithStatus(instance, sent.accountId);
+      if (!live || live.paused || live.needsReauth || live.credential.accountId !== current.credential.accountId
+        || configuredAnthropicInstance(options.config, instance) !== instance || options.signal?.aborted) return null;
+      const decision = options.currentDecision ? options.currentDecision() : options.decision ?? null;
+      if (routing.getEligibleAnthropicAccounts(Date.now(), options.model).includes(sent.accountId)) return sent.accountId;
+      // Another call's try showed a limit meanwhile, and that one is on record: nothing of this older refusal is written over it.
+      return pickAlternateAnthropicAccount(options.config, sent.accountId, Date.now(), decision, options.model, options.excludedAccountIds);
+    }
     if (kind === "family-quota") {
       // A claimed family has no 7d_oi header for the response recorder: record its exclusion here.
       const claimed = anthropicClaimedFamily(response.headers, options.model);
