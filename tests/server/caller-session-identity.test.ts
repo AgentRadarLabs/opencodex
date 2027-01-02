@@ -255,7 +255,9 @@ test("the public routes hand their handlers the caller-promoted request", () => 
   // Pins the three-route wiring; the cases above call the helper directly.
   const source = readFileSync(repoPath("src", "server", "index", "serve-options.ts"), "utf8");
   expect(source).toContain("const sessionReq = withCallerSessionIdentity(withGrokSessionIdentity(req), admission);");
-  expect(source).toContain("await handleResponses(sessionReq, config, logCtx, {");
+  // AGE-10587: a pinned turn hands over the same request without the caller's login.
+  expect(source).toContain("let turnReq = sessionReq;");
+  expect(source).toContain("await handleResponses(turnReq, agentRadarAccount ? ");
   expect(source).toContain("const sessionReq = withCallerSessionIdentity(req, admission);");
   expect(source).toContain("await handleClaudeMessages(sessionReq, config, logCtx,");
   expect(source).toContain("await handleChatCompletions(sessionReq, config, logCtx,");

@@ -20,7 +20,7 @@ export function agentRadarAccountPin(headers: Headers): AgentRadarAccountPin | n
 }
 
 /** The paths whose pin the bridge may send. AGE-7846: image generation takes a ChatGPT (codex) pin only. */
-export const AGENTRADAR_PIN_PATHS: readonly string[] = ["/v1/messages", "/v1/messages/count_tokens", "/v1/chat/completions", "/v1/images/generations"];
+export const AGENTRADAR_PIN_PATHS: readonly string[] = ["/v1/messages", "/v1/messages/count_tokens", "/v1/chat/completions", "/v1/responses", "/v1/images/generations"];
 
 /** AGE-7846: with OPENCODEX_AGENTRADAR_PIN_REQUIRED=1 (off by default) a gateway refuses an unpinned POST to the model and image
  * paths the AgentRadar bridge forwards or could forward, so none of those calls picks an account from this copy's own file. Paths on
@@ -35,8 +35,10 @@ export function agentRadarPinMissing(method: string, pathname: string, headers: 
 /** The request listener's one pin gate: a pin on a path that cannot honour it, or (pin-required) a call without one. This
  * process's own advisor and sidecar calls are never refused for a missing pin. Undefined = go on. */
 export function agentRadarPinRefusal(method: string, pathname: string, headers: Headers): string | undefined {
-  if ((headers.has("x-agentradar-account-id") || headers.has("x-agentradar-account-provider")) && !AGENTRADAR_PIN_PATHS.includes(pathname)) {
-    return "AgentRadar account pin is only honoured on /v1/messages, /v1/messages/count_tokens, /v1/chat/completions and /v1/images/generations";
+  // AGE-10587: /v1/responses reads the pin on POST alone; its websocket upgrade (GET) would ignore it.
+  if ((headers.has("x-agentradar-account-id") || headers.has("x-agentradar-account-provider"))
+    && (!AGENTRADAR_PIN_PATHS.includes(pathname) || (pathname === "/v1/responses" && method !== "POST"))) {
+    return "AgentRadar account pin is only honoured on /v1/messages, /v1/messages/count_tokens, /v1/chat/completions, POST /v1/responses and /v1/images/generations";
   }
   if (agentRadarPinMissing(method, pathname, headers) && !isInternalCallCapability(headers.get(ADVISOR_INTERNAL_CAPABILITY_HEADER))
     && !isInternalCallCapability(headers.get(SIDECAR_INTERNAL_CAPABILITY_HEADER))) {
@@ -44,6 +46,8 @@ export function agentRadarPinRefusal(method: string, pathname: string, headers: 
   }
   return undefined;
 }
+
+export class AgentRadarPinRouteError extends Error {}
 
 /** A pinned call takes only its own provider's sign-in route, never a combo; a ChatGPT (codex) pin moves the route onto that pool account. */
 export function applyAgentRadarPinToRoute(pin: AgentRadarAccountPin, candidate: {
@@ -53,7 +57,7 @@ export function applyAgentRadarPinToRoute(pin: AgentRadarAccountPin, candidate: 
     ? candidate.providerName === OPENAI_CODEX_PROVIDER_ID && candidate.codexAccountMode !== undefined && pin.accountId !== "__main__"
     : candidate.provider.authMode === "oauth"
       && candidate.providerName === (pin.provider === "claude" ? "anthropic" : pin.provider === "grok" ? "xai" : "kimi"));
-  if (!allowed) throw new Error("AgentRadar pinned account cannot serve this route");
+  if (!allowed) throw new AgentRadarPinRouteError("AgentRadar pinned account cannot serve this route");
   if (pin.provider === "codex") Object.assign(candidate, { codexAccountMode: "pool", codexAccountId: pin.accountId, codexAccountNamespace: undefined });
 }
 

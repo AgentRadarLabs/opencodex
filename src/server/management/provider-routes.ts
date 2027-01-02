@@ -365,6 +365,8 @@ export async function handleProviderRoutes(ctx: ManagementContext): Promise<Resp
   const { req, url, config, deps, principal, convergeCodexCatalog, syncClaudeAgentDefsBestEffort } = ctx;
 
   if (url.pathname === "/api/provider-quotas" && req.method === "GET") {
+    // AGE-10587: passiveOnly=1 answers from memory alone, so no provider is asked anything.
+    if (url.searchParams.get("passiveOnly") === "1") return jsonResponse({ passiveKeyLimits: listPassiveKeyLimits(config) });
     const forceRefresh = url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true";
     const snapshot = await fetchProviderQuotaReports(config, forceRefresh);
     const now = Date.now();

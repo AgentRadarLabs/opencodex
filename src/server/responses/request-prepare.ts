@@ -200,7 +200,7 @@ import {
   accountChangeFileReferenceRefusal,
   conversationCarriesUploadedFiles,
 } from "./account-change-state";
-import { applyAgentRadarPinToRoute } from "../../lib/agentradar-account-pin";
+import { AgentRadarPinRouteError, applyAgentRadarPinToRoute } from "../../lib/agentradar-account-pin";
 import { redactHostedImageDisplayPaths } from "../responses-hosted-image-display";
 import { eagerCodexToolCatalogSurface, warnEagerCodexToolCatalog } from "./codex-tool-catalog";
 import { codexTurnStartsNewHistory } from "../../adapters/anthropic/per-message-effort";
@@ -314,7 +314,7 @@ export async function prepareResponsesRequest(
     && Array.isArray((body as { input?: unknown }).input)
     && ((body as { input: unknown[] }).input).some((item: unknown) =>
       typeof item === "object" && item !== null && (item as { type?: string }).type === "compaction_trigger");
-  if (hardLockProvenance && !memoryModelApplies) {
+  if (hardLockProvenance && !memoryModelApplies && !options.agentRadarAccount) { // AGE-10587: no move off the pin
     const refusal = await hardLockSideRerouteForResponses(req, config, options, body, hardLockProvenance);
     if (refusal) return refusal;
   }
@@ -382,7 +382,7 @@ export async function prepareResponsesRequest(
   // already owned by the intercept. A spawned sub-agent turn names its model on purpose,
   // the same reason the shadow intercept leaves it alone. Like the sites above it, this
   // must run before comboIdFromRawBody reads `model`.
-  if (!concreteSelection && !options.compactionRoutingOverride && !options.mainHardLockFallbackOverride && !isCompactionTrigger && !options.internalDecisionCall
+  if (!concreteSelection && !options.compactionRoutingOverride && !options.mainHardLockFallbackOverride && !isCompactionTrigger && !options.internalDecisionCall && !options.agentRadarAccount
     && !shadowCallIntercepted && !shadowCallMatches && !memoryModelApplies && !threadSpawn && inboundWire === "responses") {
     try {
       options.mainHardLockFallbackOverride = await applyMainHardLockFallbackOverride(
@@ -403,6 +403,7 @@ export async function prepareResponsesRequest(
     return markProxyError(formatErrorResponse(400, "invalid_request_error", "A JEV decision model cannot be a JEV combo"));
   }
   if (comboId && Object.hasOwn(config.combos ?? {}, comboId)) {
+    if (options.agentRadarAccount) return markProxyError(formatErrorResponse(400, "invalid_request_error", "AgentRadar pinned account cannot serve a combo")); // AGE-10587: a combo can leave the pin
     if (options.compactionRecoveryTargetProvider !== undefined) {
       return markProxyError(formatErrorResponse(400, "invalid_request_error", "Compaction recovery requires a provider model"));
     }
@@ -1044,7 +1045,7 @@ export async function prepareResponsesRequest(
       // no-eligible reason) so failed policy requests stay auditable.
       logCtx.routeDecision = err.trace;
     }
-    return formatErrorResponse(404, "invalid_request_error", err instanceof Error ? err.message : String(err));
+    return formatErrorResponse(err instanceof AgentRadarPinRouteError && inboundWire === "responses" ? 400 : 404, "invalid_request_error", err instanceof Error ? err.message : String(err)); // AGE-10587
   }
 
   const hasUnexpandedPreviousResponse = !!parsed.previousResponseId
@@ -1272,7 +1273,7 @@ export async function prepareResponsesRequest(
         if (err instanceof NoEligiblePolicyCandidateError) {
           logCtx.routeDecision = err.trace;
         }
-        return formatErrorResponse(404, "invalid_request_error", err instanceof Error ? err.message : String(err));
+        return formatErrorResponse(err instanceof AgentRadarPinRouteError && inboundWire === "responses" ? 400 : 404, "invalid_request_error", err instanceof Error ? err.message : String(err)); // AGE-10587
       }
     }
   }
@@ -1297,7 +1298,7 @@ export async function prepareResponsesRequest(
   // per-attempt failover, and the reported defect is on this path.
   if (
     inboundWire === "responses"
-    && agentTaskRecovery
+    && agentTaskRecovery && !options.agentRadarAccount // AGE-10587: recovery spends the caller's own ChatGPT login, not the pin.
     && !isCanonicalOpenAiForwardProvider(route.provider)
     && !options.comboAttempt
     && !canPassThroughEncryptedV2AgentTask(route, inboundWire)

@@ -96,6 +96,7 @@ interface SendOptions {
   cfg?: OcxConfig;
   logCtx?: RequestLogContext;
   headers?: Record<string, string>;
+  pin?: { provider: "codex"; accountId: string };
 }
 
 function callerOptions(caller: Caller, websocket: boolean): Record<string, unknown> {
@@ -127,6 +128,7 @@ async function send(cfg: OcxConfig, options: SendOptions) {
   }), cfg, logCtx, {
     ...callerOptions(caller, options.websocket === true),
     ...(options.websocket ? { inboundTransport: "websocket" } : {}),
+    ...(options.pin ? { agentRadarAccount: options.pin } : {}),
   } as never);
   return { status: response.status, text: await response.text(), headers: response.headers };
 }
@@ -150,6 +152,14 @@ describe("hard lock: native compaction of a routed session (Responses HTTP)", ()
     expect(sent.map(s => [s.host, s.model])).toEqual([["gateway.example.test", "routed-a"]]);
     expect(sent[0]!.auth).toBe("Bearer fixture-gateway-key");
     expect(JSON.stringify(sent[0]!.body)).not.toContain("gAAAAABm_native_ciphertext");
+  });
+
+  test("AGE-10587: a pinned turn is never moved to the routed model", async () => {
+    await routedTurn(config());
+    const refused = await compaction(config(), { pin: { provider: "codex", accountId: "acct1" } });
+    expect(refused.status).toBe(401);
+    expect(refused.text).toContain("Selected Codex account is unavailable"); // the pin, not the routed model
+    expect(sent).toEqual([]);
   });
 
   test("without a routed record keeps the usage_limit_reached refusal Codex retries on its current model", async () => {
