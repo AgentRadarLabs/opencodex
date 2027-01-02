@@ -1155,19 +1155,20 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           addFinalRequestLog(requestId, start, logCtx, status, meta);
         };
         const sessionReq = withCallerSessionIdentity(withGrokSessionIdentity(req), admission);
+        // AGE-10587: a pinned turn drops the caller's own login, so nothing downstream can send it. Done
+        // before admission: body limits and log facts belong to the Request object admission is given.
+        let turnReq = sessionReq;
+        if (agentRadarAccount) {
+          const headers = new Headers(sessionReq.headers);
+          headers.delete("authorization");
+          headers.delete("chatgpt-account-id");
+          turnReq = new Request(sessionReq, { headers });
+        }
         // Capture at authentication: runAdmittedHttpTurn can wait for body capacity first (#7859).
         const advisorAdmissionPolicy = captureAdmissionPolicy(config, admission);
-        return runAdmittedHttpTurn(sessionReq, policy, async turnAdmissionLease => {
+        return runAdmittedHttpTurn(turnReq, policy, async turnAdmissionLease => {
           let response: Response;
           try {
-            // AGE-10587: a pinned turn drops the caller's own login, so nothing downstream can send it.
-            let turnReq = sessionReq;
-            if (agentRadarAccount) {
-              const headers = new Headers(sessionReq.headers);
-              headers.delete("authorization");
-              headers.delete("chatgpt-account-id");
-              turnReq = new Request(sessionReq, { headers });
-            }
             response = await (await import("../hub-upstream-account")).settleExternalResponsesTurn(admission, async () => await handleResponses(turnReq, agentRadarAccount ? agentRadarPinnedConfig(config, agentRadarAccount) : config, logCtx, {
               ...(agentRadarAccount ? { agentRadarAccount } : {}),
               turnAdmissionLease,

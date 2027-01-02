@@ -314,7 +314,7 @@ export async function prepareResponsesRequest(
     && Array.isArray((body as { input?: unknown }).input)
     && ((body as { input: unknown[] }).input).some((item: unknown) =>
       typeof item === "object" && item !== null && (item as { type?: string }).type === "compaction_trigger");
-  if (hardLockProvenance && !memoryModelApplies) {
+  if (hardLockProvenance && !memoryModelApplies && !options.agentRadarAccount) { // AGE-10587: no move off the pin
     const refusal = await hardLockSideRerouteForResponses(req, config, options, body, hardLockProvenance);
     if (refusal) return refusal;
   }

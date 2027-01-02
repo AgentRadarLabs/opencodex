@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { MAX_JSON_BODY_CONTAINERS } from "../../src/lib/json-container-count";
 import { repoPath } from "../helpers/repo-root";
 import { agentRadarAccountPin, noteAgentRadarAccountDispatch, withAgentRadarServedAccount } from "../../src/lib/agentradar-account-pin";
 import { handleResponses } from "../../src/server/responses";
@@ -287,4 +288,20 @@ test("fresh and warm gateways agree on keyed hash seat independently of baseline
     const result = await call(gw, {}, { metadata: { user_id: JSON.stringify({ session_id: session, tk: crypto.randomUUID() }) } });
     expect(result.status, result.text).toBe(200); expect(result.served).toBe(expected);
   }
+}, 30_000);
+
+test("AGE-10587: a pinned POST /v1/responses is held to the body limits of an unpinned one", async () => {
+  const gw = await gateway(true, {}, { OPENCODEX_ADMIN_AUTH_TOKEN: "fixture-admin" });
+  const over = "[" + Array.from({ length: MAX_JSON_BODY_CONTAINERS }, () => "[]").join(",") + "]";
+  for (const headers of [{}, pin()]) {
+    const refused = await call(gw, headers, { list: JSON.parse(over) }, "/v1/responses");
+    expect(refused.status, refused.text).toBe(413);
+    expect(refused.sends).toHaveLength(0);
+    // The body's reservation and facts live on the request admission saw, so the row must carry its size.
+    expect((await call(gw, headers, {}, "/v1/responses")).status).toBe(200);
+  }
+  const { logs } = await (await fetch(`${gw.url}/api/logs`, { headers: { "x-opencodex-api-key": "fixture-admin" } })).json() as { logs: { status: number; requestBody?: { decodedBytes: number } }[] };
+  const served = logs.filter(row => row.status === 200);
+  expect(served).toHaveLength(2);
+  expect(served.map(row => (row.requestBody?.decodedBytes ?? 0) > 0)).toEqual([true, true]);
 }, 30_000);
