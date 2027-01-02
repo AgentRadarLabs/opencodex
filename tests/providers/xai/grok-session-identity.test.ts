@@ -130,5 +130,7 @@ test("the /v1/responses route hands handleResponses the Grok-promoted request", 
   // Pins the one-line wiring; the cases above call the helper directly.
   const source = readFileSync(repoPath("src", "server", "index", "serve-options.ts"), "utf8");
   expect(source).toContain("const sessionReq = withCallerSessionIdentity(withGrokSessionIdentity(req), admission);");
-  expect(source).toContain("await handleResponses(sessionReq, config, logCtx, {");
+  // AGE-10587: a pinned turn hands over the same request without the caller's login.
+  expect(source).toContain("let turnReq = sessionReq;");
+  expect(source).toContain("await handleResponses(turnReq, agentRadarAccount ? ");
 });

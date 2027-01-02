@@ -217,7 +217,7 @@ test("an AgentRadar account pin serves exactly its own stored account (pin.check
     r = await call(ocx, "/v1/messages", blindImage, { "anthropic-version": "2023-06-01", "x-api-key": "unused", ...pin("claude", "A") });
     assert.equal(r.status, 400, `${r.text}\n${JSON.stringify(r.upstream)}`); assert.deepEqual(inference(r), []);
     // Surfaces that do not honour a pin refuse it instead of serving the active account.
-    r = await call(ocx, "/v1/responses", { model: "anthropic/claude-stub", input: "hi" }, pin("claude", "A"));
+    r = await call(ocx, "/v1/responses/compact", { model: "anthropic/claude-stub", input: "hi" }, pin("claude", "A"));
     assert.equal(r.status, 400, r.text); assert.match(r.text, /only honoured on/); assert.deepEqual(inference(r), []);
     // Claude Code's web search, as it sends it: the search helper runs on the pinned account too.
     r = await call(ocx, "/v1/messages", { model: "claude-stub", max_tokens: 64, stream: true,

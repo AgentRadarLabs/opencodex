@@ -233,7 +233,7 @@ import { agentAssertionUnsupportedResponse, hasAgentAssertionAuthorization } fro
 import { runTurnStateCallerScope } from "../turn-state-handles";
 import { classifyRequestPeer, currentRequestIsLocal, runWithRequestPeer } from "../../lib/request-peer-scope";
 import { interceptedRequestPeerAddress } from "../../claude/intercept/listener";
-import { agentRadarPinRefusal } from "../../lib/agentradar-account-pin";
+import { agentRadarAccountPin, agentRadarPinnedConfig, agentRadarPinRefusal } from "../../lib/agentradar-account-pin";
 
 export {
   claudeInterceptRouteAllowed,
@@ -1140,6 +1140,11 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           inboundProtocol: "responses",
         };
         if (req.headers.get("x-opencodex-grok") === "1") logCtx.surface = "grok";
+        const agentRadarAccount = agentRadarAccountPin(req.headers);
+        if (agentRadarAccount === null) {
+          addFinalRequestLog(requestId, start, logCtx, 400, { closeReason: "non_stream" });
+          return withRequestLogId(withCors(formatErrorResponse(400, "invalid_request_error", "Invalid AgentRadar account pin"), req, policy), requestId);
+        }
         let logged = false;
         const finalizeNativePassthroughLog = (
           status: number,
@@ -1155,7 +1160,16 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         return runAdmittedHttpTurn(sessionReq, policy, async turnAdmissionLease => {
           let response: Response;
           try {
-            response = await (await import("../hub-upstream-account")).settleExternalResponsesTurn(admission, async () => await handleResponses(sessionReq, config, logCtx, {
+            // AGE-10587: a pinned turn drops the caller's own login, so nothing downstream can send it.
+            let turnReq = sessionReq;
+            if (agentRadarAccount) {
+              const headers = new Headers(sessionReq.headers);
+              headers.delete("authorization");
+              headers.delete("chatgpt-account-id");
+              turnReq = new Request(sessionReq, { headers });
+            }
+            response = await (await import("../hub-upstream-account")).settleExternalResponsesTurn(admission, async () => await handleResponses(turnReq, agentRadarAccount ? agentRadarPinnedConfig(config, agentRadarAccount) : config, logCtx, {
+              ...(agentRadarAccount ? { agentRadarAccount } : {}),
               turnAdmissionLease,
               admission,
               advisorAdmissionPolicy,
