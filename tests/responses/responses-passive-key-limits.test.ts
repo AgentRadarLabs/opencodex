@@ -43,6 +43,33 @@ test("local and passive quota responses hide credential-shaped account ids", asy
   } finally { observations.clearPassiveKeyLimits(); }
 });
 
+test("AGE-10587: passiveOnly=1 answers the passive limits alone and asks no provider", async () => {
+  const config = getDefaultConfig();
+  // Groq supplies the passive reading; OpenRouter is a provider whose quota report is a request.
+  const key = { adapter: "openai-chat" as const, authMode: "key" as const, apiKey: "synthetic-key", models: ["model"], liveModels: false };
+  config.providers = { fixture: { ...key, baseUrl: "https://api.groq.com/openai/v1" },
+    openrouter: { ...key, baseUrl: "https://openrouter.ai/api/v1" } };
+  const physical = markPassiveKeyTransparent((async () => new Response(null, { headers: { "x-ratelimit-remaining-requests": "5" } })) as typeof fetch);
+  try {
+    await observations.passiveKeyPhysicalFetch(physical, config, "fixture", routedProviderConfig("fixture", config.providers.fixture!))(
+      "https://api.groq.com/openai/v1/chat/completions", { method: "POST", headers: { authorization: "Bearer synthetic-key" }, body: JSON.stringify({ model: "model" }) });
+    let sends = 0;
+    globalThis.fetch = (async () => { sends++; return new Response(null, { status: 500 }); }) as typeof fetch;
+    const read = async (query: string) => {
+      const url = new URL(`http://localhost/api/provider-quotas${query}`);
+      return (await handleManagementAPI(new ManagementRequest(url), url, config))!.json();
+    };
+    const passive = await read("?passiveOnly=1&refresh=1");
+    expect(sends).toBe(0);
+    expect(passive).toEqual({ passiveKeyLimits: observations.listPassiveKeyLimits(config) });
+    expect(passive.passiveKeyLimits).toHaveLength(1);
+    expect(JSON.stringify(passive)).not.toContain("synthetic-key");
+    // Control: without the parameter this same setup does ask the provider.
+    await read("?refresh=1");
+    expect(sends).toBeGreaterThan(0);
+  } finally { observations.clearPassiveKeyLimits(); }
+});
+
 test("keychain-backed Responses account reports its wire limits without additional OS reads", async () => {
   const config = getDefaultConfig();
   config.defaultProvider = "keychain-fixture";
